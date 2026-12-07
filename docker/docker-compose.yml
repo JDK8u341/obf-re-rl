@@ -1,0 +1,82 @@
+# obf-re-rl local verifier stack.
+#
+#   docker compose -f docker/docker-compose.yml up --build verifier            # HTTP on 127.0.0.1:8787
+#   docker compose -f docker/docker-compose.yml --profile airgap up verifier-airgap   # HTTP over a unix socket, --network none
+#   docker compose -f docker/docker-compose.yml --profile job run --rm verifier-job   # one-shot offline job, --network none
+#   docker compose -f docker/docker-compose.yml --profile test run --rm verifier-selftest
+#
+# Everything runs as uid 10001 with a read-only root filesystem, no capabilities and
+# no-new-privileges. Untrusted candidate .so files are additionally confined *inside* the
+# container by seccomp-bpf + rlimits (no privileged user namespaces required).
+# Host dirs used for artifacts (create once):  mkdir -p artifacts/{run,in,out} && chmod 777 artifacts/{run,in,out}
+
+name: obf-re-rl
+
+x-verifier: &verifier
+  image: obf-re-rl-verifier:latest
+  build:
+    context: ..
+    dockerfile: docker/Dockerfile.verifier
+  platform: linux/amd64
+  user: "10001:10001"
+  read_only: true
+  tmpfs:
+    - /tmp:rw,exec,nosuid,size=1g,mode=1777     # compiled .so + runners execute from here (needs exec)
+  cap_drop: [ALL]
+  security_opt:
+    - no-new-privileges:true
+  pids_limit: 512
+  mem_limit: 4g
+  cpus: 4
+  restart: "no"
+
+services:
+  # --- default: HTTP API bound to localhost only --------------------------
+  verifier:
+    <<: *verifier
+    command: ["serve"]
+    ports:
+      - "127.0.0.1:8787:8787"
+    environment:
+      OBF_RE_RL_HOST: 0.0.0.0
+      OBF_RE_RL_PORT: "8787"
+      OBF_RE_RL_MAX_CONCURRENCY: "${VERIFIER_CONCURRENCY:-4}"
+      OBF_RE_RL_TOKEN: "${VERIFIER_TOKEN:-}"      # optional shared secret (X-Verifier-Token)
+    volumes:
+      - ../artifacts:/artifacts                     # episode records / dumps, host-owned
+
+  # --- air-gapped HTTP: no network namespace at all, talk over a unix socket ---
+  # curl --unix-socket artifacts/run/verifier.sock http://v/health
+  verifier-airgap:
+    <<: *verifier
+    profiles: ["airgap"]
+    network_mode: none
+    command: ["serve"]
+    environment:
+      OBF_RE_RL_UDS: /run/verifier/verifier.sock
+      OBF_RE_RL_OFFLINE: "1"
+      OBF_RE_RL_TOKEN: "${VERIFIER_TOKEN:-}"
+    volumes:
+      - ../artifacts/run:/run/verifier
+
+  # --- air-gapped one-shot job runner (JSON/JSONL in -> JSON/JSONL out) --------
+  # request file: {"endpoint": "verify_obfuscation", "payload": {...}}  (see protocol.VERIFIER_ENDPOINTS)
+  verifier-job:
+    <<: *verifier
+    profiles: ["job"]
+    network_mode: none
+    command: ["job", "--in", "/work/in/requests.jsonl", "--out", "/work/out/results.jsonl"]
+    environment:
+      OBF_RE_RL_OFFLINE: "1"
+    volumes:
+      - ../artifacts/in:/work/in:ro
+      - ../artifacts/out:/work/out
+
+  # --- build-time-equivalent selftest, strictly offline ------------------------
+  verifier-selftest:
+    <<: *verifier
+    profiles: ["test"]
+    network_mode: none
+    command: ["selftest", "--quick"]
+    environment:
+      OBF_RE_RL_OFFLINE: "1"

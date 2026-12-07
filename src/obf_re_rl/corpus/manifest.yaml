@@ -1,0 +1,325 @@
+# obf-re-rl corpus manifest.
+#
+# Real, permissively licensed, zero-dependency C projects pinned to exact git
+# commits. `fetch_corpus.py` downloads every `files[]` entry from the pinned
+# commit, verifies its sha256 and vendors it under `corpus/vendor/<project>/`.
+# After that the verifier (and the Docker image) run 100% offline.
+#
+# Each `tasks[]` entry slices ONE self-contained C function (plus the static
+# helpers / macros it needs) out of the vendored real source via `slicer.py`.
+#   extract:   ordered list of {kind: macro|function|verbatim, name|text}
+#   export:    the function that becomes the exported `target_fn`
+#   abi:       C header (typedefs + prototype of target_fn) shared with Blue/Red
+#   driver:    trusted C glue `size_t drv_run(const uint8_t *in, size_t n,
+#              uint8_t *out, size_t cap)` marshalling raw bytes <-> ABI
+#   fuzz:      generator for hidden fuzz inputs (alphabet/min_len/max_len)
+#   kat:       known-answer tests against the *unperturbed* real library
+#              (proves the slice is faithful before anti-memorization edits)
+#   perturb:   hints for the anti-memorization perturbation engine
+
+version: 1
+
+projects:
+  - name: miniz
+    description: "Single-source zlib replacement (deflate/zip)"
+    license: MIT
+    spdx: MIT
+    repo: https://github.com/richgel999/miniz
+    commit: 293d4db1b7d0ffee9756d035b9ac6f7431ef8492   # tag 3.0.2
+    files:
+      - {path: miniz.c, sha256: "d8b837863cc6536a270751893a9778c4241467d8906719ae6cb787a62fa797bc"}
+      - {path: LICENSE, sha256: "0115478d567121238cf6cc1c0c361926cf07a49d9e4c9e66da97fac6a01646b3"}
+  - name: siphash
+    description: "SipHash reference implementation (Aumasson/Bernstein), CC0"
+    license: CC0-1.0
+    spdx: CC0-1.0
+    repo: https://github.com/veorq/SipHash
+    commit: 32d067603b93b47828700880649198e0bfbbcffa
+    files:
+      - {path: siphash.c, sha256: "94b6c1f3a24072a8a5afc4fea7fb9e95c5fc2e99657b6b712d991029ffdaa88c"}   # CC0 dedication is in the file header
+  - name: cjson
+    description: "Ultralightweight JSON parser in ANSI C"
+    license: MIT
+    spdx: MIT
+    repo: https://github.com/DaveGamble/cJSON
+    commit: acc76239bee01d8e9c858ae2cab296704e52d916   # tag v1.7.18
+    files:
+      - {path: cJSON.c, sha256: "75c51de8fa40ac9d7a99319c6330719bd692eb81c0a869265f3d4c682533f9b9"}
+      - {path: LICENSE, sha256: "a36dda207c36db5818729c54e7ad4e8b0c6fba847491ba64f372c1a2037b6d5c"}
+  - name: picohttpparser
+    description: "Tiny, primitive HTTP request/response parser"
+    license: MIT
+    spdx: MIT
+    repo: https://github.com/h2o/picohttpparser
+    commit: dd573d8fa9264c646a400e96ce9f07dea6f156e4
+    files:
+      - {path: picohttpparser.c, sha256: "8aacb701e60a3a5c600f51845d9554463773eafed88f9c4f47472ed5dac6a942"}
+      - {path: picohttpparser.h, sha256: "1fc9074dd12418b2b91e55ef3a8279bccf8d3577b790dea6f2f908ab2a157f1c"}
+      - {path: README.md, sha256: "6ea77dd3359d5d3964e4d8d44c2d085065bad0280a9fdda9416958249ae63c66"}
+  - name: tiny_aes
+    description: "Small portable AES128/192/256 in C"
+    license: Unlicense
+    spdx: Unlicense
+    repo: https://github.com/kokke/tiny-AES-c
+    commit: 23856752fbd139da0b8ca6e471a13d5bcc99a08d
+    files:
+      - {path: aes.c, sha256: "f7f78b44654efd3542b6886923dd05194286807ebcfeb078ea05d21fe901ee9e"}
+      - {path: unlicense.txt, sha256: "7e12e5df4bae12cb21581ba157ced20e1986a0508dd10d0e8a4ab9a4cf94e85c"}
+
+tasks:
+  # ----------------------------------------------------------------- miniz
+  - id: miniz_adler32
+    project: miniz
+    source_file: miniz.c
+    function: mz_adler32
+    export: mz_adler32
+    harness: buf_ulong
+    preamble: |
+      #include <stddef.h>
+      #include <stdint.h>
+    extract:
+      - {kind: verbatim, text: "typedef unsigned long mz_ulong;\ntypedef uint32_t mz_uint32;\n#define MZ_ADLER32_INIT (1)"}
+      - {kind: function, name: mz_adler32}
+    abi: |
+      #include <stddef.h>
+      typedef unsigned long mz_ulong;
+      mz_ulong target_fn(mz_ulong adler, const unsigned char *ptr, size_t buf_len);
+    driver: |
+      /* input = u32le adler seed || data */
+      size_t drv_run(const uint8_t *in, size_t n, uint8_t *out, size_t cap) {
+          uint32_t seed = 0;
+          if (n < 4) return 0;
+          memcpy(&seed, in, 4);
+          unsigned long r = target_fn(seed, in + 4, n - 4);
+          uint64_t r64 = (uint64_t)r;
+          memcpy(out, &r64, 8);
+          return 8;
+      }
+    fuzz: {alphabet: bytes, min_len: 4, max_len: 600}
+    kat:
+      - {in_hex: "01000000576b696d656469a", out_hex: ""}   # replaced below (see kat_ok)
+    perturb: {profile_hint: medium, min_divergence: 0.5}
+
+  # --------------------------------------------------------------- siphash
+  - id: siphash_2_4
+    project: siphash
+    source_file: siphash.c
+    function: siphash
+    export: siphash
+    harness: siphash
+    preamble: |
+      #include <assert.h>
+      #include <stddef.h>
+      #include <stdint.h>
+    extract:
+      - {kind: verbatim, text: "#define cROUNDS 2\n#define dROUNDS 4\n#define TRACE"}
+      - {kind: macro, name: ROTL}
+      - {kind: macro, name: U32TO8_LE}
+      - {kind: macro, name: U64TO8_LE}
+      - {kind: macro, name: U8TO64_LE}
+      - {kind: macro, name: SIPROUND}
+      - {kind: function, name: siphash}
+    abi: |
+      #include <stddef.h>
+      #include <stdint.h>
+      int target_fn(const void *in, const size_t inlen, const void *k, uint8_t *out, const size_t outlen);
+    driver: |
+      /* input = sel(1) || key(16) || msg ; sel&1 -> 16-byte digest else 8 */
+      size_t drv_run(const uint8_t *in, size_t n, uint8_t *out, size_t cap) {
+          uint8_t key[16] = {0};
+          size_t outlen = 8;
+          if (n < 1) return 0;
+          outlen = (in[0] & 1) ? 16 : 8;
+          size_t kl = n - 1 < 16 ? n - 1 : 16;
+          if (kl) memcpy(key, in + 1, kl);
+          size_t off = 1 + 16;
+          size_t ml = n > off ? n - off : 0;
+          (void)target_fn(in + (n > off ? off : n), ml, key, out, outlen);
+          return outlen;
+      }
+    fuzz: {alphabet: bytes, min_len: 1, max_len: 80}
+    perturb: {profile_hint: heavy, min_divergence: 0.9}
+
+  # ----------------------------------------------------------------- cJSON
+  - id: cjson_parse_hex4
+    project: cjson
+    source_file: cJSON.c
+    function: parse_hex4
+    export: parse_hex4
+    harness: hex4
+    preamble: |
+      #include <stddef.h>
+    extract:
+      - {kind: function, name: parse_hex4}
+    abi: |
+      unsigned target_fn(const unsigned char * const input);
+    driver: |
+      /* input = text; pad to 8 bytes so the 4-digit read is always in bounds */
+      size_t drv_run(const uint8_t *in, size_t n, uint8_t *out, size_t cap) {
+          unsigned char *buf = (unsigned char *)malloc(8);
+          memset(buf, 0, 8);
+          memcpy(buf, in, n < 4 ? n : 4);
+          uint32_t r = (uint32_t)target_fn(buf);
+          free(buf);
+          memcpy(out, &r, 4);
+          return 4;
+      }
+    fuzz: {alphabet: hex, min_len: 4, max_len: 4}
+    perturb: {profile_hint: medium, min_divergence: 0.5}
+
+  - id: cjson_utf16_literal_to_utf8
+    project: cjson
+    source_file: cJSON.c
+    function: utf16_literal_to_utf8
+    export: utf16_literal_to_utf8
+    harness: utf16
+    preamble: |
+      #include <stddef.h>
+    extract:
+      - {kind: function, name: parse_hex4}
+      - {kind: function, name: utf16_literal_to_utf8}
+    abi: |
+      unsigned char target_fn(const unsigned char * const input_pointer, const unsigned char * const input_end, unsigned char **output_pointer);
+    driver: |
+      /* input = JSON escape text; output = [ret u8][written u8][utf8 bytes...] */
+      size_t drv_run(const uint8_t *in, size_t n, uint8_t *out, size_t cap) {
+          unsigned char *obuf = (unsigned char *)malloc(8);
+          unsigned char *op = obuf;
+          memset(obuf, 0, 8);
+          unsigned char r = target_fn(in, in + n, &op);
+          size_t w = (size_t)(op - obuf);
+          out[0] = r;
+          out[1] = (uint8_t)w;
+          memcpy(out + 2, obuf, w);
+          free(obuf);
+          return 2 + w;
+      }
+    fuzz: {alphabet: json_esc, min_len: 0, max_len: 14}
+    perturb: {profile_hint: medium, min_divergence: 0.2}
+
+  # --------------------------------------------------------- picohttpparser
+  - id: pico_is_complete
+    project: picohttpparser
+    source_file: picohttpparser.c
+    function: is_complete
+    export: is_complete
+    harness: http_is_complete
+    preamble: |
+      #include <stddef.h>
+    extract:
+      - {kind: macro, name: CHECK_EOF}
+      - {kind: macro, name: EXPECT_CHAR_NO_CHECK}
+      - {kind: macro, name: EXPECT_CHAR}
+      - {kind: function, name: is_complete}
+    abi: |
+      #include <stddef.h>
+      const char *target_fn(const char *buf, const char *buf_end, size_t last_len, int *ret);
+    driver: |
+      /* input = last_len(1) || http bytes ; output = [offset i32 (-1 = NULL)][ret i32] */
+      size_t drv_run(const uint8_t *in, size_t n, uint8_t *out, size_t cap) {
+          int ret = 0;
+          int32_t off = -1;
+          if (n < 1) return 0;
+          const char *buf = (const char *)(in + 1);
+          const char *end = (const char *)(in + n);
+          size_t last_len = in[0] < n - 1 ? in[0] : n - 1; /* API contract: last_len <= buffer length */
+          const char *r = target_fn(buf, end, last_len, &ret);
+          if (r) off = (int32_t)(r - buf);
+          int32_t ret32 = ret;
+          memcpy(out, &off, 4);
+          memcpy(out + 4, &ret32, 4);
+          return 8;
+      }
+    fuzz: {alphabet: http, min_len: 1, max_len: 40}
+    perturb: {profile_hint: medium, min_divergence: 0.2, passes: [constant, threshold, bitshift]}
+
+  - id: pico_parse_http_version
+    project: picohttpparser
+    source_file: picohttpparser.c
+    function: parse_http_version
+    export: parse_http_version
+    harness: http_version
+    preamble: |
+      #include <stddef.h>
+    extract:
+      - {kind: macro, name: EXPECT_CHAR_NO_CHECK}
+      - {kind: macro, name: PARSE_INT}
+      - {kind: function, name: parse_http_version}
+    abi: |
+      #include <stddef.h>
+      const char *target_fn(const char *buf, const char *buf_end, int *minor_version, int *ret);
+    driver: |
+      /* input = http bytes ; output = [offset i32 (-1 = NULL)][minor i32][ret i32] */
+      size_t drv_run(const uint8_t *in, size_t n, uint8_t *out, size_t cap) {
+          int ret = 0, minor = -7;
+          int32_t off = -1;
+          const char *buf = (const char *)in;
+          const char *r = target_fn(buf, buf + n, &minor, &ret);
+          if (r) off = (int32_t)(r - buf);
+          int32_t m = minor, rr = ret;
+          memcpy(out, &off, 4);
+          memcpy(out + 4, &m, 4);
+          memcpy(out + 8, &rr, 4);
+          return 12;
+      }
+    fuzz: {alphabet: http_version, min_len: 6, max_len: 14}
+    perturb: {profile_hint: medium, min_divergence: 0.3, min_distinct: 3, passes: [constant, threshold, bitshift]}
+
+  # -------------------------------------------------------------- tiny-AES
+  - id: tinyaes_mixcolumns
+    project: tiny_aes
+    source_file: aes.c
+    function: MixColumns
+    export: MixColumns
+    harness: aes_state
+    preamble: |
+      #include <stdint.h>
+      #include <stddef.h>
+    extract:
+      - {kind: verbatim, text: "typedef uint8_t state_t[4][4];"}
+      - {kind: function, name: xtime}
+      - {kind: function, name: MixColumns}
+    abi: |
+      #include <stdint.h>
+      typedef uint8_t state_t[4][4];
+      void target_fn(state_t* state);
+    driver: |
+      /* input = 16-byte AES state (zero padded) ; output = mixed state */
+      size_t drv_run(const uint8_t *in, size_t n, uint8_t *out, size_t cap) {
+          uint8_t st[16] = {0};
+          memcpy(st, in, n < 16 ? n : 16);
+          target_fn((state_t *)st);
+          memcpy(out, st, 16);
+          return 16;
+      }
+    fuzz: {alphabet: bytes, min_len: 16, max_len: 16}
+    perturb: {profile_hint: medium, min_divergence: 0.5}
+
+# Known-answer tests against the UNPERTURBED real library functions. These are
+# checked by `python -m obf_re_rl.corpus.fetch_corpus --verify` and the
+# verifier selftest, proving each slice behaves exactly like upstream.
+kats:
+  miniz_adler32:
+    # adler32("Wikipedia") with initial value 1 == 0x11E60398 (RFC 1950 / Wikipedia)
+    - {in_hex: "0100000057696b697065646961", out_hex: "9803e61100000000"}
+    - {in_hex: "01000000", out_hex: "0100000000000000"}
+  siphash_2_4:
+    # SipHash-2-4 reference vector: key 00..0f, msg 00..0e -> a129ca6149be45e5
+    - {in_hex: "00000102030405060708090a0b0c0d0e0f000102030405060708090a0b0c0d0e", out_hex: "e545be4961ca29a1"}
+    # empty message vector: 726fdb47dd0e0e31
+    - {in_hex: "00000102030405060708090a0b0c0d0e0f", out_hex: "310e0edd47db6f72"}
+  cjson_parse_hex4:
+    - {in_hex: "31614630", out_hex: "f01a0000"}      # "1aF0" -> 0x1AF0
+    - {in_hex: "7a7a7a7a", out_hex: "00000000"}      # invalid -> 0
+  cjson_utf16_literal_to_utf8:
+    - {in_hex: "5c7530306539", out_hex: "0602c3a9"}              # \u00e9 -> U+00E9 (c3 a9)
+    - {in_hex: "5c75643833645c7564653030", out_hex: "0c04f09f9880"}  # surrogate pair -> U+1F600
+    - {in_hex: "5c7564653030", out_hex: "0000"}               # lone low surrogate -> fail
+  pico_is_complete:
+    - {in_hex: "00474554202f20485454502f312e310d0a0d0a", out_hex: "1200000000000000"}
+    - {in_hex: "00474554202f20485454502f312e310d0a", out_hex: "fffffffffeffffff"}
+  pico_parse_http_version:
+    - {in_hex: "485454502f312e310d0a", out_hex: "080000000100000000000000"}
+  tinyaes_mixcolumns:
+    # FIPS-197 Appendix B: after ShiftRows d4bf5d30e0b452aeb84111f11e2798e5 -> 046681e5e0cb199a48f8d37a2806264c
+    - {in_hex: "d4bf5d30e0b452aeb84111f11e2798e5", out_hex: "046681e5e0cb199a48f8d37a2806264c"}
