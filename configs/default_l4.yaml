@@ -1,0 +1,224 @@
+# Recommended NVIDIA L4 (24GB VRAM, Ada Lovelace sm_89, ~4.5 CU/hr) profile for obf-re-rl.
+#
+# Primary sweet spot for 4B-9B probing and Unsloth/TRL LoRA GRPO self-play:
+#   - Native BF16 + FlashAttention-2 support (~3x cheaper per hour than A100).
+#   - All candidate HF IDs below are live-verified Apache-2.0/MIT and UNGATED
+#     (see docs/model_survey.md for VRAM math & <10 CU probing plan).
+#   - Swap any HF model via YAML or `--model` / `--set blue_model.model_id=...`.
+
+profile_name: default_l4
+workflow: self_play
+backend: colab
+
+hardware:
+  name: colab_l4_24gb
+  gpu_tier: L4
+  backend_kind: colab
+  vram_gb: 24.0
+  supports_bf16: true
+  preferred_dtype: bfloat16
+  default_quantization: none
+  high_mem: false
+  estimated_cu_per_hour: 4.5
+  max_cu_budget: 25.0
+  max_batch_size: 8
+  max_context_tokens: 8192
+  recommended_param_range_b: [3.0, 9.7]
+  metadata:
+    architecture: Ada_Lovelace_sm89
+    notes: "Primary recommended GPU tier for 4B-9B BF16 probing and 4-bit QLoRA GRPO."
+
+blue_model:
+  model_id: Qwen/Qwen2.5-Coder-7B-Instruct
+  display_name: Qwen2.5-Coder-7B-Instruct
+  family: qwen2.5-coder
+  params_b: 7.62
+  architecture: dense
+  dtype: bfloat16
+  quantization: nf4
+  max_model_len: 8192
+  supports_thinking: false
+  prompt_strategy: default
+  trust_remote_code: false
+
+red_model:
+  model_id: deepseek-ai/DeepSeek-R1-0528-Qwen3-8B
+  display_name: DeepSeek-R1-0528-Qwen3-8B
+  family: deepseek_r1
+  params_b: 8.19
+  architecture: dense
+  dtype: bfloat16
+  quantization: nf4
+  max_model_len: 8192
+  supports_thinking: true
+  thinking_mode: medium
+  thinking_budget_tokens: 1536
+  prompt_strategy: deepseek_r1
+  trust_remote_code: false
+
+verifier:
+  base_url: http://127.0.0.1:8787
+  timeout_sec: 120.0
+  enable_sanitizers: true
+  verify_timeout_sec: 5.0
+  toolchain: x86_64_clang
+  sandbox_backend: seccomp_rlimit
+
+colab:
+  colab_bin: /home/antigravity/.local/bin/colab
+  execution_mode: managed
+  keep_session_alive: false
+  engine: auto
+  trainer_engine: unsloth
+  min_balance_cu: 10.0
+  timeout_sec: 1200.0
+  gpu_memory_utilization: 0.88
+  install_packages:
+    - vllm
+    - transformers
+    - accelerate
+    - bitsandbytes
+    - peft
+    - trl
+    - unsloth
+  session_prefix: obf-re-rl-l4
+  remote_work_dir: /content/obf_re_rl
+
+openai_compat:
+  base_url: http://127.0.0.1:8000/v1
+  api_key_env: OPENAI_API_KEY
+  timeout_sec: 120.0
+  max_retries: 3
+  retry_backoff_sec: 1.0
+  max_concurrency: 4
+
+generation:
+  temperature: 0.7
+  top_p: 0.95
+  max_tokens: 2048
+  seed: 42
+
+perturbation:
+  enabled: true
+  seed: 42
+  profile: medium
+  max_edits: 6
+
+grpo:
+  enabled: true
+  trainer_backend: colab_grpo
+  algorithm: grpo
+  group_size: 4
+  kl_coef: 0.04
+  learning_rate: 1.0e-5
+  lora_rank: 16
+  lora_alpha: 32
+  checkpoint_dir: artifacts/checkpoints_l4
+  hall_of_fame_dir: artifacts/hall_of_fame_l4
+  hall_of_fame_every_steps: 5
+
+probe:
+  roles: [blue, red]
+  num_tasks: 8
+  samples_per_task: 1
+  fuzz_count: 32
+  output_dir: artifacts/probe_l4
+  candidates:
+    - model_id: deepseek-ai/DeepSeek-R1-0528-Qwen3-8B
+      display_name: DeepSeek-R1-0528-Qwen3-8B
+      family: deepseek_r1
+      params_b: 8.19
+      architecture: dense
+      dtype: bfloat16
+      quantization: none
+      max_model_len: 8192
+      supports_thinking: true
+      thinking_mode: medium
+      thinking_budget_tokens: 1536
+      prompt_strategy: deepseek_r1
+      extra_engine_args:
+        enable_prefix_caching: true
+    - model_id: Qwen/Qwen3.5-4B
+      display_name: Qwen3.5-4B
+      family: qwen3
+      params_b: 4.66
+      architecture: hybrid
+      dtype: bfloat16
+      quantization: none
+      max_model_len: 8192
+      supports_thinking: true
+      thinking_mode: low
+      thinking_budget_tokens: 1024
+      prompt_strategy: qwen3
+    - model_id: ByteDance-Seed/Seed-Coder-8B-Reasoning-bf16
+      display_name: Seed-Coder-8B-Reasoning-bf16
+      family: seed_coder
+      params_b: 8.25
+      architecture: dense
+      dtype: bfloat16
+      quantization: none
+      max_model_len: 8192
+      supports_thinking: true
+      thinking_mode: medium
+      thinking_budget_tokens: 1536
+      prompt_strategy: deepseek_r1
+      extra_engine_args:
+        enable_prefix_caching: true
+    - model_id: Qwen/Qwen2.5-Coder-7B-Instruct
+      display_name: Qwen2.5-Coder-7B-Instruct
+      family: qwen2.5-coder
+      params_b: 7.62
+      architecture: dense
+      dtype: bfloat16
+      quantization: none
+      max_model_len: 8192
+      supports_thinking: false
+      prompt_strategy: default
+    - model_id: google/gemma-4-E4B-it
+      display_name: Gemma-4-E4B-it
+      family: gemma
+      params_b: 8.0
+      active_params_b: 4.5
+      architecture: hybrid
+      dtype: bfloat16
+      quantization: none
+      max_model_len: 8192
+      supports_thinking: true
+      thinking_mode: low
+      thinking_budget_tokens: 1024
+      prompt_strategy: gemma
+    - model_id: LLM4Binary/llm4decompile-6.7b-v1.6
+      display_name: LLM4Decompile-6.7B-v1.6
+      family: llm4decompile
+      params_b: 6.74
+      architecture: dense
+      dtype: bfloat16
+      quantization: none
+      max_model_len: 4096
+      supports_thinking: false
+      prompt_strategy: llm4decompile
+      extra_engine_args:
+        enable_prefix_caching: true
+    - model_id: AutoDecompiler/AutoDecompiler-6.7B-e2e
+      display_name: AutoDecompiler-6.7B-e2e
+      family: llm4decompile
+      params_b: 6.74
+      architecture: dense
+      dtype: bfloat16
+      quantization: none
+      max_model_len: 4096
+      supports_thinking: false
+      prompt_strategy: llm4decompile
+      extra_engine_args:
+        enable_prefix_caching: true
+
+self_play:
+  num_steps: 4
+  tasks_per_step: 4
+  group_size: 4
+  fuzz_count: 32
+  max_size_ratio: 8.0
+  max_runtime_ratio: 10.0
+  min_obf_expansion_ratio: 1.25
+  train_red_on_orig_if_blue_fails: true
+  output_dir: artifacts/self_play_l4

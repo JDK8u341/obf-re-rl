@@ -1,0 +1,196 @@
+# High-throughput NVIDIA A100 (40GB/80GB VRAM, Ampere sm_80, ~13.5 CU/hr) profile.
+#
+# Reserved for:
+#   - Full-BF16 9B-14B models (Qwen3.5-9B, Gemma-4-12B-it, Qwen3-14B) with 16K context.
+#   - High-throughput parallel GRPO rollout groups (group_size >= 8) after T4/L4 probing
+#     selects the winning base checkpoint.
+#   - Set `hardware.gpu_tier: A100_80GB` (and `vram_gb: 80.0`) when 80GB is needed.
+
+profile_name: default_a100
+workflow: self_play
+backend: colab
+
+hardware:
+  name: colab_a100_40gb
+  gpu_tier: A100
+  backend_kind: colab
+  vram_gb: 40.0
+  supports_bf16: true
+  preferred_dtype: bfloat16
+  default_quantization: none
+  high_mem: true
+  estimated_cu_per_hour: 13.5
+  max_cu_budget: 50.0
+  max_batch_size: 16
+  max_context_tokens: 16384
+  recommended_param_range_b: [7.0, 15.0]
+  metadata:
+    architecture: Ampere_sm80
+    notes: "High-throughput BF16 vLLM + Unsloth GRPO for 9B-14B models; avoid for small probes."
+
+blue_model:
+  model_id: Qwen/Qwen3.5-9B
+  display_name: Qwen3.5-9B
+  family: qwen3
+  params_b: 9.65
+  architecture: hybrid
+  dtype: bfloat16
+  quantization: none
+  max_model_len: 16384
+  supports_thinking: true
+  thinking_mode: medium
+  thinking_budget_tokens: 1536
+  prompt_strategy: qwen3
+  trust_remote_code: false
+
+red_model:
+  model_id: deepseek-ai/DeepSeek-R1-0528-Qwen3-8B
+  display_name: DeepSeek-R1-0528-Qwen3-8B
+  family: deepseek_r1
+  params_b: 8.19
+  architecture: dense
+  dtype: bfloat16
+  quantization: none
+  max_model_len: 16384
+  supports_thinking: true
+  thinking_mode: high
+  thinking_budget_tokens: 2048
+  prompt_strategy: deepseek_r1
+  trust_remote_code: false
+
+verifier:
+  base_url: http://127.0.0.1:8787
+  timeout_sec: 120.0
+  enable_sanitizers: true
+  verify_timeout_sec: 5.0
+  toolchain: x86_64_clang
+  sandbox_backend: seccomp_rlimit
+
+colab:
+  colab_bin: /home/antigravity/.local/bin/colab
+  execution_mode: managed
+  keep_session_alive: true
+  engine: vllm
+  trainer_engine: unsloth
+  min_balance_cu: 25.0
+  timeout_sec: 1800.0
+  gpu_memory_utilization: 0.90
+  install_packages:
+    - vllm
+    - transformers
+    - accelerate
+    - peft
+    - trl
+    - unsloth
+  session_prefix: obf-re-rl-a100
+  remote_work_dir: /content/obf_re_rl
+
+openai_compat:
+  base_url: http://127.0.0.1:8000/v1
+  api_key_env: OPENAI_API_KEY
+  timeout_sec: 180.0
+  max_retries: 3
+  retry_backoff_sec: 1.0
+  max_concurrency: 8
+
+generation:
+  temperature: 0.7
+  top_p: 0.95
+  max_tokens: 3072
+  seed: 42
+
+perturbation:
+  enabled: true
+  seed: 42
+  profile: heavy
+  max_edits: 8
+
+grpo:
+  enabled: true
+  trainer_backend: colab_grpo
+  algorithm: grpo
+  group_size: 8
+  kl_coef: 0.04
+  learning_rate: 1.0e-5
+  lora_rank: 32
+  lora_alpha: 64
+  checkpoint_dir: artifacts/checkpoints_a100
+  hall_of_fame_dir: artifacts/hall_of_fame_a100
+  hall_of_fame_every_steps: 5
+
+probe:
+  roles: [blue, red]
+  num_tasks: 12
+  samples_per_task: 2
+  fuzz_count: 64
+  output_dir: artifacts/probe_a100
+  candidates:
+    - model_id: Qwen/Qwen3.5-9B
+      display_name: Qwen3.5-9B
+      family: qwen3
+      params_b: 9.65
+      architecture: hybrid
+      dtype: bfloat16
+      quantization: none
+      max_model_len: 16384
+      supports_thinking: true
+      thinking_mode: medium
+      thinking_budget_tokens: 1536
+      prompt_strategy: qwen3
+    - model_id: google/gemma-4-12B-it
+      display_name: Gemma-4-12B-it
+      family: gemma
+      params_b: 11.96
+      architecture: dense
+      dtype: bfloat16
+      quantization: none
+      max_model_len: 16384
+      supports_thinking: true
+      thinking_mode: medium
+      thinking_budget_tokens: 1536
+      prompt_strategy: gemma
+    - model_id: Qwen/Qwen3-14B
+      display_name: Qwen3-14B
+      family: qwen3
+      params_b: 14.77
+      architecture: dense
+      dtype: bfloat16
+      quantization: none
+      max_model_len: 16384
+      supports_thinking: true
+      thinking_mode: medium
+      thinking_budget_tokens: 1536
+      prompt_strategy: qwen3
+    - model_id: deepseek-ai/DeepSeek-R1-0528-Qwen3-8B
+      display_name: DeepSeek-R1-0528-Qwen3-8B
+      family: deepseek_r1
+      params_b: 8.19
+      architecture: dense
+      dtype: bfloat16
+      quantization: none
+      max_model_len: 16384
+      supports_thinking: true
+      thinking_mode: high
+      thinking_budget_tokens: 2048
+      prompt_strategy: deepseek_r1
+    - model_id: AutoDecompiler/AutoDecompiler-6.7B-e2e
+      display_name: AutoDecompiler-6.7B-e2e
+      family: llm4decompile
+      params_b: 6.74
+      architecture: dense
+      dtype: bfloat16
+      quantization: none
+      max_model_len: 4096
+      supports_thinking: false
+      prompt_strategy: llm4decompile
+
+self_play:
+  num_steps: 10
+  tasks_per_step: 4
+  group_size: 8
+  fuzz_count: 64
+  max_size_ratio: 8.0
+  max_runtime_ratio: 10.0
+  min_obf_expansion_ratio: 1.25
+  train_red_on_orig_if_blue_fails: true
+  output_dir: artifacts/self_play_a100

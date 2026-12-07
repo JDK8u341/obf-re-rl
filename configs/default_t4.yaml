@@ -1,0 +1,177 @@
+# Economical NVIDIA T4 (16GB VRAM, Turing sm_75, ~1.9 CU/hr) profile for obf-re-rl.
+#
+# Best for:
+#   - Low-cost CU probing and 4-bit NF4 inference on <=4.5B open-weight models
+#     (300 GB/s bandwidth gives ~2.3x more tokens/CU than L4 for 4B NF4 probing).
+#   - Strictly enforces supports_bf16=false and float16/nf4 (Turing has NO native BF16
+#     or FlashAttention-2; do NOT use T4 for multi-step GRPO training).
+#   - Swap any HF model via `blue_model.model_id` or `--set blue_model.model_id=...`.
+
+profile_name: default_t4
+workflow: probe
+backend: colab
+
+hardware:
+  name: colab_t4_16gb
+  gpu_tier: T4
+  backend_kind: colab
+  vram_gb: 16.0
+  supports_bf16: false
+  preferred_dtype: float16
+  default_quantization: nf4
+  high_mem: false
+  estimated_cu_per_hour: 1.9
+  max_cu_budget: 10.0
+  max_batch_size: 4
+  max_context_tokens: 4096
+  recommended_param_range_b: [1.5, 4.5]
+  metadata:
+    architecture: Turing_sm75
+    notes: "No native BF16 or FlashAttention-2; use FP16 + 4-bit NF4 for <=4.5B probing."
+
+blue_model:
+  model_id: Qwen/Qwen3-4B-Thinking-2507
+  display_name: Qwen3-4B-Thinking-2507
+  family: qwen3
+  params_b: 4.02
+  architecture: dense
+  dtype: float16
+  quantization: nf4
+  max_model_len: 4096
+  supports_thinking: true
+  thinking_mode: low
+  thinking_budget_tokens: 768
+  prompt_strategy: qwen3
+  trust_remote_code: false
+
+red_model:
+  model_id: Qwen/Qwen3-4B-Thinking-2507
+  display_name: Qwen3-4B-Thinking-2507
+  family: qwen3
+  params_b: 4.02
+  architecture: dense
+  dtype: float16
+  quantization: nf4
+  max_model_len: 4096
+  supports_thinking: true
+  thinking_mode: low
+  thinking_budget_tokens: 1024
+  prompt_strategy: qwen3
+  trust_remote_code: false
+
+verifier:
+  base_url: http://127.0.0.1:8787
+  timeout_sec: 120.0
+  enable_sanitizers: true
+  verify_timeout_sec: 5.0
+  toolchain: x86_64_clang
+  sandbox_backend: seccomp_rlimit
+
+colab:
+  colab_bin: /home/antigravity/.local/bin/colab
+  execution_mode: managed
+  keep_session_alive: false
+  engine: transformers
+  trainer_engine: peft
+  min_balance_cu: 10.0
+  timeout_sec: 900.0
+  gpu_memory_utilization: 0.85
+  install_packages:
+    - transformers
+    - accelerate
+    - bitsandbytes
+    - peft
+  session_prefix: obf-re-rl-t4
+  remote_work_dir: /content/obf_re_rl
+
+openai_compat:
+  base_url: http://127.0.0.1:8000/v1
+  api_key_env: OPENAI_API_KEY
+  timeout_sec: 120.0
+  max_retries: 3
+  retry_backoff_sec: 1.0
+  max_concurrency: 2
+
+generation:
+  temperature: 0.6
+  top_p: 0.95
+  max_tokens: 1536
+  seed: 42
+
+perturbation:
+  enabled: true
+  seed: 42
+  profile: medium
+  max_edits: 6
+
+# T4 is inference-only in this profile; use NVIDIA L4 (native BF16) for GRPO training.
+grpo:
+  enabled: false
+  trainer_backend: colab_grpo
+  algorithm: grpo
+  group_size: 2
+  kl_coef: 0.04
+  learning_rate: 1.0e-5
+  lora_rank: 16
+  lora_alpha: 32
+  checkpoint_dir: artifacts/checkpoints_t4
+  hall_of_fame_dir: artifacts/hall_of_fame_t4
+  hall_of_fame_every_steps: 5
+
+probe:
+  roles: [blue, red]
+  num_tasks: 5
+  samples_per_task: 1
+  fuzz_count: 32
+  output_dir: artifacts/probe_t4
+  candidates:
+    - model_id: Qwen/Qwen3-4B-Thinking-2507
+      display_name: Qwen3-4B-Thinking-2507
+      family: qwen3
+      params_b: 4.02
+      architecture: dense
+      dtype: float16
+      quantization: nf4
+      max_model_len: 4096
+      supports_thinking: true
+      thinking_mode: low
+      thinking_budget_tokens: 768
+      prompt_strategy: qwen3
+      trust_remote_code: false
+    - model_id: XHToken/Spark-X2.6-4B
+      display_name: Spark-X2.6-4B
+      family: spark
+      params_b: 4.11
+      architecture: hybrid
+      dtype: float16
+      quantization: nf4
+      max_model_len: 4096
+      supports_thinking: true
+      thinking_mode: low
+      thinking_budget_tokens: 768
+      prompt_strategy: spark
+      trust_remote_code: true
+    - model_id: microsoft/Phi-4-mini-reasoning
+      display_name: Phi-4-mini-reasoning
+      family: phi4
+      params_b: 3.84
+      architecture: dense
+      dtype: float16
+      quantization: nf4
+      max_model_len: 4096
+      supports_thinking: true
+      thinking_mode: medium
+      thinking_budget_tokens: 768
+      prompt_strategy: phi4
+      trust_remote_code: false
+
+self_play:
+  num_steps: 2
+  tasks_per_step: 2
+  group_size: 2
+  fuzz_count: 32
+  max_size_ratio: 8.0
+  max_runtime_ratio: 10.0
+  min_obf_expansion_ratio: 1.25
+  train_red_on_orig_if_blue_fails: true
+  output_dir: artifacts/self_play_t4

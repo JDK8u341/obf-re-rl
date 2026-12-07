@@ -1,0 +1,587 @@
+"""YAML + CLI-override configuration loader and backend factories for ``obf-re-rl``.
+
+Enables swapping any 1.5B-14B Hugging Face model, prompt strategy, Colab GPU
+tier (T4/L4/A100), or inference/trainer backend purely via YAML or CLI flags.
+"""
+
+from __future__ import annotations
+
+import copy
+import logging
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any, Literal
+
+import yaml  # type: ignore[import-untyped]
+from pydantic import BaseModel, ConfigDict, Field
+
+from obf_re_rl.cloud import (
+    DEFAULT_COLAB_BIN,
+    InferenceBackend,
+    RLTrainerBackend,
+    create_inference_backend,
+    create_trainer_backend,
+)
+from obf_re_rl.protocol import (
+    HardwareProfile,
+    ModelSpec,
+    PerturbationSpec,
+    Role,
+)
+
+logger = logging.getLogger(__name__)
+
+
+def _default_probe_roles() -> list[Role]:
+    return ["blue", "red"]
+
+
+class ConfigModel(BaseModel):
+    """Strict Pydantic v2 base model for YAML orchestrator configurations."""
+
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+
+class VerifierConfig(ConfigModel):
+    """Connection and verification settings for the local Docker verifier."""
+
+    base_url: str = "http://127.0.0.1:8787"
+    uds_path: str | None = None
+    token: str | None = None
+    token_env: str = "OBF_RE_RL_TOKEN"
+    timeout_sec: float = Field(default=120.0, gt=0.0)
+    enable_sanitizers: bool = True
+    verify_timeout_sec: float = Field(default=5.0, gt=0.0, le=60.0)
+    toolchain: str | None = None
+    sandbox_backend: str | None = None
+    plugin_params: dict[str, Any] = Field(default_factory=dict)
+
+
+class ColabBackendConfig(ConfigModel):
+    """Settings for the Google Colab CLI cloud inference & GRPO trainer backend."""
+
+    colab_bin: str = DEFAULT_COLAB_BIN
+    config_path: str | None = None
+    execution_mode: Literal["managed", "ephemeral"] = "managed"
+    keep_session_alive: bool = False
+    engine: Literal["auto", "vllm", "transformers"] = "auto"
+    trainer_engine: Literal["auto", "unsloth", "peft"] = "auto"
+    min_balance_cu: float = Field(default=5.0, ge=0.0)
+    max_active_assignments: int | None = Field(default=None, ge=1)
+    timeout_sec: float = Field(default=900.0, gt=0.0)
+    gpu_memory_utilization: float = Field(default=0.88, gt=0.1, le=0.98)
+    install_packages: list[str] = Field(default_factory=list)
+    session_prefix: str = "obf-re-rl"
+    remote_work_dir: str = "/content/obf_re_rl"
+
+
+class OpenAICompatConfig(ConfigModel):
+    """Settings for OpenAI-compatible HTTP inference servers (vLLM/SGLang/Ollama)."""
+
+    base_url: str = "http://127.0.0.1:8000/v1"
+    api_key: str | None = None
+    api_key_env: str = "OPENAI_API_KEY"
+    timeout_sec: float = Field(default=120.0, gt=0.0)
+    max_retries: int = Field(default=3, ge=0)
+    retry_backoff_sec: float = Field(default=1.0, ge=0.0)
+    max_concurrency: int = Field(default=4, ge=1)
+    extra_headers: dict[str, str] = Field(default_factory=dict)
+    default_extra_body: dict[str, Any] = Field(default_factory=dict)
+
+
+class GenerationConfig(ConfigModel):
+    """Default decoding hyperparameters for Blue and Red rollouts."""
+
+    temperature: float = Field(default=0.7, ge=0.0, le=2.0)
+    top_p: float = Field(default=0.95, gt=0.0, le=1.0)
+    max_tokens: int = Field(default=2048, ge=1)
+    stop: list[str] = Field(default_factory=list)
+    seed: int | None = 42
+
+
+class GRPOConfig(ConfigModel):
+    """Decoupled cloud LoRA GRPO update settings."""
+
+    enabled: bool = False
+    trainer_backend: str = "colab_grpo"
+    algorithm: str = "grpo"
+    group_size: int = Field(default=4, ge=1)
+    kl_coef: float = Field(default=0.04, ge=0.0)
+    learning_rate: float = Field(default=1e-5, gt=0.0)
+    lora_rank: int = Field(default=16, ge=1)
+    lora_alpha: int = Field(default=32, ge=1)
+    checkpoint_dir: str = "artifacts/checkpoints"
+    hall_of_fame_dir: str = "artifacts/hall_of_fame"
+    hall_of_fame_every_steps: int = Field(default=5, ge=1)
+    plugin_params: dict[str, Any] = Field(default_factory=dict)
+
+
+class ProbeConfig(ConfigModel):
+    """Settings for CU-efficient model probing workflow (``probe``)."""
+
+    roles: list[Role] = Field(default_factory=_default_probe_roles)
+    num_tasks: int = Field(default=5, ge=1)
+    project: str | None = None
+    task_ids: list[str] = Field(default_factory=list)
+    candidates: list[ModelSpec] = Field(default_factory=list)
+    samples_per_task: int = Field(default=1, ge=1)
+    fuzz_count: int = Field(default=32, ge=0)
+    output_dir: str = "artifacts/probe"
+
+
+class SelfPlayConfig(ConfigModel):
+    """Settings for adversarial Blue<->Red self-play workflow (``self_play``)."""
+
+    num_steps: int = Field(default=2, ge=1)
+    tasks_per_step: int = Field(default=2, ge=1)
+    group_size: int = Field(default=2, ge=1)
+    project: str | None = None
+    fuzz_count: int = Field(default=32, ge=0)
+    max_size_ratio: float = Field(default=8.0, gt=0.0)
+    max_runtime_ratio: float = Field(default=10.0, gt=0.0)
+    min_obf_expansion_ratio: float = Field(default=1.25, gt=0.0)
+    train_red_on_orig_if_blue_fails: bool = True
+    output_dir: str = "artifacts/self_play"
+
+
+class OrchestratorConfig(ConfigModel):
+    """Top-level YAML configuration for ``obf-re-rl`` probing and self-play."""
+
+    profile_name: str = "default"
+    workflow: str = "self_play"
+    backend: str = "colab"
+    hardware: HardwareProfile
+    blue_model: ModelSpec
+    red_model: ModelSpec | None = None
+    verifier: VerifierConfig = Field(default_factory=VerifierConfig)
+    colab: ColabBackendConfig = Field(default_factory=ColabBackendConfig)
+    openai_compat: OpenAICompatConfig = Field(default_factory=OpenAICompatConfig)
+    generation: GenerationConfig = Field(default_factory=GenerationConfig)
+    perturbation: PerturbationSpec = Field(default_factory=PerturbationSpec)
+    grpo: GRPOConfig = Field(default_factory=GRPOConfig)
+    probe: ProbeConfig = Field(default_factory=ProbeConfig)
+    self_play: SelfPlayConfig = Field(default_factory=SelfPlayConfig)
+    plugin_params: dict[str, Any] = Field(default_factory=dict)
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+    @property
+    def effective_red_model(self) -> ModelSpec:
+        return self.red_model if self.red_model is not None else self.blue_model
+
+
+# Preset catalog of live-verified open-weight models (see docs/model_survey.md)
+# so users can pass either a short preset alias OR any Hugging Face repo ID.
+MODEL_PRESETS: dict[str, ModelSpec] = {
+    "qwen3-4b-thinking": ModelSpec(
+        model_id="Qwen/Qwen3-4B-Thinking-2507",
+        display_name="Qwen3-4B-Thinking-2507",
+        family="qwen3",
+        params_b=4.02,
+        architecture="dense",
+        dtype="auto",
+        max_model_len=8192,
+        supports_thinking=True,
+        thinking_mode="low",
+        thinking_budget_tokens=1024,
+        prompt_strategy="qwen3",
+    ),
+    "qwen3-4b": ModelSpec(
+        model_id="Qwen/Qwen3-4B",
+        display_name="Qwen3-4B",
+        family="qwen3",
+        params_b=4.02,
+        architecture="dense",
+        dtype="auto",
+        max_model_len=8192,
+        supports_thinking=True,
+        thinking_mode="low",
+        thinking_budget_tokens=1024,
+        prompt_strategy="qwen3",
+    ),
+    "spark-x2.6-4b": ModelSpec(
+        model_id="XHToken/Spark-X2.6-4B",
+        display_name="Spark-X2.6-4B",
+        family="spark",
+        params_b=4.11,
+        architecture="hybrid",
+        dtype="auto",
+        max_model_len=8192,
+        supports_thinking=True,
+        thinking_mode="low",
+        thinking_budget_tokens=1024,
+        prompt_strategy="spark",
+        trust_remote_code=True,
+    ),
+    "phi4-mini-reasoning": ModelSpec(
+        model_id="microsoft/Phi-4-mini-reasoning",
+        display_name="Phi-4-mini-reasoning",
+        family="phi4",
+        params_b=3.84,
+        architecture="dense",
+        dtype="auto",
+        max_model_len=8192,
+        supports_thinking=True,
+        thinking_mode="medium",
+        thinking_budget_tokens=1024,
+        prompt_strategy="phi4",
+    ),
+    "qwen3.5-4b": ModelSpec(
+        model_id="Qwen/Qwen3.5-4B",
+        display_name="Qwen3.5-4B",
+        family="qwen3",
+        params_b=4.66,
+        architecture="hybrid",
+        dtype="auto",
+        max_model_len=8192,
+        supports_thinking=True,
+        thinking_mode="low",
+        thinking_budget_tokens=1024,
+        prompt_strategy="qwen3",
+    ),
+    "qwen3.5-9b": ModelSpec(
+        model_id="Qwen/Qwen3.5-9B",
+        display_name="Qwen3.5-9B",
+        family="qwen3",
+        params_b=9.65,
+        architecture="hybrid",
+        dtype="auto",
+        max_model_len=8192,
+        supports_thinking=True,
+        thinking_mode="medium",
+        thinking_budget_tokens=1536,
+        prompt_strategy="qwen3",
+    ),
+    "qwen3-14b": ModelSpec(
+        model_id="Qwen/Qwen3-14B",
+        display_name="Qwen3-14B",
+        family="qwen3",
+        params_b=14.77,
+        architecture="dense",
+        dtype="auto",
+        max_model_len=16384,
+        supports_thinking=True,
+        thinking_mode="medium",
+        thinking_budget_tokens=1536,
+        prompt_strategy="qwen3",
+    ),
+    "qwen2.5-coder-7b": ModelSpec(
+        model_id="Qwen/Qwen2.5-Coder-7B-Instruct",
+        display_name="Qwen2.5-Coder-7B-Instruct",
+        family="qwen2.5-coder",
+        params_b=7.62,
+        architecture="dense",
+        dtype="auto",
+        max_model_len=8192,
+        supports_thinking=False,
+        prompt_strategy="default",
+    ),
+    "deepseek-r1-qwen3-8b": ModelSpec(
+        model_id="deepseek-ai/DeepSeek-R1-0528-Qwen3-8B",
+        display_name="DeepSeek-R1-0528-Qwen3-8B",
+        family="deepseek_r1",
+        params_b=8.19,
+        architecture="dense",
+        dtype="auto",
+        max_model_len=8192,
+        supports_thinking=True,
+        thinking_mode="medium",
+        thinking_budget_tokens=1536,
+        prompt_strategy="deepseek_r1",
+    ),
+    "deepseek-r1-7b": ModelSpec(
+        model_id="deepseek-ai/DeepSeek-R1-Distill-Qwen-7B",
+        display_name="DeepSeek-R1-Distill-Qwen-7B",
+        family="deepseek_r1",
+        params_b=7.62,
+        architecture="dense",
+        dtype="auto",
+        max_model_len=8192,
+        supports_thinking=True,
+        thinking_mode="medium",
+        thinking_budget_tokens=1536,
+        prompt_strategy="deepseek_r1",
+    ),
+    "seed-coder-8b-reasoning": ModelSpec(
+        model_id="ByteDance-Seed/Seed-Coder-8B-Reasoning-bf16",
+        display_name="Seed-Coder-8B-Reasoning-bf16",
+        family="seed_coder",
+        params_b=8.25,
+        architecture="dense",
+        dtype="auto",
+        max_model_len=8192,
+        supports_thinking=True,
+        thinking_mode="medium",
+        thinking_budget_tokens=1536,
+        prompt_strategy="deepseek_r1",
+    ),
+    "gemma4-e4b": ModelSpec(
+        model_id="google/gemma-4-E4B-it",
+        display_name="Gemma-4-E4B-it",
+        family="gemma",
+        params_b=8.0,
+        active_params_b=4.5,
+        architecture="hybrid",
+        dtype="auto",
+        max_model_len=8192,
+        supports_thinking=True,
+        thinking_mode="low",
+        thinking_budget_tokens=1024,
+        prompt_strategy="gemma",
+    ),
+    "gemma4-12b": ModelSpec(
+        model_id="google/gemma-4-12B-it",
+        display_name="Gemma-4-12B-it",
+        family="gemma",
+        params_b=11.96,
+        architecture="dense",
+        dtype="auto",
+        max_model_len=16384,
+        supports_thinking=True,
+        thinking_mode="medium",
+        thinking_budget_tokens=1536,
+        prompt_strategy="gemma",
+    ),
+    "llm4decompile-6.7b": ModelSpec(
+        model_id="LLM4Binary/llm4decompile-6.7b-v1.6",
+        display_name="LLM4Decompile-6.7B-v1.6",
+        family="llm4decompile",
+        params_b=6.74,
+        architecture="dense",
+        dtype="auto",
+        max_model_len=4096,
+        supports_thinking=False,
+        prompt_strategy="llm4decompile",
+    ),
+    "autodecompiler-6.7b": ModelSpec(
+        model_id="AutoDecompiler/AutoDecompiler-6.7B-e2e",
+        display_name="AutoDecompiler-6.7B-e2e",
+        family="llm4decompile",
+        params_b=6.74,
+        architecture="dense",
+        dtype="auto",
+        max_model_len=4096,
+        supports_thinking=False,
+        prompt_strategy="llm4decompile",
+    ),
+}
+
+
+def resolve_model_spec(model_or_id: str | ModelSpec) -> ModelSpec:
+    """Resolve a preset alias, arbitrary HF repo ID, or existing :class:`ModelSpec`."""
+    if isinstance(model_or_id, ModelSpec):
+        return model_or_id
+    key = model_or_id.strip()
+    if key.lower() in MODEL_PRESETS:
+        return MODEL_PRESETS[key.lower()].model_copy(deep=True)
+    for preset in MODEL_PRESETS.values():
+        if preset.model_id.lower() == key.lower():
+            return preset.model_copy(deep=True)
+    lower = key.lower()
+    strategy = "default"
+    supports_thinking = False
+    trust_remote_code = False
+    if "spark" in lower:
+        strategy = "spark"
+        supports_thinking = True
+        trust_remote_code = True
+    elif "qwen3" in lower:
+        strategy = "qwen3"
+        supports_thinking = True
+    elif "deepseek-r1" in lower or "r1-0528" in lower or "seed-coder" in lower:
+        strategy = "deepseek_r1"
+        supports_thinking = True
+    elif "gemma" in lower:
+        strategy = "gemma"
+        supports_thinking = "gemma-4" in lower
+    elif "phi-4" in lower and "reasoning" in lower:
+        strategy = "phi4"
+        supports_thinking = True
+    elif "llm4decompile" in lower or "autodecompiler" in lower:
+        strategy = "llm4decompile"
+    return ModelSpec(
+        model_id=key,
+        display_name=key.split("/")[-1],
+        prompt_strategy=strategy,
+        supports_thinking=supports_thinking,
+        trust_remote_code=trust_remote_code,
+    )
+
+
+def resolve_model_for_hardware(model: ModelSpec, hardware: HardwareProfile) -> ModelSpec:
+    """Return a hardware-compatible copy of ``model`` enforcing T4/L4/A100 safety."""
+    explicit_quant = "quantization" in model.model_fields_set
+    updated = model.model_copy(deep=True)
+    coerced_for_non_bf16 = False
+
+    # T4 (Turing sm_75) cannot run native bfloat16.
+    if hardware.gpu_tier == "T4" or not hardware.supports_bf16:
+        if updated.dtype in {"auto", "bfloat16"}:
+            if updated.dtype == "bfloat16":
+                logger.warning(
+                    "Model %s requested bfloat16 on %s (no native BF16); switching to float16.",
+                    updated.model_id,
+                    hardware.gpu_tier,
+                )
+            updated.dtype = "float16"
+            coerced_for_non_bf16 = True
+    elif updated.dtype == "auto":
+        updated.dtype = hardware.preferred_dtype
+
+    # Preserve an explicitly configured `quantization: none` on BF16-capable hardware
+    # (e.g. L4 BF16 vLLM probes), while still defaulting to `hardware.default_quantization`
+    # when quantization was left unset or when BF16/auto was coerced onto T4 (16GB).
+    if (
+        updated.quantization == "none"
+        and hardware.default_quantization != "none"
+        and (not explicit_quant or coerced_for_non_bf16)
+    ):
+        updated.quantization = hardware.default_quantization
+
+    if updated.max_model_len > hardware.max_context_tokens:
+        updated.max_model_len = hardware.max_context_tokens
+
+    min_p, max_p = hardware.recommended_param_range_b
+    if updated.params_b > max_p:
+        logger.warning(
+            "Model %s (%.1fB) exceeds recommended range [%.1fB, %.1fB] for %s (%.0fGB VRAM); "
+            "ensure 4-bit quantization is enabled or move to a larger GPU tier.",
+            updated.model_id,
+            updated.params_b,
+            min_p,
+            max_p,
+            hardware.gpu_tier,
+            hardware.vram_gb,
+        )
+    return updated
+
+
+def parse_override_value(raw: str) -> Any:
+    """Parse a CLI ``--set key=value`` scalar/list/dict using safe YAML parsing."""
+    return yaml.safe_load(raw)
+
+
+def apply_dotted_overrides(
+    data: dict[str, Any],
+    overrides: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Apply dotted-path overrides (e.g. ``blue_model.model_id``) onto a config dict."""
+    merged = copy.deepcopy(data)
+    for dotted_key, value in overrides.items():
+        parts = [p for p in dotted_key.split(".") if p]
+        if not parts:
+            continue
+        cursor: Any = merged
+        for part in parts[:-1]:
+            if part not in cursor or not isinstance(cursor[part], dict):
+                cursor[part] = {}
+            cursor = cursor[part]
+        cursor[parts[-1]] = value
+    return merged
+
+
+def load_config(
+    path: str | Path,
+    *,
+    overrides: Mapping[str, Any] | None = None,
+) -> OrchestratorConfig:
+    """Load, override, and validate an :class:`OrchestratorConfig` from YAML."""
+    cfg_path = Path(path)
+    raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError(f"Expected YAML mapping in {cfg_path}, got {type(raw).__name__}.")
+    if overrides:
+        raw = apply_dotted_overrides(raw, overrides)
+    return OrchestratorConfig.model_validate(raw)
+
+
+def build_inference_backend_from_config(
+    config: OrchestratorConfig,
+    **extra_kwargs: Any,
+) -> InferenceBackend:
+    """Instantiate the configured inference backend plugin via ``INFERENCE_BACKEND_REGISTRY``."""
+    kind = config.backend
+    if kind == "colab":
+        kwargs: dict[str, Any] = {
+            "hardware": config.hardware,
+            "colab_bin": config.colab.colab_bin,
+            "config_path": config.colab.config_path,
+            "execution_mode": config.colab.execution_mode,
+            "keep_session_alive": config.colab.keep_session_alive,
+            "engine": config.colab.engine,
+            "min_balance_cu": config.colab.min_balance_cu,
+            "max_cu_budget": config.hardware.max_cu_budget,
+            "max_active_assignments": config.colab.max_active_assignments,
+            "timeout_sec": config.colab.timeout_sec,
+            "gpu_memory_utilization": config.colab.gpu_memory_utilization,
+            "install_packages": config.colab.install_packages,
+            "session_prefix": config.colab.session_prefix,
+            "remote_work_dir": config.colab.remote_work_dir,
+        }
+        kwargs.update(config.plugin_params)
+        kwargs.update(extra_kwargs)
+        return create_inference_backend("colab", **kwargs)
+
+    if kind == "openai_compat":
+        kwargs = {
+            "base_url": config.openai_compat.base_url,
+            "api_key": config.openai_compat.api_key,
+            "api_key_env": config.openai_compat.api_key_env,
+            "timeout_sec": config.openai_compat.timeout_sec,
+            "max_retries": config.openai_compat.max_retries,
+            "retry_backoff_sec": config.openai_compat.retry_backoff_sec,
+            "max_concurrency": config.openai_compat.max_concurrency,
+            "gpu_tier": config.hardware.gpu_tier,
+            "extra_headers": config.openai_compat.extra_headers,
+            "default_extra_body": config.openai_compat.default_extra_body,
+        }
+        kwargs.update(config.plugin_params)
+        kwargs.update(extra_kwargs)
+        return create_inference_backend("openai_compat", **kwargs)
+
+    if kind == "mock":
+        kwargs = dict(config.plugin_params)
+        kwargs.update(extra_kwargs)
+        return create_inference_backend("mock", **kwargs)
+
+    # Custom user-registered inference backend plugin.
+    kwargs = {"hardware": config.hardware, **config.plugin_params, **extra_kwargs}
+    return create_inference_backend(kind, **kwargs)
+
+
+def build_trainer_backend_from_config(
+    config: OrchestratorConfig,
+    **extra_kwargs: Any,
+) -> RLTrainerBackend:
+    """Instantiate the configured RL trainer backend via ``TRAINER_BACKEND_REGISTRY``."""
+    kind = config.grpo.trainer_backend
+    if not config.grpo.enabled:
+        return create_trainer_backend("noop")
+
+    if kind == "colab_grpo":
+        kwargs: dict[str, Any] = {
+            "hardware": config.hardware,
+            "colab_bin": config.colab.colab_bin,
+            "config_path": config.colab.config_path,
+            "trainer_engine": config.colab.trainer_engine,
+            "min_balance_cu": config.colab.min_balance_cu,
+            "max_cu_budget": config.hardware.max_cu_budget,
+            "max_active_assignments": config.colab.max_active_assignments,
+            "timeout_sec": max(config.colab.timeout_sec, 1800.0),
+            "install_packages": config.colab.install_packages,
+            "session_prefix": config.colab.session_prefix,
+            "remote_work_dir": f"{config.colab.remote_work_dir.rstrip('/')}_train",
+            "hall_of_fame_root": config.grpo.hall_of_fame_dir,
+        }
+        kwargs.update(config.grpo.plugin_params)
+        kwargs.update(extra_kwargs)
+        return create_trainer_backend("colab_grpo", **kwargs)
+
+    if kind in {"mock", "noop"}:
+        kwargs = dict(config.grpo.plugin_params)
+        if kind == "mock":
+            kwargs.setdefault("checkpoint_root", config.grpo.checkpoint_dir)
+        kwargs.update(extra_kwargs)
+        return create_trainer_backend(kind, **kwargs)
+
+    kwargs = {"hardware": config.hardware, **config.grpo.plugin_params, **extra_kwargs}
+    return create_trainer_backend(kind, **kwargs)
