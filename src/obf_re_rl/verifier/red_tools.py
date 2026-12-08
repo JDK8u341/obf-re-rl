@@ -45,6 +45,7 @@ MAX_TOOL_OUTPUT_CHARS = 16 * 1024
 MAX_PYTHON_SCRIPT_BYTES = 32 * 1024
 MAX_VECTORS_PER_PROBE = 8
 MAX_PREVIEW_LINES = 200
+DEFAULT_SESSION_TTL_SEC: float = P.DEFAULT_RED_SESSION_TTL_SEC  # 1800.0s for multi-turn agentic batches on slower L4/dense models
 PY_SANDBOX_MEM_MB = 1536  # Unicorn JIT reserves ~1 GiB virtual space; blocks >=1 GiB heap/bytearray bombs
 
 TOOL_COST_WEIGHTS: dict[str, float] = {
@@ -1111,6 +1112,9 @@ class RedReToolSandbox(sb.SandboxBackend):
             if req.sandbox_backend in (None, "", "red_re_tool_sandbox")
             else req.sandbox_backend
         )
+        ttl_sec = float(
+            req.session_ttl_sec if req.session_ttl_sec is not None else DEFAULT_SESSION_TTL_SEC
+        )
         sess = RedSession(
             session_id=session_id,
             task=req.task,
@@ -1130,7 +1134,7 @@ class RedReToolSandbox(sb.SandboxBackend):
             probe_budget=req.probe_budget,
             remaining_probes=req.probe_budget,
             tool_timeout_sec=req.tool_timeout_sec,
-            expires_at=time.monotonic() + req.session_ttl_sec,
+            expires_at=time.monotonic() + ttl_sec,
             allowed_tools=allowed,
             episode_id=req.episode_id,
             model_id=req.model_id,
@@ -1163,7 +1167,11 @@ class RedReToolSandbox(sb.SandboxBackend):
             obfuscated_metrics=obf_metrics,
             obfuscated_disassembly_preview=preview,
             obfuscated_disassembly_sha256=obf_metrics.sha256,
-            metadata={"toolchain": tc.name, "disasm_lines": len(disasm_lines)},
+            metadata={
+                "toolchain": tc.name,
+                "disasm_lines": len(disasm_lines),
+                "session_ttl_sec": ttl_sec,
+            },
         )
 
     def _get_session(self, session_id: str) -> RedSession:
@@ -1335,6 +1343,7 @@ def get_red_sandbox() -> RedReToolSandbox:
 
 
 __all__ = [
+    "DEFAULT_SESSION_TTL_SEC",
     "RedReToolSandbox",
     "RedSession",
     "ToolExecResult",

@@ -635,3 +635,54 @@ def test_git_hygiene_and_gitignore(repo_root: Path) -> None:
         path_str = line[3:].strip()
         assert not path_str.endswith((".so", ".o", ".token", ".env")), f"Unignored artifact: {path_str}"
         assert not path_str.startswith("artifacts/"), f"Unignored artifacts dir: {path_str}"
+
+
+def test_red_session_ttl_default_1800_and_budget_forcing_protocol_compat(
+    sample_target_task: TargetFunctionSpec,
+    sample_model_spec: ModelSpec,
+) -> None:
+    """Regression: default Red session TTL is 1800.0s across protocol/config/verifier with full backward compat."""
+    from obf_re_rl.orchestrator.config import AgenticConfig, GenerationConfig
+    from obf_re_rl.protocol import DEFAULT_RED_SESSION_TTL_SEC
+    from obf_re_rl.verifier.red_tools import DEFAULT_SESSION_TTL_SEC
+
+    assert float(DEFAULT_RED_SESSION_TTL_SEC) == 1800.0
+    assert float(DEFAULT_SESSION_TTL_SEC) == 1800.0
+
+    default_req = StartRedSessionRequest(task=sample_target_task)
+    assert default_req.session_ttl_sec == pytest.approx(1800.0)
+
+    # Explicit smaller/custom TTLs remain fully backward compatible.
+    legacy_req = StartRedSessionRequest(task=sample_target_task, session_ttl_sec=300.0)
+    assert legacy_req.session_ttl_sec == pytest.approx(300.0)
+    short_req = StartRedSessionRequest(task=sample_target_task, session_ttl_sec=0.5)
+    assert short_req.session_ttl_sec == pytest.approx(0.5)
+
+    assert AgenticConfig().session_ttl_sec == pytest.approx(1800.0)
+    assert GenerationConfig().budget_forcing_tokens is None
+    assert GenerationConfig(budget_forcing_tokens=1536).budget_forcing_tokens == 1536
+
+    # ModelSpec & InferenceRequest accept optional budget_forcing_tokens and round-trip JSON cleanly.
+    bf_model = sample_model_spec.model_copy(update={"budget_forcing_tokens": 1536})
+    bf_req = InferenceRequest(
+        request_id="req-bf-1",
+        model=bf_model,
+        messages=[{"role": "user", "content": "deobfuscate"}],
+        max_tokens=3072,
+        budget_forcing_tokens=1536,
+    )
+    assert InferenceRequest.model_validate_json(bf_req.model_dump_json()) == bf_req
+    assert InferenceRequest(
+        request_id="req-bf-none",
+        model=sample_model_spec,
+        prompt="hi",
+    ).budget_forcing_tokens is None
+
+    with pytest.raises(ValidationError):
+        InferenceRequest(
+            request_id="req-bf-bad",
+            model=sample_model_spec,
+            prompt="hi",
+            budget_forcing_tokens=-1,
+        )
+

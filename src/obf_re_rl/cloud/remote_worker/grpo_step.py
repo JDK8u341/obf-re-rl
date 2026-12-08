@@ -38,6 +38,7 @@ import sys
 import tarfile
 import time
 from collections import defaultdict
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -52,6 +53,33 @@ _ROUTER_PARAM_TOKENS: tuple[str, ...] = (
     ".block_sparse_moe.gate.",
     ".moe.gate.",
     ".feed_forward.gate.",
+)
+
+_VISION_AUDIO_PATH_TOKENS: tuple[str, ...] = (
+    ".vision_tower.",
+    ".vision_model.",
+    ".visual.",
+    ".visual_",
+    ".multi_modal_projector.",
+    ".mm_projector.",
+    ".audio_tower.",
+    ".audio_model.",
+    ".embed_vision.",
+    ".embed_audio.",
+)
+
+_UNSUPPORTED_LORA_WRAPPER_TOKENS: tuple[str, ...] = (
+    "clippablelinear",
+)
+
+DEFAULT_LORA_TARGET_LEAVES: tuple[str, ...] = (
+    "q_proj",
+    "k_proj",
+    "v_proj",
+    "o_proj",
+    "gate_proj",
+    "up_proj",
+    "down_proj",
 )
 
 _DOWNLOAD_IGNORE_PATTERNS: tuple[tuple[str, list[str]], ...] = (
@@ -78,6 +106,117 @@ def resolve_ignore_patterns(model_id: str) -> list[str]:
         if needle in lower:
             patterns.extend(pats)
     return list(dict.fromkeys(patterns))
+
+
+def _is_peft_supported_linear_module(mod: Any) -> bool:
+    """Return True only for actual PEFT-supported linear layers (excluding ``*ClippableLinear`` wrappers)."""
+    import torch.nn as nn  # type: ignore[import-not-found]
+
+    cls_name = type(mod).__name__
+    cls_low = cls_name.lower()
+    if any(tok in cls_low for tok in _UNSUPPORTED_LORA_WRAPPER_TOKENS):
+        return False
+    return isinstance(mod, nn.Linear) or cls_name == "Conv1D"
+
+
+def _is_excluded_lora_path(
+    mod_name: str,
+    *,
+    exclude_vision: bool = True,
+    exclude_routers: bool = True,
+) -> bool:
+    dotted = f".{mod_name.lower()}."
+    if exclude_vision and any(tok in dotted for tok in _VISION_AUDIO_PATH_TOKENS):
+        return True
+    if exclude_routers:
+        if "shared_domain_expert" in dotted:
+            return True
+        if any(tok in dotted for tok in _ROUTER_PARAM_TOKENS):
+            return True
+        leaf = mod_name.split(".")[-1].lower()
+        if leaf in {"gate", "router"}:
+            return True
+    return False
+
+
+def select_lora_target_modules(
+    model: Any,
+    candidate_leaves: Sequence[str] | None = None,
+    *,
+    exclude_vision: bool = True,
+    exclude_routers: bool = True,
+    exclude_expanded_blocks: bool = False,
+) -> list[str]:
+    """Select PEFT-safe LoRA ``target_modules`` on text-only AND multimodal/VLM models.
+
+    On multimodal/VLM models like ``google/gemma-4-26B-A4B-it``, vision-tower layers
+    use ``Gemma4ClippableLinear`` wrappers named ``q_proj``/``k_proj``/``v_proj``/``o_proj``.
+    Passing bare leaf names to PEFT crashes with ``ValueError: Target module
+    Gemma4ClippableLinear is not supported``.
+
+    When every matching leaf in ``model`` is a clean, non-excluded linear layer,
+    returns the concise leaf-name list (optimal for PEFT & Unsloth). Whenever ANY
+    matching leaf is an unsupported wrapper (e.g. ``*ClippableLinear``) or resides
+    inside an excluded vision/audio/router/expanded subtree, returns the exact full
+    dotted module names of ONLY the supported language-model linear modules.
+    """
+    leaves = tuple(candidate_leaves) if candidate_leaves is not None else DEFAULT_LORA_TARGET_LEAVES
+    leaf_set = set(leaves)
+
+    expanded_prefixes: tuple[str, ...] = ()
+    if exclude_expanded_blocks:
+        expanded_prefixes = tuple(
+            f"{mname}."
+            for mname, m in model.named_modules()
+            if mname and getattr(m, "_obf_re_rl_expanded_block", False)
+        )
+
+    accepted_full: list[str] = []
+    accepted_leaves: set[str] = set()
+    rejected_matching_leaf: list[str] = []
+    wrapper_inner_fallbacks: list[str] = []
+
+    for mod_name, mod in model.named_modules():
+        if not mod_name:
+            continue
+        leaf = mod_name.split(".")[-1]
+        if leaf not in leaf_set:
+            continue
+
+        in_expanded = bool(
+            expanded_prefixes
+            and any(mod_name.startswith(pref) or f"{mod_name}." == pref for pref in expanded_prefixes)
+        )
+        excluded = in_expanded or _is_excluded_lora_path(
+            mod_name,
+            exclude_vision=exclude_vision,
+            exclude_routers=exclude_routers,
+        )
+        supported = _is_peft_supported_linear_module(mod)
+
+        if not excluded and supported:
+            accepted_full.append(mod_name)
+            accepted_leaves.add(leaf)
+        else:
+            rejected_matching_leaf.append(mod_name)
+            # If a non-excluded language wrapper (e.g. ClippableLinear) wraps an inner `.linear`,
+            # record it as a fallback in case no direct nn.Linear matches exist.
+            if not excluded and not supported:
+                inner_lin = getattr(mod, "linear", None)
+                if inner_lin is not None and _is_peft_supported_linear_module(inner_lin):
+                    wrapper_inner_fallbacks.append(f"{mod_name}.linear")
+
+    if not accepted_full and wrapper_inner_fallbacks:
+        return wrapper_inner_fallbacks
+
+    if not accepted_full:
+        return list(leaves)
+
+    if rejected_matching_leaf:
+        # Must use exact full module paths so PEFT never matches rejected vision/ClippableLinear leaves!
+        return accepted_full
+
+    return [leaf for leaf in leaves if leaf in accepted_leaves]
 
 
 def compute_group_advantages(
@@ -1220,16 +1359,9 @@ def _load_trainable_model(
         except Exception:
             local_model_ref = model_id
 
-    # Router gate weights are explicitly excluded from LoRA target_modules.
-    target_modules = [
-        "q_proj",
-        "k_proj",
-        "v_proj",
-        "o_proj",
-        "gate_proj",
-        "up_proj",
-        "down_proj",
-    ]
+    # Router gate weights, vision/audio towers, and unsupported wrappers (e.g.
+    # Gemma4ClippableLinear) are strictly excluded from LoRA target_modules.
+    candidate_leaves = list(DEFAULT_LORA_TARGET_LEAVES)
 
     use_unsloth = trainer_engine == "unsloth"
     if trainer_engine == "auto":
@@ -1252,6 +1384,12 @@ def _load_trainable_model(
             trust_remote_code=trust_remote,
         )
         if not resume_adapter_dir:
+            target_modules = select_lora_target_modules(
+                model,
+                candidate_leaves=candidate_leaves,
+                exclude_vision=True,
+                exclude_routers=True,
+            )
             model = FastLanguageModel.get_peft_model(
                 model,
                 r=lora_rank,
@@ -1307,6 +1445,12 @@ def _load_trainable_model(
         if resume_adapter_dir:
             model = PeftModel.from_pretrained(base_model, resume_adapter_dir, is_trainable=True)
         else:
+            target_modules = select_lora_target_modules(
+                base_model,
+                candidate_leaves=candidate_leaves,
+                exclude_vision=True,
+                exclude_routers=True,
+            )
             lora_cfg = LoraConfig(
                 r=lora_rank,
                 lora_alpha=lora_alpha,

@@ -1,9 +1,13 @@
-# Recommended NVIDIA L4 (24GB VRAM, Ada Lovelace sm_89, ~4.5 CU/hr) profile for obf-re-rl.
+# Recommended NVIDIA L4 (24GB VRAM, Ada Lovelace sm_89, 2.73 CU/hr live-verified) profile for obf-re-rl.
 #
-# Primary sweet spot for 4B-9B probing and Unsloth/TRL LoRA GRPO self-play:
-#   - Native BF16 + FlashAttention-2 support (~3x cheaper per hour than A100).
-#   - All candidate HF IDs below are live-verified Apache-2.0/MIT and UNGATED
-#     (see docs/model_survey.md for VRAM math & <10 CU probing plan).
+# Live-verified compact & distillation sweet spot (docs/probe_results.md, Dec 8 2026 sweep):
+#   - Native BF16 + FP8 support at 2.73 CU/hr (~4.5x cheaper/hr than G4, ~903 L4-hrs per 2,466 CU).
+#   - Live empirical winners:
+#       * Compact Capability Winner (Red): Qwen/Qwen3-14B FP8 (35.71% static compile, 28.57% trunc,
+#         grp_std=0.0016, 20.5 GB peak VRAM, 42.2 tok/s @ 12,288 ctx).
+#       * Ultra-Fast Edge Student (Blue/Distill): Qwen/Qwen3.5-4B BF16 with enable_thinking=False
+#         (thinking_mode: none, thinking_budget_tokens: 0) hitting 239.0 tok/s and 17.61x KV concurrency
+#         at 12,288 ctx (cutting truncation 100% -> 28.57% and lifting compile 0% -> 14.29%).
 #   - Swap any HF model via YAML or `--model` / `--set blue_model.model_id=...`.
 
 profile_name: default_l4
@@ -20,42 +24,51 @@ hardware:
   preferred_dtype: bfloat16
   default_quantization: none
   high_mem: false
-  estimated_cu_per_hour: 4.5
+  estimated_cu_per_hour: 2.73
   max_cu_budget: 25.0
   max_batch_size: 8
-  max_context_tokens: 8192
-  recommended_param_range_b: [3.0, 9.7]
+  max_context_tokens: 12288
+  recommended_param_range_b: [3.0, 15.0]
   metadata:
     architecture: Ada_Lovelace_sm89
-    notes: "Primary recommended GPU tier for 4B-9B BF16 probing and 4-bit QLoRA GRPO."
+    notes: "Live-verified 2.73 CU/hr, 22.03 GiB usable VRAM; Qwen3-14B FP8 + Qwen3.5-4B BF16 no-think (239 tok/s, 17.6x KV conc @ 12288); cap max_num_seqs=32 on hybrid DeltaNet."
 
 blue_model:
-  model_id: Qwen/Qwen2.5-Coder-7B-Instruct
-  display_name: Qwen2.5-Coder-7B-Instruct
-  family: qwen2.5-coder
-  params_b: 7.62
-  architecture: dense
+  model_id: Qwen/Qwen3.5-4B
+  display_name: Qwen3.5-4B
+  family: qwen3
+  params_b: 4.66
+  architecture: hybrid
   dtype: bfloat16
-  quantization: nf4
-  max_model_len: 8192
-  supports_thinking: false
-  prompt_strategy: default
+  quantization: none
+  max_model_len: 12288
+  supports_thinking: true
+  thinking_mode: none
+  thinking_budget_tokens: 0
+  prompt_strategy: qwen3
   trust_remote_code: false
+  extra_engine_args:
+    language_model_only: true
+    enable_prefix_caching: true
+    max_num_seqs: 32
 
 red_model:
-  model_id: deepseek-ai/DeepSeek-R1-0528-Qwen3-8B
-  display_name: DeepSeek-R1-0528-Qwen3-8B
-  family: deepseek_r1
-  params_b: 8.19
+  model_id: Qwen/Qwen3-14B
+  display_name: Qwen3-14B
+  family: qwen3
+  params_b: 14.77
   architecture: dense
   dtype: bfloat16
-  quantization: nf4
-  max_model_len: 8192
+  quantization: fp8
+  max_model_len: 12288
   supports_thinking: true
   thinking_mode: medium
   thinking_budget_tokens: 1536
-  prompt_strategy: deepseek_r1
+  budget_forcing_tokens: 1536
+  prompt_strategy: qwen3
   trust_remote_code: false
+  extra_engine_args:
+    enable_prefix_caching: true
 
 verifier:
   base_url: http://127.0.0.1:8787
@@ -72,7 +85,7 @@ colab:
   engine: auto
   trainer_engine: unsloth
   min_balance_cu: 10.0
-  timeout_sec: 1200.0
+  timeout_sec: 1800.0
   gpu_memory_utilization: 0.88
   install_packages:
     - vllm
@@ -118,6 +131,34 @@ grpo:
   hall_of_fame_dir: artifacts/hall_of_fame_l4
   hall_of_fame_every_steps: 5
 
+agentic:
+  max_steps: 6
+  probe_budget: 8
+  tool_timeout_sec: 5.0
+  session_ttl_sec: 1800.0
+  blue_mode: pass_pipeline
+  prune_prior_thoughts: true
+  max_tool_output_chars: 4096
+  output_dir: artifacts/agentic_l4
+  default_pass_pipeline:
+    toolchain: x86_64_clang18_obfpass
+    pipeline_stage: optimizer_last
+    seed: 2026
+    max_text_ratio: 8.0
+    passes:
+      - name: mba_sub
+        enabled: true
+        params: {prob: 0.35, depth: 1, opaque_zero: 1}
+      - name: const_enc
+        enabled: true
+        params: {prob: 0.4, steps: 1}
+      - name: bcf
+        enabled: true
+        params: {prob: 0.2, junk: 3}
+      - name: cff
+        enabled: true
+        params: {prob: 1.0, min_blocks: 2, split_straight: 1}
+
 probe:
   roles: [blue, red]
   num_tasks: 8
@@ -125,18 +166,19 @@ probe:
   fuzz_count: 32
   output_dir: artifacts/probe_l4
   candidates:
-    - model_id: deepseek-ai/DeepSeek-R1-0528-Qwen3-8B
-      display_name: DeepSeek-R1-0528-Qwen3-8B
-      family: deepseek_r1
-      params_b: 8.19
+    - model_id: Qwen/Qwen3-14B
+      display_name: Qwen3-14B
+      family: qwen3
+      params_b: 14.77
       architecture: dense
       dtype: bfloat16
-      quantization: none
-      max_model_len: 8192
+      quantization: fp8
+      max_model_len: 12288
       supports_thinking: true
       thinking_mode: medium
       thinking_budget_tokens: 1536
-      prompt_strategy: deepseek_r1
+      budget_forcing_tokens: 1536
+      prompt_strategy: qwen3
       extra_engine_args:
         enable_prefix_caching: true
     - model_id: Qwen/Qwen3.5-4B
@@ -146,22 +188,42 @@ probe:
       architecture: hybrid
       dtype: bfloat16
       quantization: none
-      max_model_len: 8192
+      max_model_len: 12288
       supports_thinking: true
-      thinking_mode: low
-      thinking_budget_tokens: 1024
+      thinking_mode: none
+      thinking_budget_tokens: 0
       prompt_strategy: qwen3
-    - model_id: ByteDance-Seed/Seed-Coder-8B-Reasoning-bf16
-      display_name: Seed-Coder-8B-Reasoning-bf16
-      family: seed_coder
-      params_b: 8.25
+      extra_engine_args:
+        language_model_only: true
+        enable_prefix_caching: true
+        max_num_seqs: 32
+    - model_id: Qwen/Qwen3-4B-Thinking-2507
+      display_name: Qwen3-4B-Thinking-2507
+      family: qwen3
+      params_b: 4.02
       architecture: dense
       dtype: bfloat16
       quantization: none
-      max_model_len: 8192
+      max_model_len: 12288
+      supports_thinking: true
+      thinking_mode: low
+      thinking_budget_tokens: 1024
+      budget_forcing_tokens: 1024
+      prompt_strategy: qwen3
+      extra_engine_args:
+        enable_prefix_caching: true
+    - model_id: deepseek-ai/DeepSeek-R1-0528-Qwen3-8B
+      display_name: DeepSeek-R1-0528-Qwen3-8B
+      family: deepseek_r1
+      params_b: 8.19
+      architecture: dense
+      dtype: bfloat16
+      quantization: none
+      max_model_len: 12288
       supports_thinking: true
       thinking_mode: medium
       thinking_budget_tokens: 1536
+      budget_forcing_tokens: 1536
       prompt_strategy: deepseek_r1
       extra_engine_args:
         enable_prefix_caching: true
@@ -175,43 +237,22 @@ probe:
       max_model_len: 8192
       supports_thinking: false
       prompt_strategy: default
-    - model_id: google/gemma-4-E4B-it
-      display_name: Gemma-4-E4B-it
-      family: gemma
-      params_b: 8.0
-      active_params_b: 4.5
+    - model_id: Qwen/Qwen3.5-9B
+      display_name: Qwen3.5-9B
+      family: qwen3
+      params_b: 9.65
       architecture: hybrid
       dtype: bfloat16
       quantization: none
       max_model_len: 8192
       supports_thinking: true
-      thinking_mode: low
-      thinking_budget_tokens: 1024
-      prompt_strategy: gemma
-    - model_id: LLM4Binary/llm4decompile-6.7b-v1.6
-      display_name: LLM4Decompile-6.7B-v1.6
-      family: llm4decompile
-      params_b: 6.74
-      architecture: dense
-      dtype: bfloat16
-      quantization: none
-      max_model_len: 4096
-      supports_thinking: false
-      prompt_strategy: llm4decompile
+      thinking_mode: none
+      thinking_budget_tokens: 0
+      prompt_strategy: qwen3
       extra_engine_args:
+        language_model_only: true
         enable_prefix_caching: true
-    - model_id: AutoDecompiler/AutoDecompiler-6.7B-e2e
-      display_name: AutoDecompiler-6.7B-e2e
-      family: llm4decompile
-      params_b: 6.74
-      architecture: dense
-      dtype: bfloat16
-      quantization: none
-      max_model_len: 4096
-      supports_thinking: false
-      prompt_strategy: llm4decompile
-      extra_engine_args:
-        enable_prefix_caching: true
+        max_num_seqs: 32
 
 self_play:
   num_steps: 4

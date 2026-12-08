@@ -53,6 +53,7 @@ SUPPORTED_RL_ALGORITHMS: tuple[str, ...] = (
     "dpo",
 )
 ImportanceSamplingLevel = Literal["token", "sequence"]
+DEFAULT_RED_SESSION_TTL_SEC: float = 1800.0
 FailureCategory = Literal[
     "none",
     "anti_cheat",
@@ -375,6 +376,7 @@ class ModelSpec(ProtocolModel):
     supports_thinking: bool = False
     thinking_mode: Literal["none", "low", "medium", "high", "auto"] | None = None
     thinking_budget_tokens: int | None = Field(default=None, ge=0)
+    budget_forcing_tokens: int | None = Field(default=None, ge=0)
     prompt_strategy: str = "default"
     lora_adapter_path: str | None = None
     arch_mods: list[ArchModSpec] = Field(default_factory=list)
@@ -402,6 +404,7 @@ class InferenceRequest(ProtocolModel):
     seed: int | None = None
     stop: list[str] = Field(default_factory=list)
     thinking_budget_tokens: int | None = Field(default=None, ge=0)
+    budget_forcing_tokens: int | None = Field(default=None, ge=0)
     plugin_params: dict[str, Any] = Field(default_factory=dict)
     metadata: dict[str, Any] = Field(default_factory=dict)
 
@@ -715,7 +718,7 @@ class StartRedSessionRequest(ProtocolModel):
     max_steps: int = Field(default=8, ge=1, le=32)
     probe_budget: int = Field(default=8, ge=0, le=64)
     tool_timeout_sec: float = Field(default=5.0, gt=0.0, le=60.0)
-    session_ttl_sec: float = Field(default=300.0, gt=0.0, le=3600.0)
+    session_ttl_sec: float = Field(default=DEFAULT_RED_SESSION_TTL_SEC, gt=0.0, le=3600.0)
     allowed_tools: list[str] | None = None
     toolchain: str | None = None
     sandbox_backend: str | None = None

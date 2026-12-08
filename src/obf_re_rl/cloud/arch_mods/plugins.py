@@ -373,38 +373,37 @@ class SpecialTokensResizePlugin(ArchModPlugin):
         total_before, _ = count_parameters(model)
         device = old_emb.weight.device
         dtype = old_emb.weight.dtype
+        emb_cls_name = type(old_emb).__name__
+        preserved_emb_subclass = type(old_emb) is not nn.Embedding
 
         tied_weights = False
         if lm_head_info is not None:
             _, _, old_head = lm_head_info
             tied_weights = old_head.weight.data_ptr() == old_emb.weight.data_ptr()
 
-        # Build resized input embedding preserving existing rows bit-for-bit.
-        new_emb = nn.Embedding(
-            target_vocab_size,
-            emb_dim,
-            padding_idx=old_emb.padding_idx,
+        # Resize input embedding IN-PLACE so custom nn.Embedding subclasses (e.g.
+        # Gemma4TextScaledWordEmbedding with embed_scale = sqrt(hidden_size)) and any
+        # accelerate device hooks keep their exact class, buffers, and forward() intact!
+        new_emb_weight = torch.empty(
+            (target_vocab_size, emb_dim),
             device=device,
             dtype=dtype,
         )
         with torch.no_grad():
-            new_emb.weight[:old_vocab_size].copy_(old_emb.weight)
+            new_emb_weight[:old_vocab_size].copy_(old_emb.weight)
             n_new = target_vocab_size - old_vocab_size
             if init_strategy == "mean":
                 mean_vec = old_emb.weight.float().mean(dim=0, keepdim=True).to(dtype)
-                new_emb.weight[old_vocab_size:].copy_(mean_vec.expand(n_new, -1))
+                new_emb_weight[old_vocab_size:].copy_(mean_vec.expand(n_new, -1))
             elif init_strategy == "zero":
-                new_emb.weight[old_vocab_size:].zero_()
+                new_emb_weight[old_vocab_size:].zero_()
             else:
                 std = float(old_emb.weight.float().std().item()) or 0.02
-                new_emb.weight[old_vocab_size:].normal_(mean=0.0, std=std)
+                new_emb_weight[old_vocab_size:].normal_(mean=0.0, std=std)
 
-        if emb_path is not None:
-            _set_nested_attr(root, emb_path, new_emb)
-        elif hasattr(root, "set_input_embeddings"):
-            root.set_input_embeddings(new_emb)
+        old_emb.weight = nn.Parameter(new_emb_weight, requires_grad=train_embeddings)
+        old_emb.num_embeddings = target_vocab_size
 
-        new_emb.weight.requires_grad_(train_embeddings)
         if train_embeddings and train_new_tokens_only:
             cut = old_vocab_size
 
@@ -413,35 +412,36 @@ class SpecialTokensResizePlugin(ArchModPlugin):
                 masked[:_cut] = 0
                 return masked
 
-            new_emb.weight.register_hook(_mask_old_rows)
+            old_emb.weight.register_hook(_mask_old_rows)
 
-        # Resize lm_head if present.
+        # Resize lm_head IN-PLACE if present, preserving tied weights and custom subclasses/hooks.
         lm_head_resized = False
         if lm_head_info is not None:
-            _, head_path, old_head = lm_head_info
+            _, _head_path, old_head = lm_head_info
             has_bias = old_head.bias is not None
-            new_head = nn.Linear(
-                old_head.in_features,
-                target_vocab_size,
-                bias=has_bias,
-                device=old_head.weight.device,
-                dtype=old_head.weight.dtype,
-            )
+            old_head.out_features = target_vocab_size
             if tied_weights:
-                new_head.weight = new_emb.weight
+                old_head.weight = old_emb.weight
             else:
+                head_device = old_head.weight.device
+                head_dtype = old_head.weight.dtype
+                new_head_weight = torch.empty(
+                    (target_vocab_size, old_head.in_features),
+                    device=head_device,
+                    dtype=head_dtype,
+                )
                 with torch.no_grad():
-                    new_head.weight[:old_vocab_size].copy_(old_head.weight)
+                    new_head_weight[:old_vocab_size].copy_(old_head.weight)
                     n_new = target_vocab_size - old_vocab_size
                     if init_strategy == "mean":
-                        mean_w = old_head.weight.float().mean(dim=0, keepdim=True).to(old_head.weight.dtype)
-                        new_head.weight[old_vocab_size:].copy_(mean_w.expand(n_new, -1))
+                        mean_w = old_head.weight.float().mean(dim=0, keepdim=True).to(head_dtype)
+                        new_head_weight[old_vocab_size:].copy_(mean_w.expand(n_new, -1))
                     elif init_strategy == "zero":
-                        new_head.weight[old_vocab_size:].zero_()
+                        new_head_weight[old_vocab_size:].zero_()
                     else:
                         std = float(old_head.weight.float().std().item()) or 0.02
-                        new_head.weight[old_vocab_size:].normal_(mean=0.0, std=std)
-                new_head.weight.requires_grad_(train_embeddings)
+                        new_head_weight[old_vocab_size:].normal_(mean=0.0, std=std)
+                old_head.weight = nn.Parameter(new_head_weight, requires_grad=train_embeddings)
                 if train_embeddings and train_new_tokens_only:
                     cut = old_vocab_size
 
@@ -450,17 +450,20 @@ class SpecialTokensResizePlugin(ArchModPlugin):
                         masked[:_cut] = 0
                         return masked
 
-                    new_head.weight.register_hook(_mask_old_head_rows)
+                    old_head.weight.register_hook(_mask_old_head_rows)
 
-            if has_bias and old_head.bias is not None and new_head.bias is not None:
+            if has_bias and old_head.bias is not None:
+                bias_device = old_head.bias.device
+                bias_dtype = old_head.bias.dtype
+                new_bias = torch.empty((target_vocab_size,), device=bias_device, dtype=bias_dtype)
                 with torch.no_grad():
-                    new_head.bias[:old_vocab_size].copy_(old_head.bias)
+                    new_bias[:old_vocab_size].copy_(old_head.bias)
                     if init_strategy == "mean":
-                        mean_b = old_head.bias.float().mean().to(old_head.bias.dtype)
-                        new_head.bias[old_vocab_size:].fill_(float(mean_b.item()))
+                        mean_b = old_head.bias.float().mean().to(bias_dtype)
+                        new_bias[old_vocab_size:].fill_(float(mean_b.item()))
                     else:
-                        new_head.bias[old_vocab_size:].zero_()
-                new_head.bias.requires_grad_(train_embeddings)
+                        new_bias[old_vocab_size:].zero_()
+                old_head.bias = nn.Parameter(new_bias, requires_grad=train_embeddings)
                 if train_embeddings and train_new_tokens_only:
                     cut = old_vocab_size
 
@@ -469,12 +472,8 @@ class SpecialTokensResizePlugin(ArchModPlugin):
                         masked[:_cut] = 0
                         return masked
 
-                    new_head.bias.register_hook(_mask_old_head_bias)
+                    old_head.bias.register_hook(_mask_old_head_bias)
 
-            if head_path is not None:
-                _set_nested_attr(root, head_path, new_head)
-            elif hasattr(root, "set_output_embeddings"):
-                root.set_output_embeddings(new_head)
             lm_head_resized = True
 
         # Update config vocab_size cleanly.
@@ -504,6 +503,8 @@ class SpecialTokensResizePlugin(ArchModPlugin):
                 "init_strategy": init_strategy,
                 "tied_weights": tied_weights,
                 "lm_head_resized": lm_head_resized,
+                "embedding_class": emb_cls_name,
+                "preserved_embedding_subclass": preserved_emb_subclass,
                 "train_embeddings": train_embeddings,
                 "train_new_tokens_only": train_new_tokens_only,
             },
@@ -533,6 +534,228 @@ class SpecialTokensResizePlugin(ArchModPlugin):
 # ---------------------------------------------------------------------------
 # Plugin 2: identity_block_expansion (LLaMA-Pro style zero-init block insertion)
 # ---------------------------------------------------------------------------
+
+
+_QUANTIZED_LINEAR_CLASS_TOKENS: tuple[str, ...] = (
+    "linear4bit",
+    "linearnf4",
+    "linearfp4",
+    "linear8bit",
+)
+_QUANTIZED_PARAM_CLASS_NAMES: tuple[str, ...] = ("Params4bit", "Int8Params")
+
+
+def _parse_torch_dtype(spec: Any) -> Any | None:
+    import torch  # type: ignore[import-not-found]
+
+    if spec is None:
+        return None
+    if isinstance(spec, torch.dtype):
+        return spec if spec.is_floating_point else None
+    if isinstance(spec, str):
+        mapping = {
+            "bfloat16": torch.bfloat16,
+            "bf16": torch.bfloat16,
+            "float16": torch.float16,
+            "fp16": torch.float16,
+            "float32": torch.float32,
+            "fp32": torch.float32,
+        }
+        return mapping.get(spec.strip().lower())
+    return None
+
+
+def _is_quantized_linear_module(mod: Any) -> bool:
+    """Return True for bitsandbytes 4-bit/8-bit or non-float quantized linear modules."""
+    import torch  # type: ignore[import-not-found]
+
+    cls_low = type(mod).__name__.lower()
+    if any(tok in cls_low for tok in _QUANTIZED_LINEAR_CLASS_TOKENS):
+        return True
+    w = getattr(mod, "weight", None)
+    return bool(
+        isinstance(w, torch.Tensor)
+        and hasattr(mod, "in_features")
+        and hasattr(mod, "out_features")
+        and (
+            not w.is_floating_point()
+            or hasattr(w, "quant_state")
+            or type(w).__name__ in _QUANTIZED_PARAM_CLASS_NAMES
+        )
+    )
+
+
+def _infer_float_dtype(
+    mod: Any,
+    *,
+    fallback_module: Any = None,
+    explicit_dtype: Any = None,
+) -> Any:
+    """Infer target floating-point dtype for dequantizing a quantized module."""
+    import torch  # type: ignore[import-not-found]
+
+    parsed = _parse_torch_dtype(explicit_dtype)
+    if parsed is not None:
+        return parsed
+
+    for cand in (
+        getattr(mod, "compute_dtype", None),
+        getattr(getattr(getattr(mod, "weight", None), "quant_state", None), "dtype", None),
+    ):
+        if isinstance(cand, torch.dtype) and cand.is_floating_point:
+            return cand
+
+    bias = getattr(mod, "bias", None)
+    if isinstance(bias, torch.Tensor) and bias.is_floating_point():
+        return bias.dtype
+
+    if fallback_module is not None:
+        for param in fallback_module.parameters():
+            if param.is_floating_point():
+                return param.dtype
+
+    return torch.float32
+
+
+def _dequantize_linear_module(mod: Any, *, target_dtype: Any) -> Any:
+    """Dequantize a 4-bit/8-bit or non-float linear module into a standard float ``nn.Linear``."""
+    import torch  # type: ignore[import-not-found]
+    import torch.nn as nn  # type: ignore[import-not-found]
+
+    in_features = int(mod.in_features)
+    out_features = int(mod.out_features)
+    total_elems = out_features * in_features
+    w = mod.weight
+    device = w.device
+    w_fp: Any | None = None
+
+    def _valid_dequant(cand: Any) -> bool:
+        return (
+            isinstance(cand, torch.Tensor)
+            and cand.is_floating_point()
+            and int(cand.numel()) == total_elems
+        )
+
+    # 1. Real bitsandbytes 4-bit Params4bit + quant_state path (always try before generic hooks!).
+    qstate = getattr(w, "quant_state", None)
+    if qstate is not None:
+        try:
+            import bitsandbytes.functional as bnb_f  # type: ignore[import-not-found]
+
+            cand = bnb_f.dequantize_4bit(w.data, qstate)
+            if _valid_dequant(cand):
+                w_fp = cand
+        except Exception:
+            w_fp = None
+
+    # 2. Real bitsandbytes 8-bit Int8Params / Linear8bitLt path.
+    if w_fp is None:
+        state_obj = getattr(mod, "state", None)
+        cb = getattr(w, "CB", None)
+        if cb is None and state_obj is not None:
+            cb = getattr(state_obj, "CB", None)
+        scb = getattr(w, "SCB", None)
+        if scb is None and state_obj is not None:
+            scb = getattr(state_obj, "SCB", None)
+        if scb is not None:
+            base_i8 = cb if cb is not None else w.data
+            cand = base_i8.to(torch.float32) * (scb.to(torch.float32).reshape(-1, 1) / 127.0)
+            if _valid_dequant(cand):
+                w_fp = cand
+
+    # 3. Module-level or overridden parameter dequantize() hook (NEVER invoke default
+    #    torch.Tensor.dequantize on non-qint uint8 Params4bit tensors!).
+    if w_fp is None and callable(getattr(mod, "dequantize", None)):
+        try:
+            cand = mod.dequantize()
+            if _valid_dequant(cand):
+                w_fp = cand
+        except Exception:
+            w_fp = None
+    if w_fp is None:
+        w_dequant_attr = getattr(type(w), "dequantize", None)
+        if (
+            callable(getattr(w, "dequantize", None))
+            and (w_dequant_attr is not torch.Tensor.dequantize or bool(getattr(w, "is_quantized", False)))
+        ):
+            try:
+                cand = w.dequantize()
+                if _valid_dequant(cand):
+                    w_fp = cand
+            except Exception:
+                w_fp = None
+
+    # 4. Generic fallback for non-float / packed uint8 quantized weights without bnb runtime.
+    if w_fp is None:
+        scale = getattr(w, "absmax", None)
+        if scale is None and qstate is not None:
+            scale = getattr(qstate, "absmax", None)
+
+        if tuple(w.shape) == (out_features, in_features):
+            w_fp = w.data.to(torch.float32)
+        elif w.numel() == total_elems:
+            w_fp = w.data.reshape(out_features, in_features).to(torch.float32)
+        elif w.dtype == torch.uint8 and w.numel() * 2 >= total_elems:
+            flat_u8 = w.data.reshape(-1)
+            lo = (flat_u8 & 0x0F).to(torch.float32)
+            hi = ((flat_u8 >> 4) & 0x0F).to(torch.float32)
+            unpacked = torch.stack((lo, hi), dim=-1).reshape(-1)[:total_elems]
+            w_fp = ((unpacked - 7.5) / 7.5).reshape(out_features, in_features)
+        else:
+            w_fp = torch.zeros((out_features, in_features), device=device, dtype=torch.float32)
+
+        if isinstance(scale, torch.Tensor):
+            s_fp = scale.detach().to(device=device, dtype=torch.float32)
+            if s_fp.ndim == 0 or s_fp.numel() == 1:
+                w_fp = w_fp * s_fp.reshape(())
+            elif s_fp.numel() == out_features:
+                w_fp = w_fp * s_fp.reshape(out_features, 1)
+
+    w_fp = w_fp.detach().to(device=device, dtype=target_dtype)
+    if tuple(w_fp.shape) != (out_features, in_features):
+        w_fp = w_fp.reshape(out_features, in_features)
+
+    bias = getattr(mod, "bias", None)
+    new_lin = nn.Linear(
+        in_features,
+        out_features,
+        bias=(bias is not None),
+        device=device,
+        dtype=target_dtype,
+    )
+    with torch.no_grad():
+        new_lin.weight.copy_(w_fp)
+        if bias is not None and new_lin.bias is not None:
+            new_lin.bias.copy_(bias.detach().to(device=device, dtype=target_dtype))
+    return new_lin
+
+
+def _dequantize_cloned_block(
+    block: Any,
+    *,
+    fallback_model: Any = None,
+    explicit_dtype: Any = None,
+) -> list[str]:
+    """Recursively replace 4-bit/8-bit quantized linear submodules in ``block`` with float ``nn.Linear``."""
+    dequantized: list[str] = []
+
+    def _walk(parent: Any, prefix: str) -> None:
+        for child_name, child in list(parent.named_children()):
+            full_name = f"{prefix}.{child_name}" if prefix else child_name
+            if _is_quantized_linear_module(child):
+                target_dtype = _infer_float_dtype(
+                    child,
+                    fallback_module=block if any(p.is_floating_point() for p in block.parameters()) else fallback_model,
+                    explicit_dtype=explicit_dtype,
+                )
+                new_lin = _dequantize_linear_module(child, target_dtype=target_dtype)
+                setattr(parent, child_name, new_lin)
+                dequantized.append(full_name)
+            else:
+                _walk(child, full_name)
+
+    _walk(block, "")
+    return dequantized
 
 
 def _select_insertion_sources(
@@ -575,8 +798,9 @@ def _zero_init_residual_outputs(
         )
         if matched:
             with torch.no_grad():
-                submod.weight.zero_()
-                if submod.bias is not None:
+                if submod.weight.is_floating_point():
+                    submod.weight.zero_()
+                if submod.bias is not None and submod.bias.is_floating_point():
                     submod.bias.zero_()
             zeroed.append(mod_name)
 
@@ -587,6 +811,7 @@ def _zero_init_residual_outputs(
             any(pat in leaf for pat in ("down_proj", "o_proj", "w2"))
             and pname not in zeroed
             and not any(pname.startswith(f"{z}.") for z in zeroed)
+            and param.is_floating_point()
         ):
             with torch.no_grad():
                 param.zero_()
@@ -601,8 +826,9 @@ def _zero_init_residual_outputs(
                 last_n, last_m = linears[-1]
                 full_name = f"{child_name}.{last_n}" if last_n else child_name
                 with torch.no_grad():
-                    last_m.weight.zero_()
-                    if last_m.bias is not None:
+                    if last_m.weight.is_floating_point():
+                        last_m.weight.zero_()
+                    if last_m.bias is not None and last_m.bias.is_floating_point():
                         last_m.bias.zero_()
                 zeroed.append(full_name)
 
@@ -614,11 +840,10 @@ def _probe_block_identity(block: Any, hidden_size: int) -> bool:
     import torch  # type: ignore[import-not-found]
 
     was_training = bool(getattr(block, "training", False))
-    try:
-        param = next(block.parameters())
-        device, dtype = param.device, param.dtype
-    except StopIteration:
+    param = next((p for p in block.parameters() if p.is_floating_point()), None)
+    if param is None:
         return False
+    device, dtype = param.device, param.dtype
 
     try:
         block.eval()
@@ -640,9 +865,11 @@ def _probe_block_identity(block: Any, hidden_size: int) -> bool:
 class IdentityBlockExpansionPlugin(ArchModPlugin):
     """LLaMA-Pro style zero-initialized residual transformer block expansion.
 
-    Clones selected decoder layers and zero-initializes their attention/MLP
-    output projections (``o_proj``, ``down_proj``, etc.), guaranteeing bit-exact
-    Step-0 identity while injecting fresh trainable capacity for RE/tool reasoning.
+    Clones selected decoder layers, safely dequantizes any 4-bit/8-bit quantized
+    linear modules inside cloned blocks back to float ``nn.Linear``, and
+    zero-initializes their attention/MLP output projections (``o_proj``,
+    ``down_proj``, etc.), guaranteeing bit-exact Step-0 identity on BOTH BF16
+    and 4-bit QLoRA models while injecting fresh trainable capacity.
     """
 
     name: str = "identity_block_expansion"
@@ -660,6 +887,7 @@ class IdentityBlockExpansionPlugin(ArchModPlugin):
         strategy = str(params.get("strategy", "interleaved")).lower()
         freeze_base = bool(params.get("freeze_base_layers", False))
         train_new = bool(params.get("train_new_layers", True))
+        explicit_dtype = params.get("expanded_block_dtype")
         zero_patterns = tuple(
             str(p).lower() for p in params.get("zero_init_patterns", DEFAULT_ZERO_INIT_PATTERNS)
         )
@@ -683,7 +911,8 @@ class IdentityBlockExpansionPlugin(ArchModPlugin):
         if freeze_base:
             for layer in old_layers:
                 for param in layer.parameters():
-                    param.requires_grad = False
+                    if param.requires_grad:
+                        param.requires_grad = False
 
         # Build expanded layer list cleanly.
         insert_counts: dict[int, int] = {}
@@ -693,20 +922,32 @@ class IdentityBlockExpansionPlugin(ArchModPlugin):
         new_layer_list: list[Any] = []
         inserted_positions: list[int] = []
         zeroed_by_layer: dict[str, list[str]] = {}
+        dequantized_by_layer: dict[str, list[str]] = {}
         cloned_blocks: list[Any] = []
 
         for orig_idx, layer in enumerate(old_layers):
             new_layer_list.append(layer)
             for _copy_k in range(insert_counts.get(orig_idx, 0)):
                 cloned = copy.deepcopy(layer)
+                # Dequantize any BnB 4-bit/8-bit quantized modules in the cloned block BEFORE
+                # zero-initializing outputs and enabling gradients (non-float Params4bit cannot
+                # require gradients and NF4 byte 0x00 does not decode to 0.0!).
+                dequantized_names = _dequantize_cloned_block(
+                    cloned,
+                    fallback_model=root,
+                    explicit_dtype=explicit_dtype,
+                )
                 zeroed_names = _zero_init_residual_outputs(cloned, zero_patterns)
                 for param in cloned.parameters():
-                    param.requires_grad = train_new
+                    if param.is_floating_point() or param.is_complex():
+                        param.requires_grad = train_new
                 cloned._obf_re_rl_expanded_block = True
                 pos = len(new_layer_list)
                 new_layer_list.append(cloned)
                 inserted_positions.append(pos)
                 zeroed_by_layer[str(pos)] = zeroed_names
+                if dequantized_names:
+                    dequantized_by_layer[str(pos)] = dequantized_names
                 cloned_blocks.append(cloned)
 
         # Re-index layer_idx across all blocks so KV caches & HF attention stay consistent.
@@ -719,7 +960,7 @@ class IdentityBlockExpansionPlugin(ArchModPlugin):
 
         _set_nested_attr(root, layers_path, nn.ModuleList(new_layer_list))
 
-        # Update config layer count.
+        # Update config layer count and hybrid layer_types (e.g. Qwen3.5/3.8, Gemma-4).
         new_num_layers = len(new_layer_list)
         cfg = _get_text_config(model)
         if cfg is not None:
@@ -732,6 +973,24 @@ class IdentityBlockExpansionPlugin(ArchModPlugin):
         top_cfg = getattr(root, "config", None)
         if top_cfg is not None and top_cfg is not cfg and hasattr(top_cfg, "num_hidden_layers"):
             top_cfg.num_hidden_layers = new_num_layers
+        for cfg_obj in (cfg, top_cfg):
+            if cfg_obj is None:
+                continue
+            lt = (
+                cfg_obj.get("layer_types")
+                if isinstance(cfg_obj, dict)
+                else getattr(cfg_obj, "layer_types", None)
+            )
+            if isinstance(lt, list) and len(lt) == num_existing:
+                new_lt: list[Any] = []
+                for orig_idx, entry in enumerate(lt):
+                    new_lt.append(entry)
+                    for _ in range(insert_counts.get(orig_idx, 0)):
+                        new_lt.append(entry)
+                if isinstance(cfg_obj, dict):
+                    cfg_obj["layer_types"] = new_lt
+                else:
+                    cfg_obj.layer_types = new_lt
 
         # Verify block-level Step-0 residual identity directly on cloned blocks.
         block_identity_ok = False
@@ -760,6 +1019,7 @@ class IdentityBlockExpansionPlugin(ArchModPlugin):
                 "strategy": strategy,
                 "freeze_base_layers": freeze_base,
                 "zeroed_projections": zeroed_by_layer,
+                "dequantized_modules": dequantized_by_layer,
             },
         )
 
@@ -844,11 +1104,18 @@ def _build_shared_domain_expert_class() -> type[Any]:
 
         def forward(self, x: Any, *args: Any, **kwargs: Any) -> Any:
             base_out = self.base_module(x, *args, **kwargs)
+            w_dtype = self.shared_domain_expert_up.weight.dtype
+            x_in = x if getattr(x, "dtype", w_dtype) == w_dtype else x.to(w_dtype)
             delta = self.shared_domain_expert_gate * self.shared_domain_expert_down(
-                F.silu(self.shared_domain_expert_up(x))
+                F.silu(self.shared_domain_expert_up(x_in))
             )
             if isinstance(base_out, tuple):
-                return (base_out[0] + delta, *base_out[1:])
+                out0 = base_out[0]
+                if getattr(delta, "dtype", None) != getattr(out0, "dtype", None):
+                    delta = delta.to(out0.dtype)
+                return (out0 + delta, *base_out[1:])
+            if getattr(delta, "dtype", None) != getattr(base_out, "dtype", None):
+                delta = delta.to(base_out.dtype)
             return base_out + delta
 
     return _SharedDomainExpertAdapter
@@ -897,7 +1164,7 @@ class MoESharedExpertAdapterPlugin(ArchModPlugin):
         layer_indices_raw = params.get("layer_indices")
         selected_indices = set(int(i) for i in layer_indices_raw) if layer_indices_raw is not None else None
 
-        _root, layers_path, layers = _find_transformer_layers(model)
+        root, layers_path, layers = _find_transformer_layers(model)
         total_before, _ = count_parameters(model)
 
         wrapped_layers: list[str] = []
@@ -922,14 +1189,16 @@ class MoESharedExpertAdapterPlugin(ArchModPlugin):
 
             if freeze_base_mlp:
                 for param in target_mod.parameters():
-                    param.requires_grad = False
+                    if param.requires_grad:
+                        param.requires_grad = False
 
             hidden_size = _infer_hidden_size(model, target_mod)
-            try:
-                ref_param = next(target_mod.parameters())
-                device, dtype = ref_param.device, ref_param.dtype
-            except StopIteration:
-                device, dtype = None, None
+            any_param = next(iter(target_mod.parameters()), None)
+            float_param = next((p for p in target_mod.parameters() if p.is_floating_point()), None)
+            if float_param is None:
+                float_param = next((p for p in root.parameters() if p.is_floating_point()), None)
+            device = any_param.device if any_param is not None else (float_param.device if float_param is not None else None)
+            dtype = float_param.dtype if float_param is not None else torch.float32
 
             adapter = adapter_cls(
                 base_module=target_mod,

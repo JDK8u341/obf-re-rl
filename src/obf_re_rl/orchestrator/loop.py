@@ -40,6 +40,7 @@ from obf_re_rl.orchestrator.config import (
 )
 from obf_re_rl.orchestrator.prompts import get_prompt_strategy
 from obf_re_rl.protocol import (
+    DEFAULT_RED_SESSION_TTL_SEC,
     VERIFIER_ENDPOINTS,
     DeobfuscationSubmission,
     EpisodeRecord,
@@ -421,6 +422,11 @@ class EpisodeOrchestrator:
             seed=seed if seed is not None else self.config.generation.seed,
             stop=list(self.config.generation.stop),
             thinking_budget_tokens=model.thinking_budget_tokens,
+            budget_forcing_tokens=(
+                model.budget_forcing_tokens
+                if model.budget_forcing_tokens is not None
+                else self.config.generation.budget_forcing_tokens
+            ),
             plugin_params=plugin_params,
             metadata=metadata,
         )
@@ -457,6 +463,11 @@ class EpisodeOrchestrator:
             seed=seed if seed is not None else self.config.generation.seed,
             stop=list(self.config.generation.stop),
             thinking_budget_tokens=model.thinking_budget_tokens,
+            budget_forcing_tokens=(
+                model.budget_forcing_tokens
+                if model.budget_forcing_tokens is not None
+                else self.config.generation.budget_forcing_tokens
+            ),
             plugin_params=plugin_params,
             metadata=metadata,
         )
@@ -527,6 +538,7 @@ class EpisodeOrchestrator:
         blue_verification: VerificationResult | None = None,
         pass_pipeline: PassPipelineSpec | None = None,
         seed: int | None = None,
+        session_ttl_sec: float | None = None,
     ) -> dict[str, Any]:
         """Run one multi-turn Red offline tool-sandbox episode via ``/v1/session/red/*``."""
         ag_cfg = self.config.agentic
@@ -541,6 +553,15 @@ class EpisodeOrchestrator:
             )
             or ("x86_64_clang18_obfpass" if pass_pipeline is not None else self.config.verifier.toolchain)
         )
+        effective_ttl_sec = float(
+            session_ttl_sec
+            if session_ttl_sec is not None
+            else (
+                ag_cfg.session_ttl_sec
+                if ag_cfg.session_ttl_sec is not None
+                else DEFAULT_RED_SESSION_TTL_SEC
+            )
+        )
 
         start_req = StartRedSessionRequest(
             task=task,
@@ -552,7 +573,7 @@ class EpisodeOrchestrator:
             max_steps=ag_cfg.max_steps,
             probe_budget=ag_cfg.probe_budget,
             tool_timeout_sec=ag_cfg.tool_timeout_sec,
-            session_ttl_sec=ag_cfg.session_ttl_sec,
+            session_ttl_sec=effective_ttl_sec,
             allowed_tools=list(ag_cfg.allowed_tools) if ag_cfg.allowed_tools is not None else None,
             toolchain=effective_toolchain,
             sandbox_backend=self.config.verifier.sandbox_backend,
@@ -604,6 +625,11 @@ class EpisodeOrchestrator:
                     seed=(seed + turn_idx) if seed is not None else self.config.generation.seed,
                     stop=list(self.config.generation.stop),
                     thinking_budget_tokens=red_model.thinking_budget_tokens,
+                    budget_forcing_tokens=(
+                        red_model.budget_forcing_tokens
+                        if red_model.budget_forcing_tokens is not None
+                        else self.config.generation.budget_forcing_tokens
+                    ),
                     plugin_params=plugin_overrides,
                     metadata={
                         "exported_symbol": task.exported_symbol,

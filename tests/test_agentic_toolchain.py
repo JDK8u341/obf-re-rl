@@ -49,10 +49,15 @@ from obf_re_rl.cloud.remote_worker.grpo_step import (
     compute_rl_policy_loss,
     filter_zero_variance_groups,
     freeze_moe_router_params,
+    select_lora_target_modules,
 )
 from obf_re_rl.cloud.remote_worker.probe_model import (
+    HYBRID_MAMBA_MAX_NUM_SEQS,
+    apply_two_stage_budget_forcing,
+    detect_unclosed_think_closer,
     resolve_ignore_patterns,
     sanitize_vllm_kwargs,
+    split_thinking,
 )
 from obf_re_rl.orchestrator import (
     EpisodeOrchestrator,
@@ -1069,6 +1074,273 @@ def test_agentic_workflows_with_mock_verifier_http(
     assert mock_trainer.recorded_batches[1].algorithm == "gspo"
     assert mock_trainer.recorded_batches[1].samples[0].tool_steps == 2
     assert (tmp_path / "ckpts" / "red_step_0" / "arch_mods_manifest.json").is_file()
+
+
+# ---------------------------------------------------------------------------
+# 4b. Real-Hardware Regressions: Gemma4ClippableLinear LoRA, Mamba max_num_seqs<=32,
+#     Two-Stage <think> Budget Forcing, and 1800s Red Session TTL
+# ---------------------------------------------------------------------------
+
+
+class Gemma4ClippableLinear(nn.Module):
+    """Simulates HF Gemma-4 vision-tower wrapper rejected by PEFT LoraConfig."""
+
+    def __init__(self, in_features: int, out_features: int) -> None:
+        super().__init__()
+        self.linear = nn.Linear(in_features, out_features, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        out: torch.Tensor = self.linear(x)
+        return out
+
+
+class _FakeGemma4MultimodalModel(nn.Module):
+    """Simulates google/gemma-4-26B-A4B-it with nn.Linear LM + ClippableLinear vision tower."""
+
+    def __init__(self, dim: int = 16) -> None:
+        super().__init__()
+        lang_layer = nn.Module()
+        lang_layer.self_attn = nn.Module()
+        for leaf in ("q_proj", "k_proj", "v_proj", "o_proj"):
+            setattr(lang_layer.self_attn, leaf, nn.Linear(dim, dim, bias=False))
+        lang_layer.mlp = nn.Module()
+        for leaf in ("gate_proj", "up_proj", "down_proj"):
+            setattr(lang_layer.mlp, leaf, nn.Linear(dim, dim, bias=False))
+        lang_layer.router = nn.Module()
+        lang_layer.router.gate = nn.Linear(dim, 4, bias=False)
+
+        vis_layer = nn.Module()
+        vis_layer.self_attn = nn.Module()
+        for leaf in ("q_proj", "k_proj", "v_proj", "o_proj"):
+            setattr(vis_layer.self_attn, leaf, Gemma4ClippableLinear(dim, dim))
+        vis_layer.mlp = nn.Module()
+        for leaf in ("gate_proj", "up_proj", "down_proj"):
+            setattr(vis_layer.mlp, leaf, Gemma4ClippableLinear(dim, dim))
+
+        self.model = nn.Module()
+        self.model.language_model = nn.Module()
+        self.model.language_model.layers = nn.ModuleList([lang_layer])
+        self.model.vision_tower = nn.Module()
+        self.model.vision_tower.encoder = nn.Module()
+        self.model.vision_tower.encoder.layers = nn.ModuleList([vis_layer])
+
+
+def test_grpo_step_lora_target_selection_excludes_gemma4_clippable_linear_and_vision() -> None:
+    """Regression for A100 PEFT crash: ValueError: Target module Gemma4ClippableLinear is not supported."""
+    vlm = _FakeGemma4MultimodalModel(dim=16)
+    targets = select_lora_target_modules(vlm)
+
+    # Must NOT return bare leaf names like "q_proj" (which PEFT matches against vision ClippableLinear!).
+    assert "q_proj" not in targets
+    assert len(targets) == 7
+    assert all(t.startswith("model.language_model.layers.0.") for t in targets)
+    assert all("vision_tower" not in t for t in targets)
+    assert all("router" not in t for t in targets)
+
+    # Simulate PEFT's exact key matching loop: every matched module MUST be a real nn.Linear!
+    matched: list[tuple[str, nn.Module]] = []
+    for key, mod in vlm.named_modules():
+        if key in targets or any(key.endswith(f".{t}") for t in targets):
+            matched.append((key, mod))
+    assert len(matched) == 7
+    for key, mod in matched:
+        assert isinstance(mod, nn.Linear), f"Matched unsupported module {key}: {type(mod).__name__}"
+        assert not isinstance(mod, Gemma4ClippableLinear)
+        assert "vision_tower" not in key
+
+    # Text-only LLM with clean nn.Linear leaves keeps concise leaf names for PEFT/Unsloth.
+    text_only = nn.Module()
+    text_only.self_attn = nn.Module()
+    text_only.self_attn.q_proj = nn.Linear(8, 8, bias=False)
+    text_only.self_attn.v_proj = nn.Linear(8, 8, bias=False)
+    assert select_lora_target_modules(text_only) == ["q_proj", "v_proj"]
+
+    # Language model whose own attention uses ClippableLinear falls back to `.linear` inner nn.Linear.
+    wrapped_lm = nn.Module()
+    wrapped_lm.language_model = nn.Module()
+    wrapped_lm.language_model.q_proj = Gemma4ClippableLinear(8, 8)
+    assert select_lora_target_modules(wrapped_lm) == ["language_model.q_proj.linear"]
+
+
+def test_sanitize_vllm_kwargs_caps_max_num_seqs_for_hybrid_mamba_deltanet_models() -> None:
+    """Regression for G4 96GB vLLM Mamba state cache OOM when max_num_seqs defaults to 1024."""
+    g4_info = {"compute_capability": (12, 0), "inferred_tier": "G4"}
+
+    # Qwen3.6-35B-A3B without explicit max_num_seqs -> capped to <= 32 + BF16 KV cache.
+    q36 = sanitize_vllm_kwargs(
+        {"model": "Qwen/Qwen3.6-35B-A3B", "kv_cache_dtype": "fp8"},
+        g4_info,
+        gpu_tier="G4",
+    )
+    assert q36["kv_cache_dtype"] == "auto"
+    assert q36["max_num_seqs"] == HYBRID_MAMBA_MAX_NUM_SEQS == 32
+
+    # Qwen3.8-27B with dangerous vLLM default 1024 -> capped to 32.
+    q38 = sanitize_vllm_kwargs(
+        {"model": "Qwen/Qwen3.8-27B", "max_num_seqs": 1024},
+        g4_info,
+        gpu_tier="G4",
+    )
+    assert q38["max_num_seqs"] == 32
+
+    # Explicit smaller cap (e.g. 16) on Qwen3.5-4B is preserved.
+    q35 = sanitize_vllm_kwargs(
+        {"model": "Qwen/Qwen3.5-4B", "max_num_seqs": 16},
+        {"compute_capability": (8, 9), "inferred_tier": "L4"},
+        gpu_tier="L4",
+    )
+    assert q35["max_num_seqs"] == 16
+
+    # Explicit architecture="hybrid" triggers cap even for custom local checkpoint paths.
+    custom_hybrid = sanitize_vllm_kwargs(
+        {"model": "/tmp/custom_ckpt", "max_num_seqs": 256},
+        g4_info,
+        architecture="hybrid",
+    )
+    assert custom_hybrid["max_num_seqs"] == 32
+
+    # Non-hybrid attention-only MoE keeps caller's max_num_seqs untouched.
+    coder = sanitize_vllm_kwargs(
+        {"model": "Qwen/Qwen3-Coder-30B-A3B-Instruct", "max_num_seqs": 64},
+        g4_info,
+        architecture="moe",
+    )
+    assert coder["max_num_seqs"] == 64
+
+
+def test_probe_model_two_stage_think_budget_forcing() -> None:
+    """Regression for 100% <think> truncation on Qwen3.6/3.8/R1: force \\n</think>\\n + Stage-2 C output."""
+    stage2_calls: list[list[dict[str, Any]]] = []
+
+    def _fake_stage2(jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        stage2_calls.append(jobs)
+        out: list[dict[str, Any]] = []
+        for job in jobs:
+            if "<channel|>" in job["closer"]:
+                out.append({"text": "```c\nint target_fn(int x) { return x + 1; }\n```", "num_tokens": 18, "finish_reason": "stop"})
+            else:
+                out.append(
+                    {
+                        "text": "```c\nuint32_t target_fn(const uint8_t *p, size_t n) { return 1u; }\n```",
+                        "num_tokens": 24,
+                        "finish_reason": "stop",
+                    }
+                )
+        return out
+
+    # Req 0: Unclosed <think> emitted in Stage-1 -> triggers Stage-2 with `\n</think>\n`!
+    # Req 1: Prompt already injected `<think>\n` (Qwen3-Thinking/R1 template), Stage-1 never closed -> triggers Stage-2!
+    # Req 2: Stage-1 already closed `</think>` and stopped -> NO Stage-2!
+    # Req 3: Non-thinking model hitting length without `<think>` -> NO `\n</think>\n` injected!
+    # Req 4: Gemma-4 unclosed `<|channel>thought` -> triggers Stage-2 with `\n<channel|>\n`!
+    prompts = [
+        "USER: deobfuscate\nASSISTANT:\n",
+        "USER: deobfuscate\nASSISTANT:\n<think>\n",
+        "USER: deobfuscate\nASSISTANT:\n",
+        "USER: deobfuscate\nASSISTANT:\n",
+        "USER: deobfuscate\n<start_of_turn>model\n",
+    ]
+    reqs: list[dict[str, Any]] = [
+        {"request_id": "r0", "max_tokens": 2048, "budget_forcing_tokens": 1024},
+        {"request_id": "r1", "max_tokens": 1024, "budget_forcing_tokens": 1024},
+        {"request_id": "r2", "max_tokens": 2048, "budget_forcing_tokens": 1024},
+        {"request_id": "r3", "max_tokens": 1024, "budget_forcing_tokens": 1024},
+        {"request_id": "r4", "max_tokens": 2048, "plugin_params": {"budget_forcing_tokens": 1024}},
+    ]
+    stage1: list[list[dict[str, Any]]] = [
+        [{"text": "<think>\nThis is Adler-32 with mod 65521...", "num_tokens": 1024, "finish_reason": "length"}],
+        [{"text": "Analyzing SipHash-2-4 rounds v0..v3...", "num_tokens": 1024, "finish_reason": "length"}],
+        [{"text": "<think>Done</think>\n```c\nint target_fn(void){return 0;}\n```", "num_tokens": 42, "finish_reason": "stop"}],
+        [{"text": "```c\nint target_fn(int x) { return x", "num_tokens": 1024, "finish_reason": "length"}],
+        [{"text": "<|channel>thought\nChecking AES MixColumns...", "num_tokens": 1024, "finish_reason": "length"}],
+    ]
+
+    assert detect_unclosed_think_closer(prompts[0], str(stage1[0][0]["text"])) == "\n</think>\n"
+    assert detect_unclosed_think_closer(prompts[1], str(stage1[1][0]["text"])) == "\n</think>\n"
+    assert detect_unclosed_think_closer(prompts[2], str(stage1[2][0]["text"])) is None
+    assert detect_unclosed_think_closer(prompts[3], str(stage1[3][0]["text"])) is None
+    assert detect_unclosed_think_closer(prompts[4], str(stage1[4][0]["text"])) == "\n<channel|>\n"
+
+    updated, forced_counts = apply_two_stage_budget_forcing(prompts, reqs, stage1, _fake_stage2)
+    assert forced_counts == [1, 1, 0, 0, 1]
+    assert len(stage2_calls) == 1
+    assert len(stage2_calls[0]) == 3
+
+    # Verify Stage-2 prompts ended with the exact closing tag and split_thinking recovers clean C!
+    assert stage2_calls[0][0]["prompt"].endswith("\n</think>\n")
+    assert stage2_calls[0][1]["prompt"].endswith("\n</think>\n")
+    assert stage2_calls[0][2]["prompt"].endswith("\n<channel|>\n")
+
+    trace0, code0 = split_thinking(updated[0][0]["text"])
+    assert trace0 == "This is Adler-32 with mod 65521..."
+    assert "uint32_t target_fn" in code0
+    assert updated[0][0]["num_tokens"] == 1048
+    assert updated[0][0]["finish_reason"] == "stop"
+
+    trace1, code1 = split_thinking(updated[1][0]["text"])
+    assert trace1 == "Analyzing SipHash-2-4 rounds v0..v3..."
+    assert "uint32_t target_fn" in code1
+
+    trace4, code4 = split_thinking(updated[4][0]["text"])
+    assert trace4 == "Checking AES MixColumns..."
+    assert "int target_fn(int x)" in code4
+
+    # Non-thinking req 3 was NEVER mutated with </think>.
+    assert "</think>" not in updated[3][0]["text"]
+
+
+def test_orchestrator_start_red_session_sends_1800s_default_ttl(
+    sample_target_task: TargetFunctionSpec,
+    l4_hardware: HardwareProfile,
+    sample_model_spec: ModelSpec,
+    tmp_path: Path,
+) -> None:
+    """Verify EpisodeOrchestrator sends session_ttl_sec=1800.0 by default to /v1/session/red/start."""
+    from obf_re_rl.orchestrator.config import OrchestratorConfig
+
+    seen_ttls: list[float] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/v1/session/red/start":
+            body = json.loads(request.content.decode("utf-8"))
+            seen_ttls.append(float(body["session_ttl_sec"]))
+            return httpx.Response(
+                200,
+                json=StartRedSessionResponse(
+                    session_id="ttl-check-sess",
+                    task_id=sample_target_task.task_id,
+                    abi_header=sample_target_task.abi_header,
+                    available_tools=["submit_final_c"],
+                ).model_dump(mode="json"),
+            )
+        if path == "/v1/session/red/submit":
+            ver = VerificationResult(task_id=sample_target_task.task_id, stage="deobfuscation", passed=True)
+            rew = RewardBreakdown(role="red", total_reward=1.0, sla_passed=True)
+            return httpx.Response(
+                200,
+                json=VerifyDeobfuscationResponse(verification=ver, red_reward=rew).model_dump(mode="json"),
+            )
+        return httpx.Response(404)
+
+    cfg = OrchestratorConfig(
+        profile_name="ttl_test",
+        backend="mock",
+        hardware=l4_hardware,
+        blue_model=sample_model_spec,
+    )
+    assert cfg.agentic.session_ttl_sec == pytest.approx(1800.0)
+    vclient = VerifierClient(
+        base_url="http://mock-verifier:8787",
+        client=httpx.Client(transport=httpx.MockTransport(_handler), base_url="http://mock-verifier:8787"),
+    )
+    mock_inf = MockInferenceBackend(
+        strategy="passthrough",
+        reference_solutions={sample_target_task.task_id: sample_target_task.ground_truth_c_code},
+    )
+    orch = EpisodeOrchestrator(cfg, verifier=vclient, blue_backend=mock_inf)
+    orch._run_agentic_red_episode(task=sample_target_task, red_model=sample_model_spec, episode_id="ep-ttl")
+    assert seen_ttls == [pytest.approx(1800.0)]
 
 
 # ---------------------------------------------------------------------------

@@ -703,3 +703,342 @@ def test_arch_mods_composed_pipeline_and_manifest_roundtrip(tmp_path: Path) -> N
     # Unknown plugin raises KeyError cleanly.
     with pytest.raises(KeyError, match="nonexistent_arch_mod"):
         apply_arch_mods(model, None, [ArchModSpec(name="nonexistent_arch_mod")])
+
+
+# ---------------------------------------------------------------------------
+# 7. Real-hardware regressions: 4-bit BnB QLoRA Params4bit & Gemma-4 ScaledWordEmbedding
+# ---------------------------------------------------------------------------
+
+
+class _FakeQuantState:
+    """Minimal stand-in for ``bitsandbytes.functional.QuantState``."""
+
+    def __init__(self, dtype: torch.dtype, absmax: torch.Tensor) -> None:
+        self.dtype = dtype
+        self.absmax = absmax
+
+
+class _FakeParams4bit(nn.Parameter):
+    """Simulates ``bitsandbytes.nn.Params4bit`` (uint8 non-float tensor that cannot require_grad)."""
+
+    quant_state: _FakeQuantState
+
+    def __new__(
+        cls,
+        data: torch.Tensor,
+        *,
+        quant_state: _FakeQuantState,
+    ) -> _FakeParams4bit:
+        obj = super().__new__(cls, data, requires_grad=False)
+        obj.quant_state = quant_state
+        return obj
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> _FakeParams4bit:
+        cloned = _FakeParams4bit(
+            self.data.clone(),
+            quant_state=_FakeQuantState(self.quant_state.dtype, self.quant_state.absmax.clone()),
+        )
+        memo[id(self)] = cloned
+        return cloned
+
+
+class _FakeLinear4bit(nn.Linear):
+    """Simulates ``bitsandbytes.nn.Linear4bit`` with packed uint8 ``Params4bit`` weight."""
+
+    def __init__(
+        self,
+        in_features: int,
+        out_features: int,
+        *,
+        compute_dtype: torch.dtype = torch.float32,
+        expose_dequantize: bool = True,
+    ) -> None:
+        super().__init__(in_features, out_features, bias=False)
+        self.compute_dtype = compute_dtype
+        self._expose_dequantize = expose_dequantize
+        # Pack two 4-bit nibbles per uint8 byte like BnB 4-bit storage.
+        total = in_features * out_features
+        assert total % 2 == 0
+        packed = torch.randint(0, 256, (total // 2, 1), dtype=torch.uint8)
+        absmax = torch.tensor(0.25, dtype=torch.float32)
+        qstate = _FakeQuantState(dtype=compute_dtype, absmax=absmax)
+        self.weight = _FakeParams4bit(packed, quant_state=qstate)  # type: ignore[assignment]
+
+    def _unpack_fp(self) -> torch.Tensor:
+        w_any: Any = self.weight
+        flat = w_any.data.reshape(-1)
+        lo = (flat & 0x0F).float()
+        hi = ((flat >> 4) & 0x0F).float()
+        vals = torch.stack((lo, hi), dim=-1).reshape(self.out_features, self.in_features)
+        out: torch.Tensor = ((vals - 7.5) / 7.5 * w_any.quant_state.absmax).to(self.compute_dtype)
+        return out
+
+    def dequantize(self) -> torch.Tensor:
+        if not self._expose_dequantize:
+            raise AttributeError("simulated module without native dequantize()")
+        return self._unpack_fp()
+
+    def forward(self, input: torch.Tensor) -> torch.Tensor:
+        w = self._unpack_fp().to(input.dtype)
+        return F.linear(input, w, self.bias)
+
+
+class _FakeLinear4bitNoHook(_FakeLinear4bit):
+    """Simulates a 4-bit module without a `.dequantize()` method (exercises packed-uint8 fallback)."""
+
+    dequantize = None  # type: ignore[assignment]
+
+    def __init__(self, in_features: int, out_features: int, *, compute_dtype: torch.dtype = torch.float32) -> None:
+        super().__init__(in_features, out_features, compute_dtype=compute_dtype, expose_dequantize=False)
+
+
+class _Tiny4bitDecoderLayer(nn.Module):
+    def __init__(self, hidden_size: int, intermediate_size: int, layer_idx: int, *, with_hook: bool = True) -> None:
+        super().__init__()
+        lin_cls = _FakeLinear4bit if with_hook else _FakeLinear4bitNoHook
+        self.layer_idx = layer_idx
+        self.input_layernorm = nn.LayerNorm(hidden_size)
+        self.self_attn = nn.Module()
+        self.self_attn.layer_idx = layer_idx  # type: ignore[assignment]
+        self.self_attn.q_proj = lin_cls(hidden_size, hidden_size)
+        self.self_attn.k_proj = lin_cls(hidden_size, hidden_size)
+        self.self_attn.v_proj = lin_cls(hidden_size, hidden_size)
+        self.self_attn.o_proj = lin_cls(hidden_size, hidden_size)
+        self.post_attention_layernorm = nn.LayerNorm(hidden_size)
+        self.mlp = nn.Module()
+        self.mlp.gate_proj = lin_cls(hidden_size, intermediate_size)
+        self.mlp.up_proj = lin_cls(hidden_size, intermediate_size)
+        self.mlp.down_proj = lin_cls(intermediate_size, hidden_size)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = self.input_layernorm(x)
+        q = self.self_attn.q_proj(h)  # type: ignore[operator]
+        k = self.self_attn.k_proj(h)  # type: ignore[operator]
+        v = self.self_attn.v_proj(h)  # type: ignore[operator]
+        scores = torch.matmul(q, k.transpose(-2, -1)) * (float(x.shape[-1]) ** -0.5)
+        attn_out = self.self_attn.o_proj(torch.matmul(torch.softmax(scores, dim=-1), v))  # type: ignore[operator]
+        x = x + attn_out
+        m = self.post_attention_layernorm(x)
+        mlp_out = self.mlp.down_proj(F.silu(self.mlp.gate_proj(m)) * self.mlp.up_proj(m))  # type: ignore[operator]
+        out: torch.Tensor = x + mlp_out
+        return out
+
+
+class _Tiny4bitCausalLM(nn.Module):
+    def __init__(self, *, with_hook: bool = True) -> None:
+        super().__init__()
+        vocab_size, hidden_size, inter = 48, 16, 32
+        self.config = SimpleNamespace(
+            vocab_size=vocab_size,
+            hidden_size=hidden_size,
+            num_hidden_layers=2,
+            layer_types=["linear_attention", "full_attention"],
+        )
+        self.model = nn.Module()
+        self.model.embed_tokens = nn.Embedding(vocab_size, hidden_size)
+        self.model.layers = nn.ModuleList(
+            [_Tiny4bitDecoderLayer(hidden_size, inter, i, with_hook=with_hook) for i in range(2)]
+        )
+        self.model.norm = nn.LayerNorm(hidden_size)
+        self.lm_head = nn.Linear(hidden_size, vocab_size, bias=False)
+
+    def forward(self, input_ids: torch.Tensor) -> SimpleNamespace:
+        h = self.model.embed_tokens(input_ids)  # type: ignore[operator]
+        for layer in self.model.layers:  # type: ignore[union-attr]
+            h = layer(h)
+        h = self.model.norm(h)  # type: ignore[operator]
+        return SimpleNamespace(logits=self.lm_head(h))
+
+
+@pytest.mark.parametrize("with_hook", [True, False])
+def test_identity_block_expansion_dequantizes_4bit_bnb_params_without_nonfloat_grad_crash(
+    with_hook: bool,
+) -> None:
+    """Regression for L4 4-bit QLoRA crash: cloned uint8 Params4bit must dequantize to float nn.Linear."""
+    torch.manual_seed(2026)
+    model = _Tiny4bitCausalLM(with_hook=with_hook)
+    x = torch.tensor([[1, 7, 13, 29]], dtype=torch.long)
+
+    # Confirm the simulated 4-bit weight genuinely reproduces PyTorch's non-float requires_grad error.
+    layers_before: Any = model.model.layers
+    base_top: Any = layers_before[-1]
+    assert base_top.self_attn.o_proj.weight.dtype == torch.uint8
+    with pytest.raises(RuntimeError, match="floating point"):
+        base_top.self_attn.o_proj.weight.requires_grad = True
+
+    model.eval()
+    with torch.no_grad():
+        logits_before = model(x).logits.clone()
+
+    reports = apply_arch_mods(
+        model,
+        None,
+        [
+            ArchModSpec(
+                name="identity_block_expansion",
+                params={"num_new_layers": 1, "strategy": "top", "freeze_base_layers": True, "train_new_layers": True},
+            )
+        ],
+        sample_inputs={"input_ids": x},
+        verify_identity=True,
+    )
+    rep = reports[0]
+    assert rep.applied is True
+    assert rep.identity_verified is True
+    layers_after: Any = model.model.layers
+    assert len(layers_after) == 3
+    assert model.config.num_hidden_layers == 3
+    assert model.config.layer_types == ["linear_attention", "full_attention", "full_attention"]
+
+    inserted_pos = rep.details["inserted_positions"][0]
+    dequantized = rep.details["dequantized_modules"][str(inserted_pos)]
+    assert "self_attn.o_proj" in dequantized
+    assert "mlp.down_proj" in dequantized
+
+    # Cloned block must now hold standard floating-point trainable nn.Linear modules (zeroed outputs).
+    cloned_blk: Any = layers_after[inserted_pos]
+    for sub_lin in (
+        cloned_blk.self_attn.q_proj,
+        cloned_blk.self_attn.o_proj,
+        cloned_blk.mlp.gate_proj,
+        cloned_blk.mlp.down_proj,
+    ):
+        assert type(sub_lin) is nn.Linear
+        assert sub_lin.weight.is_floating_point()
+        assert sub_lin.weight.requires_grad is True
+    assert float(cloned_blk.self_attn.o_proj.weight.abs().max().item()) == 0.0
+    assert float(cloned_blk.mlp.down_proj.weight.abs().max().item()) == 0.0
+
+    # Base 4-bit layers stay quantized uint8 & frozen.
+    assert base_top.self_attn.o_proj.weight.dtype == torch.uint8
+    assert base_top.self_attn.o_proj.weight.requires_grad is False
+
+    # Step-0 logits match bit-for-bit on the 4-bit model!
+    model.eval()
+    with torch.no_grad():
+        logits_after = model(x).logits
+    assert torch.allclose(logits_before, logits_after, atol=1e-5)
+
+    # Backward pass flows non-zero finite gradients into the dequantized cloned block.
+    model.train()
+    model.zero_grad(set_to_none=True)
+    loss = model(x).logits.pow(2).mean()
+    loss.backward()
+    assert cloned_blk.self_attn.o_proj.weight.grad is not None
+    assert float(cloned_blk.self_attn.o_proj.weight.grad.abs().sum().item()) > 0.0
+    assert cloned_blk.mlp.down_proj.weight.grad is not None
+    assert float(cloned_blk.mlp.down_proj.weight.grad.abs().sum().item()) > 0.0
+
+
+class _FakeGemma4TextScaledWordEmbedding(nn.Embedding):
+    """Simulates HF ``Gemma4TextScaledWordEmbedding`` scaling embeddings by ``sqrt(hidden_size)``."""
+
+    def __init__(self, num_embeddings: int, embedding_dim: int, embed_scale: float) -> None:
+        super().__init__(num_embeddings, embedding_dim, padding_idx=0)
+        self.register_buffer("embed_scale", torch.tensor(float(embed_scale)), persistent=False)
+
+    def forward(self, input: torch.Tensor) -> torch.Tensor:
+        scale: torch.Tensor = self.embed_scale  # type: ignore[assignment]
+        return super().forward(input) * scale.to(self.weight.dtype)
+
+
+class _TinyGemma4MoELM(nn.Module):
+    """Simulates Gemma-4-26B-A4B-it: ScaledWordEmbedding + tied lm_head + softcap + MoE."""
+
+    def __init__(self, vocab_size: int = 48, hidden_size: int = 24, num_layers: int = 2) -> None:
+        super().__init__()
+        import math
+
+        self.config = SimpleNamespace(
+            text_config=SimpleNamespace(
+                vocab_size=vocab_size,
+                hidden_size=hidden_size,
+                num_hidden_layers=num_layers,
+                final_logit_softcapping=30.0,
+            ),
+            vocab_size=vocab_size,
+        )
+        lang = nn.Module()
+        lang.embed_tokens = _FakeGemma4TextScaledWordEmbedding(
+            vocab_size, hidden_size, embed_scale=math.sqrt(hidden_size)
+        )
+        lang.layers = nn.ModuleList(
+            [_TinyMoEDecoderLayer(hidden_size, expert_dim=32, layer_idx=i) for i in range(num_layers)]
+        )
+        lang.norm = nn.LayerNorm(hidden_size)
+
+        self.model = nn.Module()
+        self.model.language_model = lang
+        self.lm_head = nn.Linear(hidden_size, vocab_size, bias=False)
+        # Gemma-4 ties lm_head.weight to embed_tokens.weight
+        self.lm_head.weight = lang.embed_tokens.weight
+
+    def forward(self, input_ids: torch.Tensor) -> SimpleNamespace:
+        lang: Any = self.model.language_model
+        h = lang.embed_tokens(input_ids)
+        for layer in lang.layers:
+            h = layer(h)
+        h = lang.norm(h)
+        logits = self.lm_head(h)
+        softcap = float(self.config.text_config.final_logit_softcapping)
+        logits = softcap * torch.tanh(logits / softcap)
+        return SimpleNamespace(logits=logits)
+
+
+def test_gemma4_scaled_embedding_and_moe_adapter_preserve_step0_identity() -> None:
+    """Regression for A100 Gemma-4-26B-A4B-it Step-0 diff=42.875 caused by dropping ScaledWordEmbedding."""
+    torch.manual_seed(404)
+    old_vocab = 48
+    model = _TinyGemma4MoELM(vocab_size=old_vocab, hidden_size=24, num_layers=2)
+    tok = _FakeTokenizer(old_vocab)
+    x = torch.tensor([[1, 5, 11, 23, 37]], dtype=torch.long)
+
+    model.eval()
+    with torch.no_grad():
+        logits_before = model(x).logits.clone()
+
+    specs = [
+        ArchModSpec(
+            name="moe_shared_expert_adapter",
+            params={"intermediate_size": 32, "freeze_routers": True, "freeze_ple": True},
+        ),
+        ArchModSpec(
+            name="special_tokens_resize",
+            params={
+                "tokens": list(DEFAULT_RE_SPECIAL_TOKENS),
+                "init_strategy": "mean",
+                "train_embeddings": True,
+                "train_new_tokens_only": True,
+            },
+        ),
+    ]
+    reports = apply_arch_mods(model, tok, specs, sample_inputs={"input_ids": x}, verify_identity=True)
+    assert len(reports) == 2
+    assert reports[0].applied and reports[0].identity_verified
+    assert reports[1].applied and reports[1].identity_verified
+    assert reports[1].details["tied_weights"] is True
+    assert reports[1].details["preserved_embedding_subclass"] is True
+    assert reports[1].details["embedding_class"] == "_FakeGemma4TextScaledWordEmbedding"
+
+    emb_mod: Any = model.model.language_model.embed_tokens  # type: ignore[union-attr]
+    assert isinstance(emb_mod, _FakeGemma4TextScaledWordEmbedding)
+    assert emb_mod.num_embeddings == old_vocab + len(DEFAULT_RE_SPECIAL_TOKENS)
+    assert model.lm_head.weight.data_ptr() == emb_mod.weight.data_ptr()
+
+    # Exact Step-0 numerical identity across original vocabulary (max_abs_diff == 0, NOT 42.875!).
+    model.eval()
+    with torch.no_grad():
+        logits_after = model(x).logits
+    max_diff = float((logits_before - logits_after[..., :old_vocab]).abs().max().item())
+    assert max_diff < 1e-5, f"Gemma-4 Step-0 identity broken after resize: max_abs_diff={max_diff}"
+
+    # New special tokens forward + backward only update new token rows & shared domain expert.
+    model.train()
+    model.zero_grad(set_to_none=True)
+    x_new = torch.tensor([[1, old_vocab, old_vocab + 1, 7]], dtype=torch.long)
+    loss = model(x_new).logits.pow(2).mean()
+    loss.backward()
+    assert emb_mod.weight.grad is not None
+    assert float(emb_mod.weight.grad[:old_vocab].abs().max().item()) == 0.0
+    assert float(emb_mod.weight.grad[old_vocab:].abs().sum().item()) > 0.0
+

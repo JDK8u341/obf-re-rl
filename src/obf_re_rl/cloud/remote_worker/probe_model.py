@@ -39,12 +39,38 @@ import sys
 import threading
 import time
 from collections import defaultdict
+from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
 JSONL_BEGIN_MARKER = "<<<OBF_RE_RL_JSONL_BEGIN>>>"
 JSONL_END_MARKER = "<<<OBF_RE_RL_JSONL_END>>>"
+
+HYBRID_MAMBA_MAX_NUM_SEQS: int = 32
+DEFAULT_BUDGET_FORCING_ANSWER_TOKENS: int = 1024
+
+_HYBRID_MAMBA_MODEL_TOKENS: tuple[str, ...] = (
+    "qwen3.5",
+    "qwen3_5",
+    "qwen-3.5",
+    "qwen3.6",
+    "qwen3_6",
+    "qwen-3.6",
+    "qwen3.8",
+    "qwen3_8",
+    "qwen-3.8",
+    "mamba",
+    "deltanet",
+    "jamba",
+    "zamba",
+    "bamba",
+    "nemotron-h",
+    "nemotron_h",
+    "granite-4",
+    "granite4",
+    "spark-x2",
+)
 
 _THINK_TAG_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL | re.IGNORECASE)
 _GEMMA_THOUGHT_RE = re.compile(
@@ -79,15 +105,29 @@ def resolve_ignore_patterns(model_id: str) -> list[str]:
     return list(dict.fromkeys(patterns))
 
 
+def is_hybrid_mamba_model(model_id: str, architecture: str = "") -> bool:
+    """Return True for hybrid Mamba/GatedDeltaNet/SSM models (e.g. Qwen3.5/3.6/3.8)."""
+    if architecture.strip().lower() == "hybrid":
+        return True
+    lower = model_id.lower()
+    return any(tok in lower for tok in _HYBRID_MAMBA_MODEL_TOKENS)
+
+
 def sanitize_vllm_kwargs(
     llm_kwargs: dict[str, Any],
     gpu_info: dict[str, Any],
     gpu_tier: str = "",
+    *,
+    model_id: str = "",
+    architecture: str = "",
 ) -> dict[str, Any]:
-    """Sanitize vLLM init kwargs for Blackwell ``G4`` (``sm_120``) and model safety.
+    """Sanitize vLLM init kwargs for Blackwell ``G4`` (``sm_120``) and hybrid Mamba safety.
 
-    On ``G4`` / ``sm_120``, forces BF16 KV cache (``kv_cache_dtype="auto"``) to
-    prevent ``vllm#41651`` FP8 KV-cache corruption.
+    1. On ``G4`` / ``sm_120``, forces BF16 KV cache (``kv_cache_dtype="auto"``) to
+       prevent ``vllm#41651`` FP8 KV-cache corruption.
+    2. For hybrid Mamba/GatedDeltaNet models (Qwen3.5/3.6/3.8, Mamba, DeltaNet, etc.),
+       caps ``max_num_seqs <= 32`` so vLLM's default ``1024`` never overflows Mamba
+       recurrent state cache blocks on ``G4`` 96GB or ``L4`` 24GB.
     """
     cleaned = dict(llm_kwargs)
     cc = tuple(gpu_info.get("compute_capability") or (0, 0))
@@ -105,6 +145,22 @@ def sanitize_vllm_kwargs(
             cleaned["kv_cache_dtype"] = "auto"
         else:
             cleaned.setdefault("kv_cache_dtype", "auto")
+
+    effective_model_id = str(model_id or cleaned.get("model", ""))
+    if is_hybrid_mamba_model(effective_model_id, architecture=architecture):
+        raw_seqs = cleaned.get("max_num_seqs")
+        if raw_seqs is None:
+            cleaned["max_num_seqs"] = HYBRID_MAMBA_MAX_NUM_SEQS
+        else:
+            req_seqs = int(raw_seqs)
+            if req_seqs > HYBRID_MAMBA_MAX_NUM_SEQS:
+                print(
+                    f"[probe_model] WARNING: Capping max_num_seqs={req_seqs} -> "
+                    f"{HYBRID_MAMBA_MAX_NUM_SEQS} for hybrid Mamba/DeltaNet model "
+                    f"{effective_model_id!r} to prevent Mamba state cache OOM.",
+                    file=sys.stderr,
+                )
+                cleaned["max_num_seqs"] = HYBRID_MAMBA_MAX_NUM_SEQS
 
     # Strip non-LLM.__init__ server-only CLI args (e.g. reasoning_parser/tool_call_parser)
     # that belong to vLLM's OpenAI API server rather than offline LLM().
@@ -131,13 +187,202 @@ def split_thinking(text: str) -> tuple[str | None, str]:
         else:
             cleaned = (text[: harm.start()] + text[harm.end() :]).strip()
         return (trace or None), cleaned
-    if "<think>" in text and "</think>" not in text:
-        parts = text.split("<think>", 1)
-        return parts[1].strip() or None, parts[0].strip()
-    if "<|channel>thought" in text and "<channel|>" not in text:
-        parts = text.split("<|channel>thought", 1)
-        return parts[1].strip() or None, parts[0].strip()
+    lower = text.lower()
+    if "</think>" in lower and "<think>" not in lower:
+        # Chat template already injected opening <think> in prompt.
+        idx = lower.find("</think>")
+        trace = text[:idx].strip()
+        cleaned = text[idx + len("</think>") :].strip()
+        return (trace or None), cleaned
+    if "<channel|>" in lower and "<|channel>thought" not in lower:
+        idx = lower.find("<channel|>")
+        trace = text[:idx].strip()
+        cleaned = text[idx + len("<channel|>") :].strip()
+        return (trace or None), cleaned
+    if "<think>" in lower and "</think>" not in lower:
+        idx = lower.find("<think>")
+        return text[idx + len("<think>") :].strip() or None, text[:idx].strip()
+    if "<|channel>thought" in lower and "<channel|>" not in lower:
+        idx = lower.find("<|channel>thought")
+        return text[idx + len("<|channel>thought") :].strip() or None, text[:idx].strip()
     return None, text.strip()
+
+
+def resolve_budget_forcing_config(
+    req: dict[str, Any],
+    model_cfg: dict[str, Any] | None = None,
+    cli_budget_forcing_tokens: int = 0,
+) -> tuple[int | None, int]:
+    """Resolve ``(budget_forcing_tokens, stage2_answer_tokens)`` for two-stage ``<think>`` forcing."""
+    raw_req_model = req.get("model")
+    req_model: dict[str, Any] = raw_req_model if isinstance(raw_req_model, dict) else {}
+    raw_req_plugin = req.get("plugin_params")
+    req_plugin: dict[str, Any] = raw_req_plugin if isinstance(raw_req_plugin, dict) else {}
+    raw_req_meta = req.get("metadata")
+    req_meta: dict[str, Any] = raw_req_meta if isinstance(raw_req_meta, dict) else {}
+    m_cfg: dict[str, Any] = model_cfg if isinstance(model_cfg, dict) else {}
+    raw_m_plugin = m_cfg.get("plugin_params")
+    m_plugin: dict[str, Any] = raw_m_plugin if isinstance(raw_m_plugin, dict) else {}
+
+    raw_bf: Any = None
+    for candidate in (
+        req.get("budget_forcing_tokens"),
+        req_plugin.get("budget_forcing_tokens"),
+        req_model.get("budget_forcing_tokens"),
+        m_cfg.get("budget_forcing_tokens"),
+        cli_budget_forcing_tokens if cli_budget_forcing_tokens > 0 else None,
+    ):
+        if candidate is not None:
+            raw_bf = candidate
+            break
+
+    if raw_bf is None:
+        return None, 0
+    bf_tokens = int(raw_bf)
+    if bf_tokens <= 0:
+        return None, 0
+
+    max_tokens = int(req.get("max_tokens", 2048))
+    stage1_cap = min(max_tokens, bf_tokens)
+
+    raw_answer: Any = None
+    for candidate in (
+        req_plugin.get("budget_forcing_answer_tokens"),
+        req_meta.get("budget_forcing_answer_tokens"),
+        m_plugin.get("budget_forcing_answer_tokens"),
+    ):
+        if candidate is not None and int(candidate) > 0:
+            raw_answer = int(candidate)
+            break
+
+    if raw_answer is not None:
+        answer_tokens = int(raw_answer)
+    elif max_tokens > stage1_cap:
+        answer_tokens = max(256, max_tokens - stage1_cap)
+    else:
+        answer_tokens = min(DEFAULT_BUDGET_FORCING_ANSWER_TOKENS, max(256, max_tokens // 2))
+
+    return bf_tokens, answer_tokens
+
+
+def detect_unclosed_think_closer(prompt_text: str, generated_text: str) -> str | None:
+    """Return closing delimiter (e.g. ``\\n</think>\\n``) if ``generated_text`` is inside unclosed thinking."""
+    low_gen = generated_text.lower()
+    low_prompt = prompt_text.lower()
+
+    # Standard <think>...</think> (Qwen3/3.5/3.6/3.8, DeepSeek-R1, Seed-Coder, Phi-4)
+    gen_open = low_gen.rfind("<think>")
+    gen_close = low_gen.rfind("</think>")
+    if gen_open != -1 and gen_open > gen_close:
+        return "\n</think>\n"
+    if gen_close == -1:
+        p_open = low_prompt.rfind("<think>")
+        p_close = low_prompt.rfind("</think>")
+        if p_open != -1 and p_open > p_close:
+            return "\n</think>\n"
+
+    # Gemma-4 <|channel>thought ... <channel|>
+    g_open = low_gen.rfind("<|channel>thought")
+    g_close = low_gen.rfind("<channel|>")
+    if g_open != -1 and g_open > g_close:
+        return "\n<channel|>\n"
+    if g_close == -1:
+        pg_open = low_prompt.rfind("<|channel>thought")
+        pg_close = low_prompt.rfind("<channel|>")
+        if pg_open != -1 and pg_open > pg_close:
+            return "\n<channel|>\n"
+
+    return None
+
+
+def apply_two_stage_budget_forcing(
+    prompts: list[str],
+    reqs: list[dict[str, Any]],
+    stage1_results: list[list[dict[str, Any]]],
+    stage2_runner: Callable[[list[dict[str, Any]]], list[dict[str, Any]]],
+    *,
+    default_model_cfg: dict[str, Any] | None = None,
+    cli_budget_forcing_tokens: int = 0,
+) -> tuple[list[list[dict[str, Any]]], list[int]]:
+    """Run Stage-2 completion for candidates exhausting ``budget_forcing_tokens`` inside unclosed thinking.
+
+    When Stage-1 hits ``budget_forcing_tokens`` without closing ``</think>`` (or
+    ``<channel|>``), appends ``\\n</think>\\n`` (or ``\\n<channel|>\\n``) to the
+    prefix and runs a focused Stage-2 completion to force structured C or
+    ``<tool_call>`` output.
+    """
+    updated: list[list[dict[str, Any]]] = [
+        [dict(cand) for cand in req_cands] for req_cands in stage1_results
+    ]
+    forced_counts: list[int] = [0] * len(reqs)
+    stage2_jobs: list[dict[str, Any]] = []
+
+    for req_idx, (prompt_text, req, req_cands) in enumerate(
+        zip(prompts, reqs, updated, strict=True)
+    ):
+        bf_tokens, answer_tokens = resolve_budget_forcing_config(
+            req,
+            model_cfg=req.get("model") or default_model_cfg,
+            cli_budget_forcing_tokens=cli_budget_forcing_tokens,
+        )
+        if bf_tokens is None or bf_tokens <= 0:
+            continue
+
+        max_tokens = int(req.get("max_tokens", 2048))
+        stage1_cap = min(max_tokens, bf_tokens)
+
+        for cand_idx, cand in enumerate(req_cands):
+            finish_reason = str(cand.get("finish_reason", "stop"))
+            num_tokens = int(cand.get("num_tokens", 0))
+            exhausted = finish_reason == "length" or num_tokens >= stage1_cap
+            if not exhausted:
+                continue
+
+            text = str(cand.get("text", ""))
+            tag_source = str(cand.get("raw_text", text))
+            closer = detect_unclosed_think_closer(prompt_text, tag_source)
+            if closer is not None:
+                stage2_jobs.append(
+                    {
+                        "req_idx": req_idx,
+                        "cand_idx": cand_idx,
+                        "req": req,
+                        "prompt": prompt_text + text + closer,
+                        "max_tokens": answer_tokens,
+                        "closer": closer,
+                    }
+                )
+            elif max_tokens > stage1_cap:
+                # Thinking already closed (or non-thinking model) — continue cleanly for remaining max_tokens.
+                stage2_jobs.append(
+                    {
+                        "req_idx": req_idx,
+                        "cand_idx": cand_idx,
+                        "req": req,
+                        "prompt": prompt_text + text,
+                        "max_tokens": max_tokens - stage1_cap,
+                        "closer": "",
+                    }
+                )
+
+    if not stage2_jobs:
+        return updated, forced_counts
+
+    stage2_outputs = stage2_runner(stage2_jobs)
+    for job, s2_out in zip(stage2_jobs, stage2_outputs, strict=True):
+        req_idx = int(job["req_idx"])
+        cand_idx = int(job["cand_idx"])
+        closer = str(job["closer"])
+        cand = updated[req_idx][cand_idx]
+        s2_text = str(s2_out.get("text", ""))
+        cand["text"] = str(cand.get("text", "")) + closer + s2_text
+        cand["num_tokens"] = int(cand.get("num_tokens", 0)) + int(s2_out.get("num_tokens", 0))
+        cand["finish_reason"] = str(s2_out.get("finish_reason", "stop"))
+        cand["budget_forced"] = bool(closer)
+        if closer:
+            forced_counts[req_idx] += 1
+
+    return updated, forced_counts
 
 
 def _env_bool(name: str, default: bool = False) -> bool:
@@ -239,6 +484,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--gpu-tier",
         default=os.environ.get("OBF_RE_RL_GPU_TIER", ""),
         help="GPU tier label to tag in responses (e.g. T4, L4, G4, A100).",
+    )
+    parser.add_argument(
+        "--budget-forcing-tokens",
+        type=int,
+        default=int(os.environ.get("OBF_RE_RL_BUDGET_FORCING_TOKENS", "0")),
+        help="Optional two-stage <think> budget forcing cap in tokens (0 = disabled unless set in request/model).",
     )
     parser.add_argument(
         "--trust-remote-code",
@@ -512,6 +763,8 @@ class LoadedModelSession:
                 llm_kwargs,
                 self.gpu_info,
                 gpu_tier=self.args.gpu_tier,
+                model_id=self.model_id,
+                architecture=str(self.model_cfg.get("architecture", "")),
             )
 
             # Filter optional engine kwargs against installed vLLM signature so newer flags
@@ -529,7 +782,8 @@ class LoadedModelSession:
                 self.lora_req = LoRARequest("obf_re_rl_adapter", 1, self.lora_path)
             print(
                 f"[probe_model] vLLM loaded {self.model_id} in {time.perf_counter() - t0:.1f}s "
-                f"(dtype={dtype}, kv_cache={llm_kwargs.get('kv_cache_dtype', 'auto')})",
+                f"(dtype={dtype}, kv_cache={llm_kwargs.get('kv_cache_dtype', 'auto')}, "
+                f"max_num_seqs={llm_kwargs.get('max_num_seqs', 'default')})",
                 file=sys.stderr,
             )
             return
@@ -598,27 +852,91 @@ class LoadedModelSession:
         import torch  # type: ignore[import-not-found]
 
         gpu_tier = self.args.gpu_tier or self.gpu_info["inferred_tier"]
+        cli_bf = int(getattr(self.args, "budget_forcing_tokens", 0) or 0)
 
         if self.engine == "vllm":
             from vllm import SamplingParams  # type: ignore[import-not-found]
 
             prompts = [render_prompt(self.tokenizer, req, req.get("model") or self.model_cfg) for req in group_reqs]
-            sampling_params = [
-                SamplingParams(
-                    temperature=float(req.get("temperature", 0.7)),
-                    top_p=float(req.get("top_p", 0.95)),
-                    max_tokens=int(req.get("max_tokens", 2048)),
-                    n=int(req.get("n", 1)),
-                    seed=req.get("seed"),
-                    stop=req.get("stop") or None,
+            bf_configs = [
+                resolve_budget_forcing_config(
+                    req,
+                    model_cfg=req.get("model") or self.model_cfg,
+                    cli_budget_forcing_tokens=cli_bf,
                 )
                 for req in group_reqs
             ]
+            sampling_params = []
+            for req, (bf_tokens, _ans_tokens) in zip(group_reqs, bf_configs, strict=True):
+                req_max = int(req.get("max_tokens", 2048))
+                stage1_max = min(req_max, bf_tokens) if (bf_tokens is not None and bf_tokens > 0) else req_max
+                sampling_params.append(
+                    SamplingParams(
+                        temperature=float(req.get("temperature", 0.7)),
+                        top_p=float(req.get("top_p", 0.95)),
+                        max_tokens=stage1_max,
+                        n=int(req.get("n", 1)),
+                        seed=req.get("seed"),
+                        stop=req.get("stop") or None,
+                    )
+                )
             t0 = time.perf_counter()
             gen_kwargs: dict[str, Any] = {}
             if self.lora_req is not None:
                 gen_kwargs["lora_request"] = self.lora_req
             outputs = self.llm.generate(prompts, sampling_params, **gen_kwargs)
+
+            stage1_results: list[list[dict[str, Any]]] = [
+                [
+                    {
+                        "text": cand.text,
+                        "num_tokens": len(cand.token_ids),
+                        "finish_reason": str(cand.finish_reason or "stop"),
+                    }
+                    for cand in out.outputs
+                ]
+                for out in outputs
+            ]
+
+            def _vllm_stage2_runner(jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+                s2_prompts = [str(job["prompt"]) for job in jobs]
+                s2_params = []
+                for job in jobs:
+                    job_req = job["req"]
+                    base_seed = job_req.get("seed")
+                    s2_seed = (
+                        int(base_seed) + 10007 + int(job["cand_idx"])
+                        if base_seed is not None
+                        else None
+                    )
+                    s2_params.append(
+                        SamplingParams(
+                            temperature=float(job_req.get("temperature", 0.7)),
+                            top_p=float(job_req.get("top_p", 0.95)),
+                            max_tokens=int(job["max_tokens"]),
+                            n=1,
+                            seed=s2_seed,
+                            stop=job_req.get("stop") or None,
+                        )
+                    )
+                s2_outs = self.llm.generate(s2_prompts, s2_params, **gen_kwargs)
+                return [
+                    {
+                        "text": o.outputs[0].text if o.outputs else "",
+                        "num_tokens": len(o.outputs[0].token_ids) if o.outputs else 0,
+                        "finish_reason": str(o.outputs[0].finish_reason or "stop") if o.outputs else "stop",
+                    }
+                    for o in s2_outs
+                ]
+
+            final_results, forced_counts = apply_two_stage_budget_forcing(
+                prompts,
+                group_reqs,
+                stage1_results,
+                _vllm_stage2_runner,
+                default_model_cfg=self.model_cfg,
+                cli_budget_forcing_tokens=cli_bf,
+            )
             total_ms = (time.perf_counter() - t0) * 1000.0
 
             peak_vram = (
@@ -627,24 +945,30 @@ class LoadedModelSession:
                 else None
             )
             total_comp_tokens = sum(
-                sum(len(cand.token_ids) for cand in out.outputs) for out in outputs
+                sum(int(cand["num_tokens"]) for cand in req_cands) for req_cands in final_results
             )
             batch_tps = (total_comp_tokens / (total_ms / 1000.0)) if total_ms > 0 else 0.0
             per_req_ms = total_ms / max(len(group_reqs), 1)
 
             responses: list[dict[str, Any]] = []
-            for req, out in zip(group_reqs, outputs, strict=True):
+            for req, out, req_cands, (bf_tokens, _ans_tokens), forced_cnt in zip(
+                group_reqs, outputs, final_results, bf_configs, forced_counts, strict=True
+            ):
                 completions: list[str] = []
                 traces: list[str | None] = []
                 reasons: list[str] = []
                 comp_toks = 0
-                for cand in out.outputs:
-                    trace, cleaned = split_thinking(cand.text)
+                for cand in req_cands:
+                    trace, cleaned = split_thinking(str(cand["text"]))
                     completions.append(cleaned)
                     traces.append(trace)
-                    reasons.append(str(cand.finish_reason or "stop"))
-                    comp_toks += len(cand.token_ids)
+                    reasons.append(str(cand.get("finish_reason") or "stop"))
+                    comp_toks += int(cand["num_tokens"])
                 prompt_toks = len(out.prompt_token_ids) if out.prompt_token_ids else 0
+                resp_meta: dict[str, Any] = {}
+                if bf_tokens is not None and bf_tokens > 0:
+                    resp_meta["budget_forcing_tokens"] = bf_tokens
+                    resp_meta["budget_forced_candidates"] = forced_cnt
                 responses.append(
                     {
                         "request_id": req["request_id"],
@@ -662,6 +986,7 @@ class LoadedModelSession:
                         "gpu_tier": gpu_tier,
                         "estimated_cu_used": 0.0,
                         "error": None,
+                        "metadata": resp_meta,
                     }
                 )
             return responses
@@ -685,6 +1010,12 @@ class LoadedModelSession:
             temp = float(req.get("temperature", 0.7))
             n_samples = int(req.get("n", 1))
             max_new = int(req.get("max_tokens", 2048))
+            bf_tokens, _ans_tokens = resolve_budget_forcing_config(
+                req,
+                model_cfg=req.get("model") or self.model_cfg,
+                cli_budget_forcing_tokens=cli_bf,
+            )
+            stage1_max = min(max_new, bf_tokens) if (bf_tokens is not None and bf_tokens > 0) else max_new
             seed = req.get("seed")
             if seed is not None:
                 torch.manual_seed(int(seed))
@@ -693,7 +1024,7 @@ class LoadedModelSession:
 
             do_sample = temp > 0.0
             gen_kwargs = {
-                "max_new_tokens": max_new,
+                "max_new_tokens": stage1_max,
                 "do_sample": do_sample,
                 "num_return_sequences": n_samples,
                 "pad_token_id": self.tokenizer.pad_token_id,
@@ -709,23 +1040,83 @@ class LoadedModelSession:
             t0 = time.perf_counter()
             with torch.no_grad():
                 output_ids = self.model.generate(**encoded, **gen_kwargs)
+
+            req_stage1_cands: list[dict[str, Any]] = []
+            for row in output_ids:
+                new_tokens = row[prompt_len:]
+                n_toks = int(new_tokens.shape[0])
+                raw_decoded = self.tokenizer.decode(new_tokens, skip_special_tokens=False)
+                decoded = self.tokenizer.decode(new_tokens, skip_special_tokens=True)
+                for stop_str in req.get("stop") or []:
+                    if stop_str and stop_str in decoded:
+                        decoded = decoded.split(stop_str, 1)[0]
+                req_stage1_cands.append(
+                    {
+                        "text": decoded,
+                        "raw_text": raw_decoded,
+                        "num_tokens": n_toks,
+                        "finish_reason": "length" if n_toks >= stage1_max else "stop",
+                    }
+                )
+
+            def _tf_stage2_runner(
+                jobs: list[dict[str, Any]],
+                *,
+                _base_gen_kwargs: dict[str, Any] = gen_kwargs,
+            ) -> list[dict[str, Any]]:
+                out_list: list[dict[str, Any]] = []
+                for job in jobs:
+                    job_req = job["req"]
+                    s2_enc = self.tokenizer(
+                        str(job["prompt"]),
+                        return_tensors="pt",
+                        truncation=True,
+                        max_length=max_len,
+                    )
+                    if self.gpu_info["cuda_available"]:
+                        s2_enc = {k: v.to(self.model.device) for k, v in s2_enc.items()}
+                    s2_plen = int(s2_enc["input_ids"].shape[-1])
+                    s2_max = int(job["max_tokens"])
+                    s2_kw = dict(_base_gen_kwargs)
+                    s2_kw["max_new_tokens"] = s2_max
+                    s2_kw["num_return_sequences"] = 1
+                    with torch.no_grad():
+                        s2_ids = self.model.generate(**s2_enc, **s2_kw)
+                    s2_new = s2_ids[0][s2_plen:]
+                    s2_ntoks = int(s2_new.shape[0])
+                    s2_dec = self.tokenizer.decode(s2_new, skip_special_tokens=True)
+                    for stop_str in job_req.get("stop") or []:
+                        if stop_str and stop_str in s2_dec:
+                            s2_dec = s2_dec.split(stop_str, 1)[0]
+                    out_list.append(
+                        {
+                            "text": s2_dec,
+                            "num_tokens": s2_ntoks,
+                            "finish_reason": "length" if s2_ntoks >= s2_max else "stop",
+                        }
+                    )
+                return out_list
+
+            final_req_list, forced_list = apply_two_stage_budget_forcing(
+                [prompt_text],
+                [req],
+                [req_stage1_cands],
+                _tf_stage2_runner,
+                default_model_cfg=self.model_cfg,
+                cli_budget_forcing_tokens=cli_bf,
+            )
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
             completions = []
             traces = []
             reasons = []
             comp_tokens = 0
-            for row in output_ids:
-                new_tokens = row[prompt_len:]
-                comp_tokens += int(new_tokens.shape[0])
-                decoded = self.tokenizer.decode(new_tokens, skip_special_tokens=True)
-                for stop_str in req.get("stop") or []:
-                    if stop_str and stop_str in decoded:
-                        decoded = decoded.split(stop_str, 1)[0]
-                trace, cleaned = split_thinking(decoded)
+            for cand in final_req_list[0]:
+                comp_tokens += int(cand["num_tokens"])
+                trace, cleaned = split_thinking(str(cand["text"]))
                 completions.append(cleaned)
                 traces.append(trace)
-                reasons.append("length" if int(new_tokens.shape[0]) >= max_new else "stop")
+                reasons.append(str(cand.get("finish_reason") or "stop"))
 
             peak_vram = (
                 round(torch.cuda.max_memory_allocated() / (1024**3), 3)
@@ -733,6 +1124,10 @@ class LoadedModelSession:
                 else None
             )
             tps = (comp_tokens / (elapsed_ms / 1000.0)) if elapsed_ms > 0 else 0.0
+            resp_meta = {}
+            if bf_tokens is not None and bf_tokens > 0:
+                resp_meta["budget_forcing_tokens"] = bf_tokens
+                resp_meta["budget_forced_candidates"] = forced_list[0]
             responses.append(
                 {
                     "request_id": req["request_id"],
@@ -750,6 +1145,7 @@ class LoadedModelSession:
                     "gpu_tier": gpu_tier,
                     "estimated_cu_used": 0.0,
                     "error": None,
+                    "metadata": resp_meta,
                 }
             )
         return responses

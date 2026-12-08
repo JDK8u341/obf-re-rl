@@ -1,10 +1,16 @@
-# Flagship Colab Pro+ G4 (NVIDIA RTX PRO 6000 Blackwell, 96GB GDDR7, sm_120, ~10-12 CU/hr) profile.
+# Flagship Colab Pro+ G4 (NVIDIA RTX PRO 6000 Blackwell, 96GB GDDR7, sm_120, 12.35 CU/hr live-verified) profile.
 #
-# Unrivaled single-GPU workhorse for 24B-36B Dense & Sparse MoE BF16 Split-LoRA GSPO:
-#   - 96 GB ECC GDDR7 (~95.5 GiB usable) + ~176 GB DDR5 host RAM (~55% the CU cost of H100).
+# Live-verified single-GPU workhorse (docs/probe_results.md, Dec 8 2026 sweep):
+#   - 94.97 GiB usable ECC GDDR7 + ~176 GB DDR5 host RAM at 12.35 CU/hr (cheaper than A100-80GB's 13.10 CU/hr!).
 #   - Native BF16 + FP8 + FP4 Tensor Cores; deterministic 96 GB allocation (no A100 40/80GB lottery).
 #   - Automatic fallback_gpu_tier: A100_80GB if G4 returns HTTP 400/412/503 scarcity.
-#   - Keeps vLLM KV cache strictly in BF16 (kv_cache_dtype: auto) on sm_120 (avoids vllm#41651).
+#   - Keeps vLLM KV cache strictly in BF16 (kv_cache_dtype: auto) on sm_120 (avoids vllm#41651)
+#     and caps max_num_seqs: 32 for hybrid Mamba/DeltaNet models (prevents Mamba cache block overflow).
+#   - Live empirical winners:
+#       * Red primary (Day-1 GSPO): Qwen/Qwen3-Coder-30B-A3B-Instruct (57.14% static compile, 0% trunc,
+#         89.47% valid tool parse, grp_std=0.0097, 377.5 tok/s, 75% Blue L2 pass).
+#       * Blue L2 / Co-Flagship: Qwen/Qwen3.6-35B-A3B (688.4 tok/s, 75% Blue L2 pass, +0.562 reward,
+#         8.12x expansion; requires two-stage <think> budget-forcing or thinking_mode: none for Red C emission).
 #   - Enables MoE GSPO (sequence-level IS, eps_low=3e-4, eps_high=4e-4, frozen routers,
 #     aux_loss_coef=0.0, 512-tok chunked masked lm_head, DAPO zero-variance filtering, Dr.GRPO)
 #     plus declarative post-training architecture customization (`ARCH_MOD_REGISTRY`).
@@ -24,16 +30,50 @@ hardware:
   default_quantization: none
   high_mem: true
   fallback_gpu_tier: A100_80GB
-  estimated_cu_per_hour: 11.5
+  estimated_cu_per_hour: 12.35
   max_cu_budget: 60.0
   max_batch_size: 16
   max_context_tokens: 16384
   recommended_param_range_b: [14.0, 36.0]
   metadata:
     architecture: Blackwell_sm120
-    notes: "96GB GDDR7 ECC; keep vLLM kv_cache_dtype=auto (BF16) to avoid sm_120 FP8 KV bug."
+    notes: "Live-verified 12.35 CU/hr, 94.97 GiB usable GDDR7 ECC; keep kv_cache_dtype=auto (BF16) and max_num_seqs=32 for hybrid Mamba/DeltaNet."
 
 blue_model:
+  model_id: Qwen/Qwen3.6-35B-A3B
+  display_name: Qwen3.6-35B-A3B
+  family: qwen3_6_moe
+  params_b: 35.95
+  active_params_b: 3.0
+  architecture: moe
+  dtype: bfloat16
+  quantization: none
+  max_model_len: 16384
+  supports_thinking: true
+  thinking_mode: medium
+  thinking_budget_tokens: 2048
+  budget_forcing_tokens: 2048
+  prompt_strategy: qwen3_coder
+  trust_remote_code: false
+  extra_engine_args:
+    language_model_only: true
+    enable_prefix_caching: true
+    kv_cache_dtype: auto
+    max_num_seqs: 32
+  arch_mods:
+    - name: special_tokens_resize
+      enabled: true
+      params:
+        init_strategy: mean
+        train_embeddings: true
+    - name: moe_shared_expert_adapter
+      enabled: false
+      params:
+        intermediate_size: 256
+        freeze_routers: true
+        freeze_ple: true
+
+red_model:
   model_id: Qwen/Qwen3-Coder-30B-A3B-Instruct
   display_name: Qwen3-Coder-30B-A3B-Instruct
   family: qwen3_coder_moe
@@ -49,38 +89,7 @@ blue_model:
   extra_engine_args:
     enable_prefix_caching: true
     kv_cache_dtype: auto
-  arch_mods:
-    - name: special_tokens_resize
-      enabled: true
-      params:
-        init_strategy: mean
-        train_embeddings: true
-    - name: moe_shared_expert_adapter
-      enabled: false
-      params:
-        intermediate_size: 256
-        freeze_routers: true
-        freeze_ple: true
-
-red_model:
-  model_id: Qwen/Qwen3.6-35B-A3B
-  display_name: Qwen3.6-35B-A3B
-  family: qwen3_6_moe
-  params_b: 35.95
-  active_params_b: 3.0
-  architecture: moe
-  dtype: bfloat16
-  quantization: none
-  max_model_len: 16384
-  supports_thinking: true
-  thinking_mode: medium
-  thinking_budget_tokens: 3072
-  prompt_strategy: qwen3_coder
-  trust_remote_code: false
-  extra_engine_args:
-    language_model_only: true
-    enable_prefix_caching: true
-    kv_cache_dtype: auto
+    max_num_seqs: 32
   arch_mods:
     - name: special_tokens_resize
       enabled: true
@@ -179,7 +188,7 @@ agentic:
   max_steps: 6
   probe_budget: 8
   tool_timeout_sec: 5.0
-  session_ttl_sec: 300.0
+  session_ttl_sec: 1800.0
   blue_mode: pass_pipeline
   prune_prior_thoughts: true
   max_tool_output_chars: 4096
@@ -221,19 +230,7 @@ probe:
       max_model_len: 16384
       supports_thinking: false
       prompt_strategy: qwen3_coder
-      extra_engine_args: {enable_prefix_caching: true, kv_cache_dtype: auto}
-    - model_id: AutoDecompiler/AutoDecompiler-30B-e2e
-      display_name: AutoDecompiler-30B-e2e
-      family: autodecompiler_moe
-      params_b: 30.53
-      active_params_b: 3.3
-      architecture: moe
-      dtype: bfloat16
-      quantization: none
-      max_model_len: 16384
-      supports_thinking: false
-      prompt_strategy: qwen3_coder
-      extra_engine_args: {enable_prefix_caching: true, kv_cache_dtype: auto}
+      extra_engine_args: {enable_prefix_caching: true, kv_cache_dtype: auto, max_num_seqs: 32}
     - model_id: Qwen/Qwen3.6-35B-A3B
       display_name: Qwen3.6-35B-A3B
       family: qwen3_6_moe
@@ -245,9 +242,10 @@ probe:
       max_model_len: 16384
       supports_thinking: true
       thinking_mode: medium
-      thinking_budget_tokens: 3072
+      thinking_budget_tokens: 2048
+      budget_forcing_tokens: 2048
       prompt_strategy: qwen3_coder
-      extra_engine_args: {language_model_only: true, enable_prefix_caching: true, kv_cache_dtype: auto}
+      extra_engine_args: {language_model_only: true, enable_prefix_caching: true, kv_cache_dtype: auto, max_num_seqs: 32}
     - model_id: Qwen/Qwen3.8-27B
       display_name: Qwen3.8-27B
       family: qwen3_8
@@ -258,23 +256,10 @@ probe:
       max_model_len: 16384
       supports_thinking: true
       thinking_mode: medium
-      thinking_budget_tokens: 3072
+      thinking_budget_tokens: 2048
+      budget_forcing_tokens: 2048
       prompt_strategy: qwen3_coder
-      extra_engine_args: {language_model_only: true, enable_prefix_caching: true, kv_cache_dtype: auto}
-    - model_id: google/gemma-4-26B-A4B-it
-      display_name: Gemma-4-26B-A4B-it
-      family: gemma4_moe
-      params_b: 25.81
-      active_params_b: 3.8
-      architecture: moe
-      dtype: bfloat16
-      quantization: none
-      max_model_len: 16384
-      supports_thinking: true
-      thinking_mode: high
-      thinking_budget_tokens: 3072
-      prompt_strategy: gemma4
-      extra_engine_args: {enable_prefix_caching: true, kv_cache_dtype: auto}
+      extra_engine_args: {language_model_only: true, enable_prefix_caching: true, kv_cache_dtype: auto, max_num_seqs: 32}
     - model_id: mistralai/Devstral-Small-2507
       display_name: Devstral-Small-2507
       family: mistral
@@ -285,7 +270,22 @@ probe:
       max_model_len: 16384
       supports_thinking: false
       prompt_strategy: default
-      extra_engine_args: {enable_prefix_caching: true, kv_cache_dtype: auto}
+      extra_engine_args: {enable_prefix_caching: true, kv_cache_dtype: auto, max_num_seqs: 32}
+    - model_id: google/gemma-4-26B-A4B-it
+      display_name: Gemma-4-26B-A4B-it
+      family: gemma4_moe
+      params_b: 25.81
+      active_params_b: 3.8
+      architecture: moe
+      dtype: bfloat16
+      quantization: none
+      max_model_len: 16384
+      supports_thinking: true
+      thinking_mode: medium
+      thinking_budget_tokens: 2048
+      budget_forcing_tokens: 2048
+      prompt_strategy: gemma4
+      extra_engine_args: {enable_prefix_caching: true, kv_cache_dtype: auto, max_num_seqs: 32}
 
 self_play:
   num_steps: 10

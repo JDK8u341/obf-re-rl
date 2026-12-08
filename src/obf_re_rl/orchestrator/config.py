@@ -24,6 +24,7 @@ from obf_re_rl.cloud import (
     create_trainer_backend,
 )
 from obf_re_rl.protocol import (
+    DEFAULT_RED_SESSION_TTL_SEC,
     GPUTier,
     HardwareProfile,
     ImportanceSamplingLevel,
@@ -101,6 +102,7 @@ class GenerationConfig(ConfigModel):
     temperature: float = Field(default=0.7, ge=0.0, le=2.0)
     top_p: float = Field(default=0.95, gt=0.0, le=1.0)
     max_tokens: int = Field(default=2048, ge=1)
+    budget_forcing_tokens: int | None = Field(default=None, ge=0)
     stop: list[str] = Field(default_factory=list)
     seed: int | None = 42
 
@@ -165,7 +167,7 @@ class AgenticConfig(ConfigModel):
     max_steps: int = Field(default=6, ge=1, le=32)
     probe_budget: int = Field(default=8, ge=0, le=64)
     tool_timeout_sec: float = Field(default=5.0, gt=0.0, le=60.0)
-    session_ttl_sec: float = Field(default=300.0, gt=0.0, le=3600.0)
+    session_ttl_sec: float = Field(default=DEFAULT_RED_SESSION_TTL_SEC, gt=0.0, le=3600.0)
     blue_mode: Literal["c_source", "pass_pipeline", "hybrid"] = "pass_pipeline"
     default_pass_pipeline: PassPipelineSpec | None = None
     prune_prior_thoughts: bool = True
