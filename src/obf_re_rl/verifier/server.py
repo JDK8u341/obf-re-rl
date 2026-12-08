@@ -27,11 +27,12 @@ from collections import OrderedDict
 from typing import Any
 
 from .. import protocol as P
-from ..registry import describe_registries
 from ..corpus import perturb as _perturb  # noqa: F401  (registers perturbation passes)
-from . import compiler as _compiler  # noqa: F401  (registers toolchains)
+from ..registry import describe_registries
+from . import compiler as _compiler  # noqa: F401  (registers toolchains & LLVM passes)
+from . import llvm_passes as _llvm_passes  # noqa: F401  (registers OBF_PASS_REGISTRY)
+from . import red_tools, scoring
 from . import sandbox as _sandbox  # noqa: F401  (registers sandboxes)
-from . import scoring
 
 VERSION = "0.1.0"
 _TASK_CACHE: OrderedDict[str, P.TargetFunctionSpec] = OrderedDict()
@@ -61,12 +62,13 @@ def handle_health() -> P.HealthResponse:
     tc = scoring.get_verifier().toolchain
     info = tc.version_info()
     sbx = scoring.get_verifier().sandbox
-    status = "degraded" if "DEGRADED" in sbx.describe() else "ok"
+    status: Any = "degraded" if "DEGRADED" in sbx.describe() else "ok"
     return P.HealthResponse(
         status=status, version=VERSION, offline_mode=_offline(), sandbox_mode=sbx.describe(),
         clang_version=info.get("clang", ""), objdump_version=info.get("objdump", ""),
         corpus_projects=list_projects(), tasks_available=len(task_ids()),
         registered_plugins=describe_registries(),
+        available_tools=red_tools.available_tools_report(),
     )
 
 
@@ -109,6 +111,18 @@ def handle_score_episode(req: P.ScoreEpisodeRequest) -> P.ScoreEpisodeResponse:
     return scoring.get_verifier().score_episode(req)
 
 
+def handle_red_session_start(req: P.StartRedSessionRequest) -> P.StartRedSessionResponse:
+    return red_tools.get_red_sandbox().start_session(req)
+
+
+def handle_red_session_tool(req: P.RedToolCallRequest) -> P.RedToolCallResponse:
+    return red_tools.get_red_sandbox().call_tool(req)
+
+
+def handle_red_session_submit(req: P.SubmitRedSessionRequest) -> P.VerifyDeobfuscationResponse:
+    return red_tools.get_red_sandbox().submit_session(req)
+
+
 # endpoint-name -> (handler, request model | None)
 HANDLERS: dict[str, tuple[Any, Any]] = {
     "health": (handle_health, None),
@@ -117,16 +131,20 @@ HANDLERS: dict[str, tuple[Any, Any]] = {
     "verify_obfuscation": (handle_verify_obfuscation, P.VerifyObfuscationRequest),
     "verify_deobfuscation": (handle_verify_deobfuscation, P.VerifyDeobfuscationRequest),
     "score_episode": (handle_score_episode, P.ScoreEpisodeRequest),
+    "red_session_start": (handle_red_session_start, P.StartRedSessionRequest),
+    "red_session_tool": (handle_red_session_tool, P.RedToolCallRequest),
+    "red_session_submit": (handle_red_session_submit, P.SubmitRedSessionRequest),
 }
 
 
-def dispatch(endpoint: str, payload: dict | None) -> dict:
+def dispatch(endpoint: str, payload: dict[str, Any] | None) -> dict[str, Any]:
     """Transport-agnostic entry used by job mode: returns a JSON-able dict."""
     if endpoint not in HANDLERS:
         raise KeyError(f"unknown endpoint {endpoint!r}; expected one of {sorted(HANDLERS)}")
     fn, model = HANDLERS[endpoint]
     out = fn() if model is None else fn(model.model_validate(payload or {}))
-    return out.model_dump(mode="json")
+    result: dict[str, Any] = out.model_dump(mode="json")
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -180,6 +198,18 @@ def create_app():
     @app.post(ep["score_episode"], response_model=P.ScoreEpisodeResponse)
     def score(req: P.ScoreEpisodeRequest):
         return guarded(handle_score_episode, req)
+
+    @app.post(ep["red_session_start"], response_model=P.StartRedSessionResponse)
+    def red_session_start(req: P.StartRedSessionRequest):
+        return guarded(handle_red_session_start, req)
+
+    @app.post(ep["red_session_tool"], response_model=P.RedToolCallResponse)
+    def red_session_tool(req: P.RedToolCallRequest):
+        return guarded(handle_red_session_tool, req)
+
+    @app.post(ep["red_session_submit"], response_model=P.VerifyDeobfuscationResponse)
+    def red_session_submit(req: P.SubmitRedSessionRequest):
+        return guarded(handle_red_session_submit, req)
 
     return app
 

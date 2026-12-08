@@ -1,7 +1,8 @@
 """YAML + CLI-override configuration loader and backend factories for ``obf-re-rl``.
 
-Enables swapping any 1.5B-14B Hugging Face model, prompt strategy, Colab GPU
-tier (T4/L4/A100), or inference/trainer backend purely via YAML or CLI flags.
+Enables swapping any 1.5B-36B+ dense or MoE Hugging Face model, prompt strategy,
+post-training architecture modification (``ARCH_MOD_REGISTRY``), Colab GPU tier
+(T4/L4/G4/A100/H100), or inference/trainer backend purely via YAML or CLI flags.
 """
 
 from __future__ import annotations
@@ -23,8 +24,11 @@ from obf_re_rl.cloud import (
     create_trainer_backend,
 )
 from obf_re_rl.protocol import (
+    GPUTier,
     HardwareProfile,
+    ImportanceSamplingLevel,
     ModelSpec,
+    PassPipelineSpec,
     PerturbationSpec,
     Role,
 )
@@ -58,10 +62,12 @@ class VerifierConfig(ConfigModel):
 
 
 class ColabBackendConfig(ConfigModel):
-    """Settings for the Google Colab CLI cloud inference & GRPO trainer backend."""
+    """Settings for the Google Colab CLI cloud inference & GRPO/GSPO trainer backend."""
 
     colab_bin: str = DEFAULT_COLAB_BIN
     config_path: str | None = None
+    worker_id: str | None = None
+    fallback_gpu_tier: GPUTier | None = None
     execution_mode: Literal["managed", "ephemeral"] = "managed"
     keep_session_alive: bool = False
     engine: Literal["auto", "vllm", "transformers"] = "auto"
@@ -100,11 +106,20 @@ class GenerationConfig(ConfigModel):
 
 
 class GRPOConfig(ConfigModel):
-    """Decoupled cloud LoRA GRPO update settings."""
+    """Decoupled cloud LoRA GRPO/GSPO/DAPO/Dr.GRPO update settings."""
 
     enabled: bool = False
     trainer_backend: str = "colab_grpo"
     algorithm: str = "grpo"
+    importance_sampling_level: ImportanceSamplingLevel | None = None
+    eps_low: float | None = Field(default=None, gt=0.0)
+    eps_high: float | None = Field(default=None, gt=0.0)
+    freeze_routers: bool = False
+    aux_loss_coef: float = Field(default=0.0, ge=0.0)
+    filter_zero_variance_groups: bool = False
+    length_norm_mode: Literal["token", "dr_grpo", "sequence"] = "token"
+    chunk_size_tokens: int = Field(default=512, ge=1)
+    mask_tool_tokens: bool = True
     group_size: int = Field(default=4, ge=1)
     kl_coef: float = Field(default=0.04, ge=0.0)
     learning_rate: float = Field(default=1e-5, gt=0.0)
@@ -117,7 +132,7 @@ class GRPOConfig(ConfigModel):
 
 
 class ProbeConfig(ConfigModel):
-    """Settings for CU-efficient model probing workflow (``probe``)."""
+    """Settings for CU-efficient model probing workflow (``probe`` / ``agentic_re_probe``)."""
 
     roles: list[Role] = Field(default_factory=_default_probe_roles)
     num_tasks: int = Field(default=5, ge=1)
@@ -144,6 +159,49 @@ class SelfPlayConfig(ConfigModel):
     output_dir: str = "artifacts/self_play"
 
 
+class AgenticConfig(ConfigModel):
+    """Settings for multi-turn Red tool-sandbox & Blue Level-2 LLVM pass pipelines."""
+
+    max_steps: int = Field(default=6, ge=1, le=32)
+    probe_budget: int = Field(default=8, ge=0, le=64)
+    tool_timeout_sec: float = Field(default=5.0, gt=0.0, le=60.0)
+    session_ttl_sec: float = Field(default=300.0, gt=0.0, le=3600.0)
+    blue_mode: Literal["c_source", "pass_pipeline", "hybrid"] = "pass_pipeline"
+    default_pass_pipeline: PassPipelineSpec | None = None
+    prune_prior_thoughts: bool = True
+    max_tool_output_chars: int = Field(default=4096, ge=256)
+    allowed_tools: list[str] | None = None
+    output_dir: str = "artifacts/agentic"
+
+
+class ConcurrentProbeWorkerConfig(ConfigModel):
+    """Single isolated worker specification inside a concurrent Colab probe sweep."""
+
+    worker_id: str
+    hardware: HardwareProfile
+    config_path: str | None = None
+    fallback_gpu_tier: GPUTier | None = None
+    estimated_minutes: float = Field(default=30.0, gt=0.0)
+    models: list[ModelSpec] = Field(default_factory=list)
+    run_rl_smoke: bool = False
+    rl_smoke_algorithm: str = "grpo"
+    notes: str = ""
+
+
+class ConcurrentProbeSweepConfig(ConfigModel):
+    """Multi-GPU concurrent probe matrix configuration with strict global CU cap."""
+
+    max_total_cu: float = Field(default=15.0, gt=0.0)
+    min_balance_cu: float = Field(default=10.0, ge=0.0)
+    max_workers: int = Field(default=4, ge=1)
+    config_dir: str = "/tmp"
+    serialize_on_limit: bool = True
+    static_tasks: int = Field(default=8, ge=0)
+    agentic_tasks: int = Field(default=6, ge=0)
+    samples_per_task: int = Field(default=2, ge=1)
+    workers: list[ConcurrentProbeWorkerConfig] = Field(default_factory=list)
+
+
 class OrchestratorConfig(ConfigModel):
     """Top-level YAML configuration for ``obf-re-rl`` probing and self-play."""
 
@@ -161,6 +219,8 @@ class OrchestratorConfig(ConfigModel):
     grpo: GRPOConfig = Field(default_factory=GRPOConfig)
     probe: ProbeConfig = Field(default_factory=ProbeConfig)
     self_play: SelfPlayConfig = Field(default_factory=SelfPlayConfig)
+    agentic: AgenticConfig = Field(default_factory=AgenticConfig)
+    concurrent_probe: ConcurrentProbeSweepConfig | None = None
     plugin_params: dict[str, Any] = Field(default_factory=dict)
     metadata: dict[str, Any] = Field(default_factory=dict)
 
@@ -169,8 +229,8 @@ class OrchestratorConfig(ConfigModel):
         return self.red_model if self.red_model is not None else self.blue_model
 
 
-# Preset catalog of live-verified open-weight models (see docs/model_survey.md)
-# so users can pass either a short preset alias OR any Hugging Face repo ID.
+# Preset catalog of live-verified open-weight models (see docs/model_survey.md &
+# docs/research/large_models_2026.md) so users can pass a preset alias OR any HF repo ID.
 MODEL_PRESETS: dict[str, ModelSpec] = {
     "qwen3-4b-thinking": ModelSpec(
         model_id="Qwen/Qwen3-4B-Thinking-2507",
@@ -264,6 +324,132 @@ MODEL_PRESETS: dict[str, ModelSpec] = {
         thinking_budget_tokens=1536,
         prompt_strategy="qwen3",
     ),
+    "qwen3.8-27b": ModelSpec(
+        model_id="Qwen/Qwen3.8-27B",
+        display_name="Qwen3.8-27B",
+        family="qwen3_8",
+        params_b=27.78,
+        architecture="hybrid",
+        dtype="bfloat16",
+        max_model_len=16384,
+        supports_thinking=True,
+        thinking_mode="medium",
+        thinking_budget_tokens=4096,
+        prompt_strategy="qwen3_coder",
+        extra_engine_args={"language_model_only": True, "enable_prefix_caching": True},
+    ),
+    "qwen3.6-35b-a3b": ModelSpec(
+        model_id="Qwen/Qwen3.6-35B-A3B",
+        display_name="Qwen3.6-35B-A3B",
+        family="qwen3_6_moe",
+        params_b=35.95,
+        active_params_b=3.0,
+        architecture="moe",
+        dtype="bfloat16",
+        max_model_len=16384,
+        supports_thinking=True,
+        thinking_mode="medium",
+        thinking_budget_tokens=4096,
+        prompt_strategy="qwen3_coder",
+        extra_engine_args={"language_model_only": True, "enable_prefix_caching": True},
+    ),
+    "qwen3-coder-30b-a3b": ModelSpec(
+        model_id="Qwen/Qwen3-Coder-30B-A3B-Instruct",
+        display_name="Qwen3-Coder-30B-A3B-Instruct",
+        family="qwen3_coder_moe",
+        params_b=30.53,
+        active_params_b=3.3,
+        architecture="moe",
+        dtype="bfloat16",
+        max_model_len=16384,
+        supports_thinking=False,
+        prompt_strategy="qwen3_coder",
+        extra_engine_args={"enable_prefix_caching": True},
+    ),
+    "autodecompiler-30b-e2e": ModelSpec(
+        model_id="AutoDecompiler/AutoDecompiler-30B-e2e",
+        display_name="AutoDecompiler-30B-e2e",
+        family="autodecompiler_moe",
+        params_b=30.53,
+        active_params_b=3.3,
+        architecture="moe",
+        dtype="bfloat16",
+        max_model_len=16384,
+        supports_thinking=False,
+        prompt_strategy="qwen3_coder",
+        extra_engine_args={"enable_prefix_caching": True},
+    ),
+    "gemma4-26b-a4b": ModelSpec(
+        model_id="google/gemma-4-26B-A4B-it",
+        display_name="Gemma-4-26B-A4B-it",
+        family="gemma4_moe",
+        params_b=25.81,
+        active_params_b=3.8,
+        architecture="moe",
+        dtype="bfloat16",
+        max_model_len=16384,
+        supports_thinking=True,
+        thinking_mode="high",
+        thinking_budget_tokens=4096,
+        prompt_strategy="gemma4",
+        extra_engine_args={"enable_prefix_caching": True},
+    ),
+    "gemma4-31b": ModelSpec(
+        model_id="google/gemma-4-31B-it",
+        display_name="Gemma-4-31B-it",
+        family="gemma4",
+        params_b=31.27,
+        architecture="dense",
+        dtype="bfloat16",
+        max_model_len=16384,
+        supports_thinking=True,
+        thinking_mode="high",
+        thinking_budget_tokens=4096,
+        prompt_strategy="gemma4",
+        extra_engine_args={"enable_prefix_caching": True},
+    ),
+    "gpt-oss-20b": ModelSpec(
+        model_id="openai/gpt-oss-20b",
+        display_name="gpt-oss-20b",
+        family="gpt_oss_moe",
+        params_b=20.91,
+        active_params_b=3.6,
+        architecture="moe",
+        dtype="auto",
+        quantization="mxfp4",
+        max_model_len=16384,
+        supports_thinking=True,
+        thinking_mode="medium",
+        thinking_budget_tokens=2048,
+        prompt_strategy="gpt_oss",
+    ),
+    "devstral-small-2507": ModelSpec(
+        model_id="mistralai/Devstral-Small-2507",
+        display_name="Devstral-Small-2507",
+        family="mistral",
+        params_b=23.57,
+        architecture="dense",
+        dtype="bfloat16",
+        max_model_len=16384,
+        supports_thinking=False,
+        prompt_strategy="default",
+        extra_engine_args={"enable_prefix_caching": True},
+    ),
+    "glm-4.7-flash": ModelSpec(
+        model_id="zai-org/GLM-4.7-Flash",
+        display_name="GLM-4.7-Flash",
+        family="glm4_moe",
+        params_b=31.22,
+        active_params_b=3.6,
+        architecture="moe",
+        dtype="bfloat16",
+        max_model_len=16384,
+        supports_thinking=True,
+        thinking_mode="high",
+        thinking_budget_tokens=4096,
+        prompt_strategy="qwen3_coder",
+        extra_engine_args={"enable_prefix_caching": True},
+    ),
     "qwen2.5-coder-7b": ModelSpec(
         model_id="Qwen/Qwen2.5-Coder-7B-Instruct",
         display_name="Qwen2.5-Coder-7B-Instruct",
@@ -326,12 +512,12 @@ MODEL_PRESETS: dict[str, ModelSpec] = {
         supports_thinking=True,
         thinking_mode="low",
         thinking_budget_tokens=1024,
-        prompt_strategy="gemma",
+        prompt_strategy="gemma4",
     ),
     "gemma4-12b": ModelSpec(
         model_id="google/gemma-4-12B-it",
         display_name="Gemma-4-12B-it",
-        family="gemma",
+        family="gemma4",
         params_b=11.96,
         architecture="dense",
         dtype="auto",
@@ -339,7 +525,7 @@ MODEL_PRESETS: dict[str, ModelSpec] = {
         supports_thinking=True,
         thinking_mode="medium",
         thinking_budget_tokens=1536,
-        prompt_strategy="gemma",
+        prompt_strategy="gemma4",
     ),
     "llm4decompile-6.7b": ModelSpec(
         model_id="LLM4Binary/llm4decompile-6.7b-v1.6",
@@ -384,15 +570,23 @@ def resolve_model_spec(model_or_id: str | ModelSpec) -> ModelSpec:
         strategy = "spark"
         supports_thinking = True
         trust_remote_code = True
+    elif "gpt-oss" in lower:
+        strategy = "gpt_oss"
+        supports_thinking = True
+    elif "qwen3-coder" in lower or "qwen3.6" in lower or "qwen3.8" in lower or "autodecompiler-30b" in lower:
+        strategy = "qwen3_coder"
+        supports_thinking = "coder" not in lower and "autodecompiler" not in lower
     elif "qwen3" in lower:
         strategy = "qwen3"
         supports_thinking = True
     elif "deepseek-r1" in lower or "r1-0528" in lower or "seed-coder" in lower:
         strategy = "deepseek_r1"
         supports_thinking = True
+    elif "gemma-4" in lower:
+        strategy = "gemma4"
+        supports_thinking = True
     elif "gemma" in lower:
         strategy = "gemma"
-        supports_thinking = "gemma-4" in lower
     elif "phi-4" in lower and "reasoning" in lower:
         strategy = "phi4"
         supports_thinking = True
@@ -408,7 +602,7 @@ def resolve_model_spec(model_or_id: str | ModelSpec) -> ModelSpec:
 
 
 def resolve_model_for_hardware(model: ModelSpec, hardware: HardwareProfile) -> ModelSpec:
-    """Return a hardware-compatible copy of ``model`` enforcing T4/L4/A100 safety."""
+    """Return a hardware-compatible copy of ``model`` enforcing T4/L4/G4/A100 safety."""
     explicit_quant = "quantization" in model.model_fields_set
     updated = model.model_copy(deep=True)
     coerced_for_non_bf16 = False
@@ -428,7 +622,7 @@ def resolve_model_for_hardware(model: ModelSpec, hardware: HardwareProfile) -> M
         updated.dtype = hardware.preferred_dtype
 
     # Preserve an explicitly configured `quantization: none` on BF16-capable hardware
-    # (e.g. L4 BF16 vLLM probes), while still defaulting to `hardware.default_quantization`
+    # (e.g. L4/G4 BF16 vLLM probes), while still defaulting to `hardware.default_quantization`
     # when quantization was left unset or when BF16/auto was coerced onto T4 (16GB).
     if (
         updated.quantization == "none"
@@ -505,6 +699,10 @@ def build_inference_backend_from_config(
             "hardware": config.hardware,
             "colab_bin": config.colab.colab_bin,
             "config_path": config.colab.config_path,
+            "worker_id": config.colab.worker_id,
+            "fallback_gpu_tier": (
+                config.colab.fallback_gpu_tier or config.hardware.fallback_gpu_tier
+            ),
             "execution_mode": config.colab.execution_mode,
             "keep_session_alive": config.colab.keep_session_alive,
             "engine": config.colab.engine,
@@ -562,6 +760,10 @@ def build_trainer_backend_from_config(
             "hardware": config.hardware,
             "colab_bin": config.colab.colab_bin,
             "config_path": config.colab.config_path,
+            "worker_id": config.colab.worker_id,
+            "fallback_gpu_tier": (
+                config.colab.fallback_gpu_tier or config.hardware.fallback_gpu_tier
+            ),
             "trainer_engine": config.colab.trainer_engine,
             "min_balance_cu": config.colab.min_balance_cu,
             "max_cu_budget": config.hardware.max_cu_budget,

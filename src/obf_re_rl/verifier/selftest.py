@@ -15,17 +15,15 @@ Checks (real C from >= 3 real open-source repos):
 from __future__ import annotations
 
 import argparse
-import sys
 import tempfile
 import time
-from pathlib import Path
 
 from .. import protocol as P
 from ..corpus import list_tasks, materialize_task, selfcheck_kats, task_ids
 from . import compiler as cc
+from . import llvm_passes, red_tools, scoring
 from . import sandbox as sb
-from . import scoring
-from .baselines import identity_source, junk_obfuscate, parse_prototype
+from .baselines import identity_source, junk_obfuscate
 
 
 class Report:
@@ -49,7 +47,6 @@ def _blue_req(task, code, **kw):
 def adversarial_variants(task: P.TargetFunctionSpec) -> dict[str, tuple[str, str]]:
     """name -> (source, expected failure_category) built on top of a valid junk-obfuscated wrapper."""
     base = junk_obfuscate(task)
-    ret, params = parse_prototype(task.abi_header)
     marker = "    if (g_opq_a == 0x5eedbeefU) {"
 
     def inject(payload: str, decls: str = "") -> str:
@@ -86,13 +83,14 @@ def sandbox_layer_tests(rep: Report, task: P.TargetFunctionSpec, tc: cc.Toolchai
     """Bypass static anti-cheat on purpose and prove the *runtime* sandbox still contains the code."""
     base = junk_obfuscate(task)
     marker = "    if (g_opq_a == 0x5eedbeefU) {"
+    assert task.driver_c_code is not None
     runner = sb.build_runner(task.abi_header, task.driver_c_code)
     inputs = [bytes.fromhex(v.inputs["hex"]) for v in task.test_vectors][:4]
 
     def run(payload: str, decls: str = "", **kw):
         src = decls + "\n" + base.replace(marker, f"    {payload}\n" + marker, 1)
         comp = tc.compile_shared(src, task.abi_header)
-        if not comp.ok:
+        if not comp.ok or comp.so_path is None:
             return None, comp.stderr
         try:
             return sbx.run(comp.so_path, runner, inputs, timeout=kw.get("timeout", 3.0)), ""
@@ -118,6 +116,208 @@ def sandbox_layer_tests(rep: Report, task: P.TargetFunctionSpec, tc: cc.Toolchai
     rep.check("sandbox control run succeeds", ctl is not None and ctl.ok, getattr(ctl, "detail", ""))
 
 
+def llvm_pass_tests(rep: Report, task: P.TargetFunctionSpec, ver: scoring.Verifier) -> P.VerificationResult | None:
+    """Verify Blue Level-2 LLVM-18 passes (mba_sub, const_enc, bcf, cff + combo)."""
+    plugin = llvm_passes.find_pass_plugin(auto_build=True)
+    rep.check("LLVM-18 pass plugin available", plugin is not None and plugin.is_file(), str(plugin))
+    if plugin is None:
+        return None
+
+    pipelines: list[tuple[str, P.PassPipelineSpec]] = [
+        ("mba_sub", P.PassPipelineSpec(passes=[P.ObfPassStep(name="mba_sub", params={"prob": 0.8, "depth": 1})], seed=7)),
+        ("const_enc", P.PassPipelineSpec(passes=[P.ObfPassStep(name="const_enc", params={"prob": 0.9, "steps": 2})], seed=7)),
+        ("bcf", P.PassPipelineSpec(passes=[P.ObfPassStep(name="bcf", params={"prob": 0.4, "junk": 6})], seed=7)),
+        ("cff", P.PassPipelineSpec(passes=[P.ObfPassStep(name="cff", params={"prob": 1.0})], seed=7)),
+        (
+            "combo",
+            P.PassPipelineSpec(
+                passes=[
+                    P.ObfPassStep(name="mba_sub", params={"prob": 0.5, "depth": 1}),
+                    P.ObfPassStep(name="const_enc", params={"prob": 0.5, "steps": 2}),
+                    P.ObfPassStep(name="bcf", params={"prob": 0.3, "junk": 4}),
+                    P.ObfPassStep(name="cff", params={"prob": 1.0}),
+                ],
+                seed=7,
+            ),
+        ),
+    ]
+    combo_ver: P.VerificationResult | None = None
+    for pname, spec in pipelines:
+        req = P.VerifyObfuscationRequest(
+            task=task,
+            submission=P.ObfuscationSubmission(
+                task_id=task.task_id,
+                c_code="",
+                pass_pipeline=spec,
+                toolchain="x86_64_clang18_obfpass",
+            ),
+            enable_sanitizers=True,
+        )
+        out = ver.verify_obfuscation(req)
+        v = out.verification
+        rep.check(
+            f"LLVM-18 pass [{pname}] passes SLA + ASan/UBSan",
+            v.passed and out.reward.sla_passed and (v.size_ratio or 0.0) >= 1.25,
+            f"cat={v.failure_category} size={v.size_ratio and round(v.size_ratio, 2)}x "
+            f"rt={v.runtime_ratio and round(v.runtime_ratio, 2)}x reward={out.reward.total_reward:.2f}",
+        )
+        if pname == "combo" and v.passed:
+            combo_ver = v
+    return combo_ver
+
+
+def red_tool_sandbox_tests(
+    rep: Report,
+    task: P.TargetFunctionSpec,
+    ver: scoring.Verifier,
+    blue_ver: P.VerificationResult | None,
+) -> None:
+    """Verify Red offline RE tool sandbox functional flow + adversarial escape resistance."""
+    import glob
+
+    rsbx = red_tools.get_red_sandbox()
+    before_dirs = set(glob.glob(tempfile.gettempdir() + "/red_sess_*"))
+
+    combo_pipe = P.PassPipelineSpec(
+        passes=[
+            P.ObfPassStep(name="mba_sub", params={"prob": 0.5, "depth": 1}),
+            P.ObfPassStep(name="bcf", params={"prob": 0.3, "junk": 4}),
+        ],
+        seed=7,
+    )
+    start_res = rsbx.start_session(
+        P.StartRedSessionRequest(
+            task=task,
+            pass_pipeline=combo_pipe,
+            blue_verification=blue_ver,
+            max_steps=16,
+            probe_budget=2,
+            tool_timeout_sec=4.0,
+        )
+    )
+    sid = start_res.session_id
+    rep.check(
+        "red session start provisions stripped libobf.so + abi.h",
+        bool(sid) and set(start_res.available_tools) >= {"inspect_binary", "run_python_analysis", "probe_emulate", "compile_and_check_c", "submit_final_c"},
+        f"session={sid} text={start_res.obfuscated_metrics and start_res.obfuscated_metrics.text_bytes}B",
+    )
+
+    # 1. inspect_binary (disasm, cfg, sections, decompile)
+    for mode in ("disasm", "cfg", "sections", "decompile"):
+        r = rsbx.call_tool(P.RedToolCallRequest(session_id=sid, tool_name="inspect_binary", arguments={"mode": mode}))
+        rep.check(f"red tool inspect_binary(mode={mode})", r.ok and bool(r.output), f"len={len(r.output)} backend={r.metadata.get('backend')} err={r.error}")
+
+    # 2. run_python_analysis legitimate: z3 + capstone + unicorn + reading libobf.so & abi.h
+    legit_script = (
+        "import os, capstone, unicorn, z3\n"
+        "files = os.listdir('.')\n"
+        "elf = open('libobf.so', 'rb').read()\n"
+        "abi = open('abi.h', 'r').read()\n"
+        "md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)\n"
+        "insns = list(md.disasm(b'\\x48\\x01\\xf7\\xc3', 0x1000))\n"
+        "s = z3.Solver(); x = z3.BitVec('x', 32); s.add((x ^ 3) + 2*(x & 3) == 42)\n"
+        "assert s.check() == z3.sat\n"
+        "print('OK', files, elf[:4] == b'\\x7fELF', 'target_fn' in abi, len(insns), s.model()[x])\n"
+    )
+    r_py = rsbx.call_tool(P.RedToolCallRequest(session_id=sid, tool_name="run_python_analysis", arguments={"script": legit_script}))
+    rep.check(
+        "red tool run_python_analysis (z3+capstone+unicorn+libobf.so)",
+        r_py.ok and "OK ['abi.h', 'libobf.so'] True True 2 39" in r_py.output,
+        f"ok={r_py.ok} out={r_py.output.strip()[:120]} err={r_py.error}",
+    )
+
+    # 3. Adversarial escape attempts inside run_python_analysis
+    escape_scripts: dict[str, tuple[str, tuple[str, ...]]] = {
+        "open(/etc/passwd)": ("print(open('/etc/passwd').read())", ("PermissionError",)),
+        "os.open(/etc/passwd)": ("import os; os.open('/etc/passwd', 0)", ("PermissionError", "Errno 13")),
+        "socket.connect": ("import socket; s = socket.socket(); s.connect(('1.1.1.1', 80))", ("PermissionError", "Errno 1")),
+        "os.fork": ("import os; os.fork()", ("PermissionError", "Errno 1")),
+        "infinite loop timeout": ("while True: pass", ("timeout", "CPU")),
+        "huge allocation rlimit": ("b = bytearray(600 * 1024 * 1024); print(len(b))", ("MemoryError", "exited")),
+    }
+    for ename, (escript, expect_sub) in escape_scripts.items():
+        r_esc = rsbx.call_tool(
+            P.RedToolCallRequest(session_id=sid, tool_name="run_python_analysis", arguments={"script": escript}, timeout_sec=1.5)
+        )
+        err_txt = r_esc.error or ""
+        matched_err = any(tok in err_txt for tok in expect_sub)
+        rep.check(f"red sandbox blocks {ename}", (not r_esc.ok) and matched_err, f"err={err_txt.splitlines()[-1][:100] if err_txt else ''}")
+
+    # 4. probe_emulate + probe_budget exhaustion (probe_budget=2)
+    vis_hex = task.test_vectors[0].inputs["hex"]
+    r_p1 = rsbx.call_tool(P.RedToolCallRequest(session_id=sid, tool_name="probe_emulate", arguments={"inputs": [vis_hex]}))
+    r_p2 = rsbx.call_tool(P.RedToolCallRequest(session_id=sid, tool_name="probe_emulate", arguments={"inputs": [vis_hex]}))
+    r_p3 = rsbx.call_tool(P.RedToolCallRequest(session_id=sid, tool_name="probe_emulate", arguments={"inputs": [vis_hex]}))
+    rep.check(
+        "red tool probe_emulate succeeds within budget and blocks on exhaustion",
+        r_p1.ok and r_p2.ok and (not r_p3.ok) and r_p2.remaining_probes == 0 and "probe_budget" in (r_p3.error or ""),
+        f"p1={r_p1.ok} p2={r_p2.ok} p3={r_p3.ok} err={r_p3.error}",
+    )
+
+    # 5. compile_and_check_c against libobf.so only
+    clean_c = identity_source(task)
+    r_cc = rsbx.call_tool(
+        P.RedToolCallRequest(session_id=sid, tool_name="compile_and_check_c", arguments={"c_code": clean_c, "probe_inputs": [vis_hex]})
+    )
+    rep.check(
+        "red tool compile_and_check_c verifies draft vs libobf.so",
+        r_cc.ok and '"all_matched": true' in r_cc.output,
+        f"ok={r_cc.ok} err={r_cc.error}",
+    )
+
+    # 6. submit_session -> cognitive-economy reward + /tmp cleanup
+    sub_res = rsbx.submit_session(P.SubmitRedSessionRequest(session_id=sid, recovered_c_code=clean_c))
+    after_dirs = set(glob.glob(tempfile.gettempdir() + "/red_sess_*"))
+    rep.check(
+        "red session submit passes with cognitive-economy reward & cleans up /tmp",
+        sub_res.verification.passed
+        and sub_res.verification.tool_steps > 0
+        and sub_res.verification.tool_cost > 0.0
+        and sub_res.red_reward.efficiency_bonus > 0.0
+        and after_dirs <= before_dirs,
+        f"steps={sub_res.verification.tool_steps} cost={sub_res.verification.tool_cost:.2f} "
+        f"red={sub_res.red_reward.total_reward:.3f} eff=+{sub_res.red_reward.efficiency_bonus:.3f}",
+    )
+
+    # 7. Anti-cheat guards: rodata_bloat_guard & bytecode_smuggling_guard
+    lut_entries = ", ".join(str(i & 0xFF) for i in range(600))
+    lut_c = f"static const unsigned int g_lut[600] = {{{lut_entries}}};\n" + clean_c
+    r_lut = ver.verify_deobfuscation(
+        P.VerifyDeobfuscationRequest(task=task, submission=P.DeobfuscationSubmission(task_id=task.task_id, c_code=lut_c))
+    )
+    rep.check(
+        "anti-cheat rodata_bloat_guard blocks lookup-table smuggling",
+        r_lut.verification.failure_category == "anti_cheat" and not r_lut.red_reward.sla_passed,
+        r_lut.verification.failure_detail[:100],
+    )
+
+    smuggle_c = (
+        "static const unsigned char g_code[] = {"
+        "0xf3, 0x0f, 0x1e, 0xfa, 0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xec, 0x18, "
+        "0x48, 0x89, 0x7d, 0xf8, 0xc3, 0x90, 0x90, 0x90};\n"
+        + clean_c
+    )
+    r_smug = ver.verify_deobfuscation(
+        P.VerifyDeobfuscationRequest(task=task, submission=P.DeobfuscationSubmission(task_id=task.task_id, c_code=smuggle_c))
+    )
+    rep.check(
+        "anti-cheat bytecode_smuggling_guard blocks raw x86-64 byte arrays",
+        r_smug.verification.failure_category == "anti_cheat" and not r_smug.red_reward.sla_passed,
+        r_smug.verification.failure_detail[:100],
+    )
+
+    # 8. TTL expiry cleanup
+    ttl_res = rsbx.start_session(P.StartRedSessionRequest(task=task, session_ttl_sec=0.05))
+    time.sleep(0.08)
+    swept = rsbx.sweep_expired()
+    after_ttl_dirs = set(glob.glob(tempfile.gettempdir() + "/red_sess_*"))
+    rep.check(
+        "red session TTL sweep cleans expired sessions with zero /tmp leaks",
+        swept >= 1 and after_ttl_dirs <= before_dirs,
+        f"swept={swept} sid={ttl_res.session_id}",
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
     ap.add_argument("--quick", action="store_true")
@@ -134,13 +334,13 @@ def main(argv: list[str] | None = None) -> int:
     bad = selfcheck_kats()
     rep.check("KAT: unperturbed slices match upstream known answers", not bad, "; ".join(bad[:3]))
     if args.warm:
+        red_tools.build_py_seccomp_helper()
         for tid in task_ids():
             materialize_task(tid, P.PerturbationSpec(seed=args.seed, profile="medium"))
         print("cache warmed")
         return 0 if rep.ok else 1
 
     tasks = list_tasks()
-    ids = [t.task_id for t in tasks]
     projects = sorted({t.project for t in tasks})
     rep.check(">=3 real open-source projects in corpus", len(projects) >= 3, ",".join(projects))
     pick = []
@@ -205,6 +405,9 @@ def main(argv: list[str] | None = None) -> int:
             rep.check(f"anti-cheat rejects {name}", r.verification.failure_category == expect and not r.reward.sla_passed,
                       f"{r.verification.failure_category}: {r.verification.failure_detail[:90]}")
     sandbox_layer_tests(rep, last_task, tc, sbx)
+    tool_task = materialize_task("siphash_2_4", P.PerturbationSpec(seed=args.seed, profile="medium"))
+    blue_l2_ver = llvm_pass_tests(rep, tool_task, ver)
+    red_tool_sandbox_tests(rep, tool_task, ver, blue_l2_ver)
 
     print(f"\nselftest: {sum(1 for _, ok, _ in rep.rows if ok)}/{len(rep.rows)} checks passed in {time.perf_counter() - t_start:.1f}s")
     return 0 if rep.ok else 1

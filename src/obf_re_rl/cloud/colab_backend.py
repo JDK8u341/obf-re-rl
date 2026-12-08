@@ -1,15 +1,19 @@
-"""Production Google Colab CLI backend for decoupled GPU inference & LoRA GRPO.
+"""Production Google Colab CLI backend for decoupled GPU inference & LoRA GRPO/GSPO.
 
 Wraps the authenticated ``/home/antigravity/.local/bin/colab`` CLI with:
-    - Strict GPU tier validation (``T4``, ``L4``, ``A100``, ``A100_80GB``, ``H100``)
+    - Strict GPU tier validation (``T4``, ``L4``, ``G4``, ``A100``, ``A100_80GB``, ``H100``)
       so unrecognized values can never silently fall back to A100.
-    - T4 Turing precision guard (blocks unsupported ``bfloat16``, enforces FP16/4-bit).
-    - Pre-allocation Compute Unit (CU) balance & budget checks via ``colab usage``.
-    - Both **managed persistent sessions** (``colab new`` -> ``upload`` -> ``exec``
-      -> ``download`` -> guaranteed ``try...finally: colab stop``) and **ephemeral
-      one-shot runs** (``colab run --gpu ...``).
+    - Optional ``fallback_gpu_tier`` (e.g., ``G4 -> A100``) when a scarce tier returns
+      HTTP 400/412/503 or quota/capacity errors.
+    - Per-worker isolated ``--config /tmp/colab_worker_<id>.json`` support so concurrent
+      Colab sessions NEVER corrupt ``~/.config/colab-cli/sessions.json``.
+    - T4 Turing precision guard (blocks unsupported ``bfloat16``/``fp8``, enforces FP16/4-bit).
+    - Pre-allocation Compute Unit (CU) balance & global budget checks via ``colab usage``.
+    - Concurrent multi-worker probe sweep runner (``run_concurrent_probe_sweep``) with
+      ``ThreadPoolExecutor``, strict ``max_total_cu`` cap, guaranteed ``try...finally: colab stop``,
+      and automatic serialization fallback if concurrent assignment limits are reached.
     - Strict data boundary: ONLY serialized ``InferenceRequest`` JSONL or
-      locally-scored ``RolloutBatch`` JSON (+ LoRA weights) cross to Colab.
+      locally-scored ``RolloutBatch`` JSON (+ LoRA/arch-mod weights) cross to Colab.
 """
 
 from __future__ import annotations
@@ -23,10 +27,12 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
+import threading
 import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
@@ -43,6 +49,7 @@ from obf_re_rl.protocol import (
     HardwareProfile,
     InferenceRequest,
     InferenceResponse,
+    ModelSpec,
     RolloutBatch,
     TrainStepResult,
 )
@@ -58,6 +65,7 @@ VALID_COLAB_GPU_FLAGS: frozenset[str] = frozenset({"T4", "L4", "G4", "A100", "H1
 GPU_TIER_TO_CLI_FLAG: dict[str, str] = {
     "T4": "T4",
     "L4": "L4",
+    "G4": "G4",
     "A100": "A100",
     "A100_80GB": "A100",
     "H100": "H100",
@@ -66,6 +74,56 @@ GPU_TIER_TO_CLI_FLAG: dict[str, str] = {
 _BALANCE_RE = re.compile(r"Current balance:\s*([0-9]+(?:\.[0-9]+)?)\s*compute units", re.IGNORECASE)
 _RATE_RE = re.compile(r"Usage rate:\s*([0-9]+(?:\.[0-9]+)?)\s*/\s*hr", re.IGNORECASE)
 _ACTIVE_RE = re.compile(r"Active assignments:\s*([0-9]+)", re.IGNORECASE)
+_SAFE_WORKER_ID_RE = re.compile(r"[^A-Za-z0-9_-]+")
+
+_GPU_UNAVAILABLE_MARKERS: tuple[str, ...] = (
+    "400",
+    "412",
+    "503",
+    "bad request",
+    "unavailable",
+    "not available",
+    "quota",
+    "capacity",
+    "cannot assign",
+    "no backend",
+    "resource exhausted",
+    "toomanyassignments",
+    "too many assignments",
+)
+
+_CONCURRENCY_LIMIT_MARKERS: tuple[str, ...] = (
+    "412",
+    "400",
+    "toomanyassignments",
+    "too many assignments",
+    "concurrent",
+    "assignment limit",
+    "max active",
+    "session limit",
+)
+
+
+def isolated_worker_config_path(worker_id: str, config_dir: str | Path = "/tmp") -> str:
+    """Return an isolated ``--config`` path so parallel Colab workers never share state."""
+    safe = _SAFE_WORKER_ID_RE.sub("_", worker_id.strip()).strip("_") or "default"
+    return str(Path(config_dir) / f"colab_worker_{safe}.json")
+
+
+def _error_text_lower(exc: ColabCLIError) -> str:
+    return f"{exc} {exc.stdout} {exc.stderr}".lower()
+
+
+def is_gpu_unavailable_error(exc: ColabCLIError) -> bool:
+    """Return True if a Colab CLI failure indicates GPU scarcity, quota, or HTTP 400/412/503."""
+    text = _error_text_lower(exc)
+    return any(marker in text for marker in _GPU_UNAVAILABLE_MARKERS)
+
+
+def is_concurrency_limit_error(exc: ColabCLIError) -> bool:
+    """Return True if a Colab CLI failure indicates a concurrent-session limit (HTTP 400/412)."""
+    text = _error_text_lower(exc)
+    return any(marker in text for marker in _CONCURRENCY_LIMIT_MARKERS)
 
 
 def resolve_colab_gpu_flag(gpu_tier: str, high_mem: bool = False) -> tuple[str, bool]:
@@ -150,11 +208,35 @@ class ColabCLI:
         colab_bin: str = DEFAULT_COLAB_BIN,
         *,
         config_path: str | None = None,
+        worker_id: str | None = None,
+        config_dir: str | Path = "/tmp",
         runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
     ) -> None:
         self.colab_bin = colab_bin
-        self.config_path = config_path
+        self.worker_id = worker_id
+        self.config_path = (
+            config_path
+            if config_path is not None
+            else (isolated_worker_config_path(worker_id, config_dir=config_dir) if worker_id else None)
+        )
         self._runner = runner
+
+    def with_worker_config(
+        self,
+        worker_id: str,
+        *,
+        config_dir: str | Path = "/tmp",
+        config_path: str | None = None,
+    ) -> ColabCLI:
+        """Return a clone bound to an isolated per-worker ``--config`` file."""
+        resolved = config_path or isolated_worker_config_path(worker_id, config_dir=config_dir)
+        return ColabCLI(
+            colab_bin=self.colab_bin,
+            config_path=resolved,
+            worker_id=worker_id,
+            config_dir=config_dir,
+            runner=self._runner,
+        )
 
     def _base_cmd(self) -> list[str]:
         cmd = [self.colab_bin]
@@ -405,13 +487,25 @@ class ColabSession:
         budget_guard: ColabBudgetGuard | None = None,
         estimated_minutes: float = 2.0,
         install_packages: Sequence[str] = (),
+        worker_id: str | None = None,
+        config_dir: str | Path = "/tmp",
+        fallback_gpu_tier: GPUTier | None = None,
     ) -> None:
-        self.cli = cli
+        if worker_id and cli.config_path is None:
+            self.cli = cli.with_worker_config(worker_id, config_dir=config_dir)
+        else:
+            self.cli = cli
         self.hardware = hardware
         self.session_name = session_name
         self.budget_guard = budget_guard
         self.estimated_minutes = estimated_minutes
         self.install_packages = list(install_packages)
+        self.worker_id = worker_id or self.cli.worker_id
+        self.fallback_gpu_tier: GPUTier | None = (
+            fallback_gpu_tier if fallback_gpu_tier is not None else hardware.fallback_gpu_tier
+        )
+        self.effective_gpu_tier: GPUTier = hardware.gpu_tier
+        self.used_fallback_gpu: bool = False
         self._active = False
         self._stopped = False
         self._started_monotonic: float | None = None
@@ -444,11 +538,41 @@ class ColabSession:
     def start(self) -> ColabSession:
         if self.budget_guard is not None:
             self.budget_guard.check_before_allocate(estimated_minutes=self.estimated_minutes)
-        self.cli.new_session(
-            self.session_name,
-            gpu_tier=self.hardware.gpu_tier,
-            high_mem=self.hardware.high_mem,
-        )
+        try:
+            self.cli.new_session(
+                self.session_name,
+                gpu_tier=self.hardware.gpu_tier,
+                high_mem=self.hardware.high_mem,
+            )
+            self.effective_gpu_tier = self.hardware.gpu_tier
+            self.used_fallback_gpu = False
+        except ColabCLIError as exc:
+            can_fallback = (
+                self.fallback_gpu_tier is not None
+                and self.fallback_gpu_tier != self.hardware.gpu_tier
+                and self.fallback_gpu_tier in GPU_TIER_TO_CLI_FLAG
+                and is_gpu_unavailable_error(exc)
+            )
+            if not can_fallback or self.fallback_gpu_tier is None:
+                raise
+            logger.warning(
+                "Primary GPU tier %s unavailable for session %s (%s); falling back to %s.",
+                self.hardware.gpu_tier,
+                self.session_name,
+                exc,
+                self.fallback_gpu_tier,
+            )
+            fallback_high_mem = bool(
+                self.hardware.high_mem or self.fallback_gpu_tier == "A100_80GB"
+            )
+            self.cli.new_session(
+                self.session_name,
+                gpu_tier=self.fallback_gpu_tier,
+                high_mem=fallback_high_mem,
+            )
+            self.effective_gpu_tier = self.fallback_gpu_tier
+            self.used_fallback_gpu = True
+
         self._active = True
         self._stopped = False
         now = time.monotonic()
@@ -512,6 +636,9 @@ class ColabInferenceBackend(InferenceBackend):
         *,
         colab_bin: str = DEFAULT_COLAB_BIN,
         config_path: str | None = None,
+        worker_id: str | None = None,
+        config_dir: str | Path = "/tmp",
+        fallback_gpu_tier: GPUTier | None = None,
         execution_mode: Literal["managed", "ephemeral"] = "managed",
         keep_session_alive: bool = False,
         engine: Literal["auto", "vllm", "transformers"] = "auto",
@@ -527,7 +654,16 @@ class ColabInferenceBackend(InferenceBackend):
     ) -> None:
         # Validate GPU tier & precision up front before any runtime call.
         resolve_colab_gpu_flag(hardware.gpu_tier, high_mem=hardware.high_mem)
+        resolved_fallback = (
+            fallback_gpu_tier if fallback_gpu_tier is not None else hardware.fallback_gpu_tier
+        )
+        if resolved_fallback is not None:
+            resolve_colab_gpu_flag(resolved_fallback, high_mem=hardware.high_mem)
+
         self.hardware = hardware
+        self.worker_id = worker_id
+        self.config_dir = Path(config_dir)
+        self.fallback_gpu_tier: GPUTier | None = resolved_fallback
         self.execution_mode = execution_mode
         self.keep_session_alive = bool(keep_session_alive)
         self.engine = engine
@@ -537,7 +673,19 @@ class ColabInferenceBackend(InferenceBackend):
         self.session_prefix = session_prefix
         self.remote_work_dir = remote_work_dir.rstrip("/")
 
-        self.cli = cli if cli is not None else ColabCLI(colab_bin=colab_bin, config_path=config_path)
+        if cli is not None:
+            self.cli = (
+                cli.with_worker_config(worker_id, config_dir=config_dir, config_path=config_path)
+                if (worker_id and cli.config_path is None)
+                else cli
+            )
+        else:
+            self.cli = ColabCLI(
+                colab_bin=colab_bin,
+                config_path=config_path,
+                worker_id=worker_id,
+                config_dir=config_dir,
+            )
         self.budget_guard = ColabBudgetGuard(
             self.cli,
             hardware,
@@ -548,7 +696,8 @@ class ColabInferenceBackend(InferenceBackend):
         self._persistent_session: ColabSession | None = None
 
     def _make_session_name(self, suffix: str = "infer") -> str:
-        return f"{self.session_prefix}-{suffix}-{uuid.uuid4().hex[:6]}"
+        prefix = f"{self.session_prefix}-{self.worker_id}" if self.worker_id else self.session_prefix
+        return f"{prefix}-{suffix}-{uuid.uuid4().hex[:6]}"
 
     def open_session(
         self,
@@ -563,6 +712,9 @@ class ColabInferenceBackend(InferenceBackend):
             budget_guard=self.budget_guard,
             estimated_minutes=estimated_minutes,
             install_packages=self.install_packages,
+            worker_id=self.worker_id,
+            config_dir=self.config_dir,
+            fallback_gpu_tier=self.fallback_gpu_tier,
         )
 
     def _serialize_requests_jsonl(self, requests: Sequence[InferenceRequest]) -> str:
@@ -612,13 +764,15 @@ class ColabInferenceBackend(InferenceBackend):
         raw_dicts: Sequence[dict[str, Any]],
         *,
         total_cu_used: float,
+        effective_gpu_tier: GPUTier | None = None,
     ) -> list[InferenceResponse]:
         per_req_cu = round(total_cu_used / max(len(raw_dicts), 1), 6)
+        tier = effective_gpu_tier or self.hardware.gpu_tier
         responses: list[InferenceResponse] = []
         for item in raw_dicts:
             enriched = dict(item)
             enriched.setdefault("backend", self.backend_kind)
-            enriched["gpu_tier"] = self.hardware.gpu_tier
+            enriched["gpu_tier"] = tier
             enriched["estimated_cu_used"] = per_req_cu
             responses.append(InferenceResponse.model_validate(enriched))
         return responses
@@ -639,6 +793,7 @@ class ColabInferenceBackend(InferenceBackend):
             remote_tel=remote_tel,
         )
 
+        effective_tier: GPUTier = self.hardware.gpu_tier
         with tempfile.TemporaryDirectory(prefix="obf_re_rl_colab_") as tmpdir:
             local_in = Path(tmpdir) / "requests.jsonl"
             local_out = Path(tmpdir) / "responses.jsonl"
@@ -651,6 +806,8 @@ class ColabInferenceBackend(InferenceBackend):
                         estimated_minutes=max(2.0, len(requests) * 0.25),
                     ).start()
                 sess = self._persistent_session
+                effective_tier = sess.effective_gpu_tier
+                worker_env["OBF_RE_RL_GPU_TIER"] = effective_tier
                 sess.upload(local_in, remote_in)
                 sess.exec_file(PROBE_MODEL_SCRIPT, env=worker_env, timeout=self.timeout_sec)
                 sess.download(remote_out, local_out)
@@ -660,6 +817,8 @@ class ColabInferenceBackend(InferenceBackend):
                     self._make_session_name("batch"),
                     estimated_minutes=max(1.5, len(requests) * 0.25),
                 ) as sess:
+                    effective_tier = sess.effective_gpu_tier
+                    worker_env["OBF_RE_RL_GPU_TIER"] = effective_tier
                     sess.upload(local_in, remote_in)
                     sess.exec_file(PROBE_MODEL_SCRIPT, env=worker_env, timeout=self.timeout_sec)
                     sess.download(remote_out, local_out)
@@ -670,7 +829,11 @@ class ColabInferenceBackend(InferenceBackend):
                 for line in local_out.read_text(encoding="utf-8").splitlines()
                 if line.strip()
             ]
-        return self._parse_responses(raw_lines, total_cu_used=cu_used)
+        return self._parse_responses(
+            raw_lines,
+            total_cu_used=cu_used,
+            effective_gpu_tier=effective_tier,
+        )
 
     def _run_ephemeral_batch(
         self,
@@ -686,41 +849,74 @@ class ColabInferenceBackend(InferenceBackend):
         quant = self._resolve_quantization(requests[0])
         max_len = min(first_model.max_model_len, self.hardware.max_context_tokens)
 
-        script_args = [
-            "--input-b64",
-            compressed,
-            "--stdout-jsonl",
-            "--engine",
-            self.engine,
-            "--dtype",
-            dtype,
-            "--quantization",
-            quant,
-            "--max-model-len",
-            str(max_len),
-            "--gpu-memory-utilization",
-            str(self.gpu_memory_utilization),
-            "--batch-size",
-            str(self.hardware.max_batch_size),
-            "--gpu-tier",
-            self.hardware.gpu_tier,
-        ]
-        if first_model.trust_remote_code:
-            script_args.append("--trust-remote-code")
+        def _build_args(tier: GPUTier) -> list[str]:
+            args = [
+                "--input-b64",
+                compressed,
+                "--stdout-jsonl",
+                "--engine",
+                self.engine,
+                "--dtype",
+                dtype,
+                "--quantization",
+                quant,
+                "--max-model-len",
+                str(max_len),
+                "--gpu-memory-utilization",
+                str(self.gpu_memory_utilization),
+                "--batch-size",
+                str(self.hardware.max_batch_size),
+                "--gpu-tier",
+                tier,
+            ]
+            if first_model.trust_remote_code:
+                args.append("--trust-remote-code")
+            return args
 
+        effective_tier: GPUTier = self.hardware.gpu_tier
         t0 = time.monotonic()
-        proc = self.cli.run_ephemeral(
-            PROBE_MODEL_SCRIPT,
-            gpu_tier=self.hardware.gpu_tier,
-            session_name=self._make_session_name("run"),
-            high_mem=self.hardware.high_mem,
-            timeout=self.timeout_sec,
-            keep=False,
-            script_args=script_args,
-        )
+        try:
+            proc = self.cli.run_ephemeral(
+                PROBE_MODEL_SCRIPT,
+                gpu_tier=self.hardware.gpu_tier,
+                session_name=self._make_session_name("run"),
+                high_mem=self.hardware.high_mem,
+                timeout=self.timeout_sec,
+                keep=False,
+                script_args=_build_args(self.hardware.gpu_tier),
+            )
+        except ColabCLIError as exc:
+            can_fallback = (
+                self.fallback_gpu_tier is not None
+                and self.fallback_gpu_tier != self.hardware.gpu_tier
+                and self.fallback_gpu_tier in GPU_TIER_TO_CLI_FLAG
+                and is_gpu_unavailable_error(exc)
+            )
+            if not can_fallback or self.fallback_gpu_tier is None:
+                raise
+            logger.warning(
+                "Ephemeral GPU tier %s unavailable (%s); falling back to %s.",
+                self.hardware.gpu_tier,
+                exc,
+                self.fallback_gpu_tier,
+            )
+            effective_tier = self.fallback_gpu_tier
+            proc = self.cli.run_ephemeral(
+                PROBE_MODEL_SCRIPT,
+                gpu_tier=self.fallback_gpu_tier,
+                session_name=self._make_session_name("run"),
+                high_mem=bool(self.hardware.high_mem or self.fallback_gpu_tier == "A100_80GB"),
+                timeout=self.timeout_sec,
+                keep=False,
+                script_args=_build_args(self.fallback_gpu_tier),
+            )
         cu_used = self.budget_guard.record_elapsed_seconds(time.monotonic() - t0)
         raw_dicts = extract_framed_jsonl(proc.stdout)
-        return self._parse_responses(raw_dicts, total_cu_used=cu_used)
+        return self._parse_responses(
+            raw_dicts,
+            total_cu_used=cu_used,
+            effective_gpu_tier=effective_tier,
+        )
 
     def generate_batch(self, requests: Sequence[InferenceRequest]) -> list[InferenceResponse]:
         req_list = list(requests)
@@ -744,6 +940,8 @@ class ColabInferenceBackend(InferenceBackend):
                 "status": "ok",
                 "backend": self.backend_kind,
                 "gpu_tier": self.hardware.gpu_tier,
+                "fallback_gpu_tier": self.fallback_gpu_tier,
+                "config_path": self.cli.config_path,
                 "current_balance_cu": usage.current_balance,
                 "usage_rate_per_hour": usage.usage_rate_per_hour,
                 "active_assignments": usage.active_assignments,
@@ -765,7 +963,7 @@ class ColabInferenceBackend(InferenceBackend):
 
 @TRAINER_BACKEND_REGISTRY.register("colab_grpo")
 class ColabGRPOTrainer(RLTrainerBackend):
-    """Decoupled Google Colab GPU LoRA GRPO trainer consuming locally-scored rollouts."""
+    """Decoupled Google Colab GPU LoRA GRPO/GSPO trainer consuming locally-scored rollouts."""
 
     trainer_kind: str = "colab_grpo"
 
@@ -775,6 +973,9 @@ class ColabGRPOTrainer(RLTrainerBackend):
         *,
         colab_bin: str = DEFAULT_COLAB_BIN,
         config_path: str | None = None,
+        worker_id: str | None = None,
+        config_dir: str | Path = "/tmp",
+        fallback_gpu_tier: GPUTier | None = None,
         trainer_engine: Literal["auto", "unsloth", "peft"] = "auto",
         min_balance_cu: float = 5.0,
         max_cu_budget: float | None = None,
@@ -787,7 +988,16 @@ class ColabGRPOTrainer(RLTrainerBackend):
         cli: ColabCLI | None = None,
     ) -> None:
         resolve_colab_gpu_flag(hardware.gpu_tier, high_mem=hardware.high_mem)
+        resolved_fallback = (
+            fallback_gpu_tier if fallback_gpu_tier is not None else hardware.fallback_gpu_tier
+        )
+        if resolved_fallback is not None:
+            resolve_colab_gpu_flag(resolved_fallback, high_mem=hardware.high_mem)
+
         self.hardware = hardware
+        self.worker_id = worker_id
+        self.config_dir = Path(config_dir)
+        self.fallback_gpu_tier: GPUTier | None = resolved_fallback
         self.trainer_engine = trainer_engine
         self.timeout_sec = float(timeout_sec)
         self.install_packages = list(install_packages)
@@ -795,7 +1005,19 @@ class ColabGRPOTrainer(RLTrainerBackend):
         self.remote_work_dir = remote_work_dir.rstrip("/")
         self.hall_of_fame_root = Path(hall_of_fame_root) if hall_of_fame_root else None
 
-        self.cli = cli if cli is not None else ColabCLI(colab_bin=colab_bin, config_path=config_path)
+        if cli is not None:
+            self.cli = (
+                cli.with_worker_config(worker_id, config_dir=config_dir, config_path=config_path)
+                if (worker_id and cli.config_path is None)
+                else cli
+            )
+        else:
+            self.cli = ColabCLI(
+                colab_bin=colab_bin,
+                config_path=config_path,
+                worker_id=worker_id,
+                config_dir=config_dir,
+            )
         self.budget_guard = ColabBudgetGuard(
             self.cli,
             hardware,
@@ -846,6 +1068,9 @@ class ColabGRPOTrainer(RLTrainerBackend):
                 budget_guard=self.budget_guard,
                 estimated_minutes=max(3.0, len(batch.samples) * 0.5),
                 install_packages=self.install_packages,
+                worker_id=self.worker_id,
+                config_dir=self.config_dir,
+                fallback_gpu_tier=self.fallback_gpu_tier,
             ) as sess:
                 sess.upload(local_batch, remote_batch)
                 if local_resume_archive is not None:
@@ -881,6 +1106,8 @@ class ColabGRPOTrainer(RLTrainerBackend):
                 "status": "ok",
                 "trainer_backend": self.trainer_kind,
                 "gpu_tier": self.hardware.gpu_tier,
+                "fallback_gpu_tier": self.fallback_gpu_tier,
+                "config_path": self.cli.config_path,
                 "current_balance_cu": usage.current_balance,
                 "remaining_run_budget_cu": self.budget_guard.remaining_budget_cu,
             }
@@ -891,3 +1118,438 @@ class ColabGRPOTrainer(RLTrainerBackend):
                 "gpu_tier": self.hardware.gpu_tier,
                 "error": str(exc),
             }
+
+
+# ---------------------------------------------------------------------------
+# Concurrent Multi-Worker Colab Probe Sweep (Isolated --config + Global CU Cap)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class ConcurrentWorkerSpec:
+    """Declarative specification for one isolated parallel Colab probe worker."""
+
+    worker_id: str
+    hardware: HardwareProfile
+    models: list[ModelSpec] = field(default_factory=list)
+    requests: list[InferenceRequest] = field(default_factory=list)
+    estimated_minutes: float = 10.0
+    config_path: str | None = None
+    fallback_gpu_tier: GPUTier | None = None
+    install_packages: list[str] = field(default_factory=list)
+    session_prefix: str = "obf-probe"
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def estimated_cu(self) -> float:
+        return round(
+            (max(self.estimated_minutes, 0.0) / 60.0) * self.hardware.estimated_cu_per_hour,
+            4,
+        )
+
+
+@dataclass
+class ConcurrentWorkerResult:
+    """Outcome and hardware/CU telemetry for one concurrent sweep worker."""
+
+    worker_id: str
+    requested_gpu_tier: str
+    effective_gpu_tier: str
+    config_path: str
+    ok: bool
+    serialized_fallback: bool = False
+    used_gpu_fallback: bool = False
+    estimated_cu_used: float = 0.0
+    elapsed_sec: float = 0.0
+    output: Any = None
+    error: str | None = None
+
+
+@dataclass
+class ConcurrentSweepResult:
+    """Aggregated outcome across all workers in :func:`run_concurrent_probe_sweep`."""
+
+    results: list[ConcurrentWorkerResult]
+    total_cu_used: float
+    max_total_cu: float
+    serialized_fallback_triggered: bool
+    workers_succeeded: int
+    workers_failed: int
+    elapsed_sec: float
+
+
+class GlobalCUBudgetGuard:
+    """Thread-safe aggregate Compute Unit cap enforced across concurrent Colab workers."""
+
+    def __init__(
+        self,
+        *,
+        max_total_cu: float = 15.0,
+        min_balance_cu: float = 5.0,
+    ) -> None:
+        self.max_total_cu = float(max_total_cu)
+        self.min_balance_cu = float(min_balance_cu)
+        self._lock = threading.Lock()
+        self._reserved_by_worker: dict[str, float] = {}
+        self._spent_cu: float = 0.0
+        self.last_usage: ColabUsageInfo | None = None
+
+    @property
+    def spent_cu(self) -> float:
+        with self._lock:
+            return round(self._spent_cu, 5)
+
+    @property
+    def reserved_cu(self) -> float:
+        with self._lock:
+            return round(sum(self._reserved_by_worker.values()), 5)
+
+    @property
+    def remaining_cu(self) -> float:
+        with self._lock:
+            return round(
+                max(0.0, self.max_total_cu - self._spent_cu - sum(self._reserved_by_worker.values())),
+                5,
+            )
+
+    def check_sweep_preflight(
+        self,
+        cli: ColabCLI,
+        workers: Sequence[ConcurrentWorkerSpec],
+    ) -> ColabUsageInfo:
+        """Verify global CU cap and account balance before provisioning ANY worker."""
+        usage = cli.usage()
+        with self._lock:
+            self.last_usage = usage
+            total_est = round(sum(w.estimated_cu for w in workers), 4)
+            if usage.current_balance < self.min_balance_cu:
+                raise ComputeUnitBudgetError(
+                    f"Account CU balance ({usage.current_balance:.2f}) is below safety floor "
+                    f"({self.min_balance_cu:.2f} CU). Refusing to launch concurrent sweep."
+                )
+            if self.max_total_cu <= 0.0 or total_est > self.max_total_cu:
+                raise ComputeUnitBudgetError(
+                    f"Estimated concurrent sweep cost ({total_est:.3f} CU across {len(workers)} "
+                    f"workers) exceeds global max_total_cu cap ({self.max_total_cu:.3f} CU)."
+                )
+            if usage.current_balance < total_est:
+                raise ComputeUnitBudgetError(
+                    f"Account CU balance ({usage.current_balance:.2f}) is insufficient for "
+                    f"estimated sweep cost ({total_est:.3f} CU)."
+                )
+        return usage
+
+    def reserve(self, worker_id: str, estimated_cu: float, cli: ColabCLI) -> ColabUsageInfo:
+        """Atomically verify balance & global cap and reserve CU for ``worker_id``."""
+        usage = cli.usage()
+        with self._lock:
+            self.last_usage = usage
+            active_reserved = sum(self._reserved_by_worker.values())
+            if usage.current_balance < self.min_balance_cu:
+                raise ComputeUnitBudgetError(
+                    f"Account CU balance ({usage.current_balance:.2f}) below safety floor "
+                    f"({self.min_balance_cu:.2f} CU)."
+                )
+            projected = self._spent_cu + active_reserved + estimated_cu
+            if projected > self.max_total_cu + 1e-9:
+                raise ComputeUnitBudgetError(
+                    f"Worker {worker_id!r} estimated cost ({estimated_cu:.3f} CU) would breach "
+                    f"global max_total_cu ({self.max_total_cu:.3f} CU; spent={self._spent_cu:.3f}, "
+                    f"reserved={active_reserved:.3f})."
+                )
+            self._reserved_by_worker[worker_id] = estimated_cu
+        return usage
+
+    def commit(self, worker_id: str, actual_cu: float) -> float:
+        """Release worker reservation and record actual metered CU."""
+        with self._lock:
+            self._reserved_by_worker.pop(worker_id, None)
+            self._spent_cu = round(self._spent_cu + max(0.0, float(actual_cu)), 5)
+            return self._spent_cu
+
+    def release(self, worker_id: str) -> None:
+        """Release reservation when a worker fails or defers before spending CU."""
+        with self._lock:
+            self._reserved_by_worker.pop(worker_id, None)
+
+
+def run_concurrent_probe_sweep(
+    workers: Sequence[ConcurrentWorkerSpec],
+    worker_fn: Callable[[ConcurrentWorkerSpec, ColabCLI, ColabSession | None], Any] | None = None,
+    *,
+    max_total_cu: float = 15.0,
+    min_balance_cu: float = 5.0,
+    max_workers: int | None = None,
+    colab_bin: str = DEFAULT_COLAB_BIN,
+    config_dir: str | Path = "/tmp",
+    cli_factory: Callable[[str, str], ColabCLI] | None = None,
+    manage_sessions: bool = True,
+) -> ConcurrentSweepResult:
+    """Execute a concurrent multi-GPU Colab probe sweep safely under a strict CU cap.
+
+    Guarantees:
+        1. Every worker runs with its own isolated ``--config /tmp/colab_worker_<id>.json``
+           so parallel processes NEVER corrupt ``~/.config/colab-cli/sessions.json``.
+        2. Strict global ``max_total_cu`` cap checked before allocating any GPU and
+           re-checked atomically before each worker starts.
+        3. Every managed :class:`ColabSession` runs inside ``try...finally: colab stop``.
+        4. Supports per-worker ``fallback_gpu_tier`` (e.g. ``G4 -> A100``).
+        5. If a concurrent assignment limit (HTTP 400 / 412 / ``TooManyAssignments``) hits
+           during the parallel wave, deferred workers automatically run serially once
+           active workers stop and release their Colab VM slots.
+    """
+    worker_list = list(workers)
+    t_sweep_start = time.monotonic()
+    if not worker_list:
+        return ConcurrentSweepResult(
+            results=[],
+            total_cu_used=0.0,
+            max_total_cu=float(max_total_cu),
+            serialized_fallback_triggered=False,
+            workers_succeeded=0,
+            workers_failed=0,
+            elapsed_sec=0.0,
+        )
+
+    # Validate GPU tiers and resolve unique isolated --config files upfront.
+    resolved_configs: dict[str, str] = {}
+    seen_configs: set[str] = set()
+    for spec in worker_list:
+        resolve_colab_gpu_flag(spec.hardware.gpu_tier, high_mem=spec.hardware.high_mem)
+        fb = spec.fallback_gpu_tier or spec.hardware.fallback_gpu_tier
+        if fb is not None:
+            resolve_colab_gpu_flag(fb, high_mem=spec.hardware.high_mem)
+        cfg_path = spec.config_path or isolated_worker_config_path(
+            spec.worker_id, config_dir=config_dir
+        )
+        if cfg_path in seen_configs:
+            raise ValueError(
+                f"Concurrent workers must not share --config path {cfg_path!r}; "
+                "assign distinct worker_id or config_path values."
+            )
+        seen_configs.add(cfg_path)
+        resolved_configs[spec.worker_id] = cfg_path
+
+    def _make_cli(spec: ConcurrentWorkerSpec) -> ColabCLI:
+        cfg_path = resolved_configs[spec.worker_id]
+        if cli_factory is not None:
+            cli = cli_factory(spec.worker_id, cfg_path)
+            if cli.config_path is None:
+                cli = cli.with_worker_config(spec.worker_id, config_path=cfg_path)
+            return cli
+        return ColabCLI(
+            colab_bin=colab_bin,
+            config_path=cfg_path,
+            worker_id=spec.worker_id,
+            config_dir=config_dir,
+        )
+
+    global_guard = GlobalCUBudgetGuard(
+        max_total_cu=max_total_cu,
+        min_balance_cu=min_balance_cu,
+    )
+    # Pre-flight CU balance & aggregate budget check before allocating any VM.
+    preflight_cli = _make_cli(worker_list[0])
+    global_guard.check_sweep_preflight(preflight_cli, worker_list)
+
+    def _run_one(
+        spec: ConcurrentWorkerSpec,
+        *,
+        allow_defer_on_concurrency: bool,
+        serialized_fallback: bool,
+    ) -> tuple[ConcurrentWorkerResult | None, bool]:
+        cfg_path = resolved_configs[spec.worker_id]
+        cli = _make_cli(spec)
+        t0 = time.monotonic()
+        est_cu = spec.estimated_cu
+        reserved = False
+        sess: ColabSession | None = None
+        effective_tier: GPUTier = spec.hardware.gpu_tier
+        used_gpu_fallback = False
+        cu_used = 0.0
+
+        try:
+            global_guard.reserve(spec.worker_id, est_cu, cli)
+            reserved = True
+            fb_tier = spec.fallback_gpu_tier or spec.hardware.fallback_gpu_tier
+            delegate_to_backend = worker_fn is None and bool(spec.requests)
+
+            if manage_sessions and not delegate_to_backend:
+                sess = ColabSession(
+                    cli,
+                    spec.hardware,
+                    session_name=f"{spec.session_prefix}-{spec.worker_id}-{uuid.uuid4().hex[:6]}",
+                    budget_guard=None,
+                    estimated_minutes=spec.estimated_minutes,
+                    install_packages=spec.install_packages,
+                    worker_id=spec.worker_id,
+                    config_dir=config_dir,
+                    fallback_gpu_tier=fb_tier,
+                )
+                sess.start()
+                effective_tier = sess.effective_gpu_tier
+                used_gpu_fallback = sess.used_fallback_gpu
+
+            if worker_fn is not None:
+                output = worker_fn(spec, cli, sess)
+            elif delegate_to_backend:
+                backend = ColabInferenceBackend(
+                    spec.hardware,
+                    config_path=cfg_path,
+                    worker_id=spec.worker_id,
+                    config_dir=config_dir,
+                    fallback_gpu_tier=fb_tier,
+                    min_balance_cu=min_balance_cu,
+                    max_cu_budget=max_total_cu,
+                    install_packages=spec.install_packages,
+                    session_prefix=spec.session_prefix,
+                    cli=cli,
+                )
+                output = backend.generate_batch(spec.requests)
+                cu_used = backend.budget_guard.cumulative_cu_used
+                if output and output[0].gpu_tier is not None:
+                    effective_tier = output[0].gpu_tier
+                    used_gpu_fallback = effective_tier != spec.hardware.gpu_tier
+            else:
+                output = {"worker_id": spec.worker_id, "models": [m.model_id for m in spec.models]}
+
+            if sess is not None:
+                sess.stop(suppress_errors=False)
+                cu_used = max(cu_used, sess.estimated_cu_used)
+
+            global_guard.commit(spec.worker_id, cu_used)
+            reserved = False
+            return (
+                ConcurrentWorkerResult(
+                    worker_id=spec.worker_id,
+                    requested_gpu_tier=spec.hardware.gpu_tier,
+                    effective_gpu_tier=effective_tier,
+                    config_path=cfg_path,
+                    ok=True,
+                    serialized_fallback=serialized_fallback,
+                    used_gpu_fallback=used_gpu_fallback,
+                    estimated_cu_used=round(cu_used, 5),
+                    elapsed_sec=round(time.monotonic() - t0, 3),
+                    output=output,
+                    error=None,
+                ),
+                False,
+            )
+        except ColabCLIError as exc:
+            if sess is not None and sess.active:
+                sess.stop(suppress_errors=True)
+                cu_used = max(cu_used, sess.estimated_cu_used)
+            if allow_defer_on_concurrency and is_concurrency_limit_error(exc) and not (
+                sess is not None and sess.estimated_cu_used > 0.0
+            ):
+                if reserved:
+                    global_guard.release(spec.worker_id)
+                    reserved = False
+                logger.warning(
+                    "Worker %s hit concurrent assignment limit (%s); deferring to serial fallback.",
+                    spec.worker_id,
+                    exc,
+                )
+                return None, True
+
+            if reserved:
+                global_guard.commit(spec.worker_id, cu_used)
+                reserved = False
+            return (
+                ConcurrentWorkerResult(
+                    worker_id=spec.worker_id,
+                    requested_gpu_tier=spec.hardware.gpu_tier,
+                    effective_gpu_tier=effective_tier,
+                    config_path=cfg_path,
+                    ok=False,
+                    serialized_fallback=serialized_fallback,
+                    used_gpu_fallback=used_gpu_fallback,
+                    estimated_cu_used=round(cu_used, 5),
+                    elapsed_sec=round(time.monotonic() - t0, 3),
+                    output=None,
+                    error=str(exc),
+                ),
+                False,
+            )
+        except Exception as exc:
+            if sess is not None and sess.active:
+                sess.stop(suppress_errors=True)
+                cu_used = max(cu_used, sess.estimated_cu_used)
+            if reserved:
+                global_guard.commit(spec.worker_id, cu_used)
+                reserved = False
+            return (
+                ConcurrentWorkerResult(
+                    worker_id=spec.worker_id,
+                    requested_gpu_tier=spec.hardware.gpu_tier,
+                    effective_gpu_tier=effective_tier,
+                    config_path=cfg_path,
+                    ok=False,
+                    serialized_fallback=serialized_fallback,
+                    used_gpu_fallback=used_gpu_fallback,
+                    estimated_cu_used=round(cu_used, 5),
+                    elapsed_sec=round(time.monotonic() - t0, 3),
+                    output=None,
+                    error=str(exc),
+                ),
+                False,
+            )
+        finally:
+            if sess is not None and sess.active:
+                sess.stop(suppress_errors=True)
+            if reserved:
+                global_guard.release(spec.worker_id)
+
+    results_by_id: dict[str, ConcurrentWorkerResult] = {}
+    deferred_specs: list[ConcurrentWorkerSpec] = []
+    pool_size = max(1, min(max_workers or len(worker_list), len(worker_list)))
+
+    # Wave 1: concurrent execution across isolated workers.
+    if pool_size == 1 or len(worker_list) == 1:
+        for spec in worker_list:
+            res, _ = _run_one(spec, allow_defer_on_concurrency=False, serialized_fallback=False)
+            assert res is not None
+            results_by_id[spec.worker_id] = res
+    else:
+        with ThreadPoolExecutor(max_workers=pool_size) as pool:
+            future_map = {
+                pool.submit(
+                    _run_one,
+                    spec,
+                    allow_defer_on_concurrency=True,
+                    serialized_fallback=False,
+                ): spec
+                for spec in worker_list
+            }
+            for fut in as_completed(future_map):
+                spec = future_map[fut]
+                res, deferred = fut.result()
+                if deferred:
+                    deferred_specs.append(spec)
+                elif res is not None:
+                    results_by_id[spec.worker_id] = res
+
+    # Wave 2: serialize any deferred workers cleanly after active VMs have stopped.
+    serialized_triggered = bool(deferred_specs)
+    if deferred_specs:
+        # Preserve original submission order for deterministic execution.
+        order_idx = {w.worker_id: idx for idx, w in enumerate(worker_list)}
+        deferred_specs.sort(key=lambda w: order_idx[w.worker_id])
+        for spec in deferred_specs:
+            res, _ = _run_one(spec, allow_defer_on_concurrency=False, serialized_fallback=True)
+            assert res is not None
+            results_by_id[spec.worker_id] = res
+
+    ordered_results = [results_by_id[w.worker_id] for w in worker_list]
+    succeeded = sum(1 for r in ordered_results if r.ok)
+    failed = len(ordered_results) - succeeded
+    return ConcurrentSweepResult(
+        results=ordered_results,
+        total_cu_used=global_guard.spent_cu,
+        max_total_cu=float(max_total_cu),
+        serialized_fallback_triggered=serialized_triggered,
+        workers_succeeded=succeeded,
+        workers_failed=failed,
+        elapsed_sec=round(time.monotonic() - t_sweep_start, 3),
+    )
+

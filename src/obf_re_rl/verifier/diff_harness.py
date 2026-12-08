@@ -16,7 +16,7 @@ import hashlib
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from ..protocol import TargetFunctionSpec
+from ..protocol import PassPipelineSpec, TargetFunctionSpec
 from . import compiler as cc
 from . import sandbox as sb
 
@@ -72,13 +72,16 @@ def build_cases(task: TargetFunctionSpec, salt: str) -> list[InputCase]:
 
 
 def orig_shared_object(task: TargetFunctionSpec, toolchain: cc.Toolchain) -> Path:
-    """Compile (cached) the ground-truth ``liborig.so`` for a task."""
+    """Compile (cached) the clean, un-obfuscated ground-truth ``liborig.so`` for a task."""
     src = task.ground_truth_c_code
-    key = cc.sha256_text("orig-v1", toolchain.name, src, task.abi_header)
+    # Always key clean ground truth by target_arch/base compiler so Level-2 pass toolchains
+    # share the same clean un-obfuscated liborig.so cache.
+    base_name = "x86_64_clang" if toolchain.name == "x86_64_clang18_obfpass" else toolchain.name
+    key = cc.sha256_text("orig-v1", base_name, src, task.abi_header)
     hit = cc.cache_lookup(key, "liborig.so")
     if hit:
         return hit
-    res = toolchain.compile_shared(src, task.abi_header)
+    res = toolchain.compile_shared(src, task.abi_header, pass_pipeline=None)
     if not res.ok or res.so_path is None:
         raise cc.ToolError(f"ground-truth compile failed ({res.category}): {res.stderr[-800:]}")
     try:
@@ -120,9 +123,13 @@ def differential_test(
     enable_sanitizers: bool = True,
     measure_runtime: bool = True,
     extra_flags: list[str] | None = None,
+    pass_pipeline: PassPipelineSpec | None = None,
 ) -> DiffOutcome:
     out = DiffOutcome(sandbox_mode=sandbox.describe())
-    cases = build_cases(task, salt or hashlib.sha256(candidate_source.encode()).hexdigest())
+    effective_salt = salt or hashlib.sha256(
+        (candidate_source + (pass_pipeline.model_dump_json() if pass_pipeline else "")).encode()
+    ).hexdigest()
+    cases = build_cases(task, effective_salt)
     out.tests_total = len(cases)
     try:
         runner = sb.build_runner(task.abi_header, _driver(task))
@@ -174,28 +181,30 @@ def differential_test(
         try:
             so_orig = orig_shared_object(task, toolchain)
             reps = DEFAULT_BENCH_REPS
-            to, tc = [], []
+            to, tc_times = [], []
             for _ in range(3):
                 ro = sandbox.run(so_orig, runner, [c.data for c in cases], timeout=timeout * 4, bench_reps=reps)
                 rc = sandbox.run(candidate_so, runner, [c.data for c in cases], timeout=timeout * 4, bench_reps=reps)
                 if ro.bench_ns is not None:
                     to.append(ro.bench_ns)
                 if rc.bench_ns is not None:
-                    tc.append(rc.bench_ns)
+                    tc_times.append(rc.bench_ns)
                 elif not rc.ok:
                     out.passed = False
                     out.failure_category = "sandbox_timeout" if rc.status == "timeout" else "sandbox_crash"
                     out.failure_detail = f"benchmark phase: {rc.detail}"
                     return out
-            if to and tc:
+            if to and tc_times:
                 out.runtime_ms_orig = min(to) / 1e6 / reps
-                out.runtime_ms_candidate = min(tc) / 1e6 / reps
+                out.runtime_ms_candidate = min(tc_times) / 1e6 / reps
         except cc.ToolError as e:
             out.failure_detail = f"runtime measurement unavailable: {e}"[:300]
 
     if enable_sanitizers:
         out.sanitizer_passed, out.sanitizer_stderr = _sanitizer_pass(
-            task, candidate_source, cases, expected, toolchain, sandbox, timeout, extra_flags)
+            task, candidate_source, cases, expected, toolchain, sandbox, timeout, extra_flags,
+            pass_pipeline=pass_pipeline,
+        )
         if not out.sanitizer_passed:
             out.passed = False
             out.failure_category = "sanitizer_error"
@@ -205,8 +214,13 @@ def differential_test(
     return out
 
 
-def _sanitizer_pass(task, source, cases, expected, toolchain, sandbox, timeout, extra_flags) -> tuple[bool, str]:
-    san = toolchain.compile_shared(source, task.abi_header, sanitize=True, extra_flags=extra_flags)
+def _sanitizer_pass(
+    task, source, cases, expected, toolchain, sandbox, timeout, extra_flags,
+    *, pass_pipeline: PassPipelineSpec | None = None,
+) -> tuple[bool, str]:
+    san = toolchain.compile_shared(
+        source, task.abi_header, sanitize=True, extra_flags=extra_flags, pass_pipeline=pass_pipeline
+    )
     if not san.ok or san.so_path is None:
         return False, f"sanitizer build failed: {san.stderr[-400:]}"
     try:

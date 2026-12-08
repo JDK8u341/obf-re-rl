@@ -6,8 +6,9 @@
 #   docker compose -f docker/docker-compose.yml --profile test run --rm verifier-selftest
 #
 # Everything runs as uid 10001 with a read-only root filesystem, no capabilities and
-# no-new-privileges. Untrusted candidate .so files are additionally confined *inside* the
-# container by seccomp-bpf + rlimits (no privileged user namespaces required).
+# no-new-privileges. Untrusted candidate .so files and Red offline RE tool sessions
+# (radare2, capstone, unicorn, z3-solver, LLVM-18 libObfPass.so) are additionally
+# confined *inside* the container by seccomp-bpf + rlimits (no privileged user namespaces required).
 # Host dirs used for artifacts (create once):  mkdir -p artifacts/{run,in,out} && chmod 777 artifacts/{run,in,out}
 
 name: obf-re-rl
@@ -21,7 +22,7 @@ x-verifier: &verifier
   user: "10001:10001"
   read_only: true
   tmpfs:
-    - /tmp:rw,exec,nosuid,size=1g,mode=1777     # compiled .so + runners execute from here (needs exec)
+    - /tmp:rw,exec,nosuid,size=1g,mode=1777     # compiled .so, runners & Red ephemeral sessions (needs exec)
   cap_drop: [ALL]
   security_opt:
     - no-new-privileges:true

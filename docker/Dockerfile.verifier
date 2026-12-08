@@ -1,18 +1,35 @@
 # syntax=docker/dockerfile:1.6
 # ---------------------------------------------------------------------------
-# obf-re-rl local verifier image
+# obf-re-rl local verifier image (v2: Blue Level-2 LLVM-18 Pass Plugin +
+# Red Multi-Turn Offline RE Tool Sandbox)
 #
 #   docker build -f docker/Dockerfile.verifier -t obf-re-rl-verifier:latest .
 #   docker run --rm -p 127.0.0.1:8787:8787 obf-re-rl-verifier:latest            # HTTP service
-#   docker run --rm --network none obf-re-rl-verifier:latest selftest --quick   # 100% offline
+#   docker run --rm --network none --read-only --cap-drop ALL \
+#       --security-opt no-new-privileges:true \
+#       --tmpfs /tmp:rw,exec,nosuid,size=1g,mode=1777 \
+#       obf-re-rl-verifier:latest selftest --quick                              # 100% offline
 #
-# Portable (any Docker host, linux/amd64 - the verifier disassembles x86-64),
-# non-root (uid 10001), no secrets, no network needed at runtime: the real
-# open-source C corpus (miniz, SipHash, cJSON, picohttpparser, tiny-AES-c) is
-# vendored + sha256-verified at build time, and the clang runner/orig caches are
-# pre-baked. Candidate code is confined by seccomp-bpf + rlimits, which need no
-# privileges, user namespaces or extra capabilities.
+# Portable (any Docker host, linux/amd64), zero JVM, non-root (uid 10001),
+# no secrets, no network needed at runtime. Multi-stage build keeps llvm-18-dev
+# out of the final runtime image (~130 KB libObfPass.so copied into /opt/obf).
 # ---------------------------------------------------------------------------
+
+# --- Stage 1: compile Apache-2.0 LLVM-18 obfuscation pass plugin -----------
+FROM --platform=linux/amd64 ubuntu:24.04 AS llvm-pass-builder
+
+ARG DEBIAN_FRONTEND=noninteractive
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends clang llvm-18-dev ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /build
+COPY src/obf_re_rl/verifier/llvm_passes/ObfPassPlugin.cpp \
+     src/obf_re_rl/verifier/llvm_passes/build_plugin.sh ./
+RUN chmod 0755 ./build_plugin.sh \
+ && ./build_plugin.sh /opt/obf/libObfPass.so
+
+# --- Stage 2: lean offline runtime verifier + Red RE tool sandbox ----------
 FROM --platform=linux/amd64 ubuntu:24.04
 
 ARG DEBIAN_FRONTEND=noninteractive
@@ -22,23 +39,31 @@ ENV LANG=C.UTF-8 \
     PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1
 
-# Toolchain: clang (+ compiler-rt for ASan/UBSan), lld, binutils (objdump/strip/readelf/nm),
-# libc dev headers for compiling candidates, libseccomp runtime, python3.
+# Toolchain + lightweight offline RE tools (zero JVM):
+# clang (+ compiler-rt for ASan/UBSan), lld, binutils (objdump/strip/readelf/nm/objcopy),
+# radare2 (pdc/pdf/agj with cfg.sandbox=true), libc dev headers, libseccomp2, python3.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
         clang lld binutils libclang-rt-18-dev libc6-dev linux-libc-dev \
-        python3 python3-venv python3-pip libseccomp2 ca-certificates tini \
+        radare2 python3 python3-venv python3-pip libseccomp2 ca-certificates tini \
  && rm -rf /var/lib/apt/lists/*
 
 RUN useradd --uid 10001 --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin verifier \
- && mkdir -p /app /opt/obf_re_rl/baked_cache /artifacts \
+ && mkdir -p /app /opt/obf /opt/obf_re_rl/baked_cache /artifacts \
  && chown -R verifier:verifier /artifacts
 
-# Python deps (isolated venv; versions match pyproject.toml extras [verifier]).
+# Copy pre-built LLVM-18 obfuscation pass plugin (~130 KB) from Stage 1
+COPY --from=llvm-pass-builder /opt/obf/libObfPass.so /opt/obf/libObfPass.so
+RUN chmod 0755 /opt/obf/libObfPass.so
+
+# Python deps (isolated venv; matches pyproject.toml extras [verifier]).
 RUN python3 -m venv /opt/venv \
- && /opt/venv/bin/pip install "fastapi>=0.111" "uvicorn>=0.30" "pydantic>=2.7,<3" "pyyaml>=6.0"
+ && /opt/venv/bin/pip install \
+        "fastapi>=0.111" "uvicorn>=0.30" "pydantic>=2.7,<3" "pyyaml>=6.0" \
+        "capstone>=5.0" "unicorn>=2.0" "z3-solver>=4.12" "r2pipe>=1.8"
 ENV PATH=/opt/venv/bin:$PATH \
-    PYTHONPATH=/app/src
+    PYTHONPATH=/app/src \
+    OBF_PASS_PLUGIN_PATH=/opt/obf/libObfPass.so
 
 WORKDIR /app
 COPY pyproject.toml README.md ./
@@ -46,21 +71,21 @@ COPY src ./src
 COPY docker/entrypoint.sh /usr/local/bin/verifier-entrypoint
 RUN chmod 0755 /usr/local/bin/verifier-entrypoint
 
-# Offline corpus: re-verify vendored sources against the pinned sha256 (fetches only
-# if something is missing, which is the only moment the network is ever used),
+# Offline corpus: re-verify vendored sources against the pinned sha256,
 # then prove every sliced function reproduces its upstream known answers.
 RUN python -m obf_re_rl.corpus.fetch_corpus \
  && python -m obf_re_rl.corpus.fetch_corpus --verify
 
-# Bake compile/runner caches and run the end-to-end selftest as the unprivileged user,
-# so a broken sandbox/toolchain fails the *build*, not production.
+# Bake compile/runner/pyseccomp caches and run the end-to-end selftest (v1 +
+# LLVM-18 passes + Red offline RE tool sandbox + adversarial escapes) as uid 10001.
 ENV OBF_RE_RL_BAKED_CACHE=/opt/obf_re_rl/baked_cache \
     OBF_RE_RL_CACHE=/tmp/obf_re_rl_cache \
     OBF_RE_RL_OFFLINE=0
 RUN chown -R verifier:verifier /opt/obf_re_rl \
  && su -p -s /bin/sh verifier -c "OBF_RE_RL_CACHE=/opt/obf_re_rl/baked_cache /opt/venv/bin/python -m obf_re_rl.verifier.selftest --warm" \
  && su -p -s /bin/sh verifier -c "/opt/venv/bin/python -m obf_re_rl.verifier.selftest --quick" \
- && chmod -R a+rX /opt/obf_re_rl /app
+ && rm -rf /tmp/obf_re_rl_cache /tmp/red_sess_* /tmp/build_* /tmp/sbx_* \
+ && chmod -R a+rX /opt/obf /opt/obf_re_rl /app
 
 ENV OBF_RE_RL_HOST=0.0.0.0 \
     OBF_RE_RL_PORT=8787 \

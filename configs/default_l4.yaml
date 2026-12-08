@@ -16,6 +16,7 @@ hardware:
   backend_kind: colab
   vram_gb: 24.0
   supports_bf16: true
+  supports_fp8: true
   preferred_dtype: bfloat16
   default_quantization: none
   high_mem: false

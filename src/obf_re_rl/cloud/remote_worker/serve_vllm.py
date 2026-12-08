@@ -5,8 +5,11 @@ Runs ONLY the OpenAI-compatible inference server (``/v1/chat/completions``,
 ``/v1/completions``, ``/v1/models``) on a remote GPU runtime while compilation,
 sandboxing, and reward verification stay strictly local.
 
-Auto-adapts precision and flags for T4 (Turing, FP16/4-bit, no native BF16),
-L4 (Ada, BF16), and A100/H100 (Ampere/Hopper, BF16).
+Auto-adapts precision and flags for:
+    - T4 (Turing sm_75, FP16/4-bit, no native BF16)
+    - L4 (Ada sm_89, BF16/FP8)
+    - G4 (Blackwell RTX PRO 6000 sm_120, 96GB BF16/FP8; forces BF16 KV cache to avoid vllm#41651)
+    - A100 / H100 (Ampere/Hopper, BF16)
 """
 
 from __future__ import annotations
@@ -29,29 +32,64 @@ def _env_bool(name: str, default: bool = False) -> bool:
     return raw.strip().lower() in {"1", "true", "yes", "on"}
 
 
-def detect_bf16_support() -> tuple[bool, str]:
-    """Return (supports_bf16, gpu_name) without crashing if torch is absent."""
+def detect_gpu_capabilities() -> tuple[bool, bool, str]:
+    """Return ``(supports_bf16, is_sm120_g4, gpu_name)`` without crashing if torch is absent."""
     try:
         import torch  # type: ignore[import-not-found]
 
         if not torch.cuda.is_available():
-            return False, "cpu"
+            return False, False, "cpu"
         props = torch.cuda.get_device_properties(0)
-        return (int(props.major) >= 8 and bool(torch.cuda.is_bf16_supported())), str(props.name)
+        name = str(props.name)
+        supports_bf16 = int(props.major) >= 8 and bool(torch.cuda.is_bf16_supported())
+        is_sm120 = int(props.major) == 12 or "RTX PRO 6000" in name.upper()
+        return supports_bf16, is_sm120, name
     except Exception:
-        return False, "unknown"
+        return False, False, "unknown"
+
+
+def detect_bf16_support() -> tuple[bool, str]:
+    """Return ``(supports_bf16, gpu_name)`` without crashing if torch is absent."""
+    bf16, _sm120, name = detect_gpu_capabilities()
+    return bf16, name
 
 
 def infer_reasoning_parser(model_id: str) -> str | None:
     lower = model_id.lower()
     if "deepseek-r1" in lower:
         return "deepseek_r1"
-    if "qwen3" in lower:
+    if "qwen4" in lower:
+        return "qwen4"
+    if "qwen3" in lower and "coder" not in lower:
         return "qwen3"
+    if "glm-4" in lower:
+        return "glm45"
+    if "nemotron" in lower:
+        return "nano_v3"
+    if "ministral" in lower or "magistral" in lower:
+        return "mistral"
     return None
 
 
-def build_vllm_command(args: argparse.Namespace, supports_bf16: bool) -> list[str]:
+def infer_tool_call_parser(model_id: str) -> str | None:
+    lower = model_id.lower()
+    if "qwen3-coder" in lower or "qwen3.5" in lower or "qwen3.6" in lower or "qwen3.8" in lower or "autodecompiler-30b" in lower:
+        return "qwen3_coder"
+    if "qwen3" in lower:
+        return "hermes"
+    if "devstral" in lower or "ministral" in lower or "magistral" in lower:
+        return "mistral"
+    if "glm-4.7" in lower:
+        return "glm47"
+    return None
+
+
+def build_vllm_command(
+    args: argparse.Namespace,
+    supports_bf16: bool,
+    *,
+    is_sm120_g4: bool = False,
+) -> list[str]:
     """Construct the exact ``python -m vllm.entrypoints.openai.api_server`` argv."""
     dtype = args.dtype
     if dtype == "auto":
@@ -89,10 +127,32 @@ def build_vllm_command(args: argparse.Namespace, supports_bf16: bool) -> list[st
         cmd.extend(["--api-key", args.api_key])
 
     quant = args.quantization
-    if quant in {"awq", "gptq"}:
+    if quant in {"awq", "gptq", "fp8"}:
         cmd.extend(["--quantization", quant])
     elif quant in {"nf4", "fp4", "int8", "bitsandbytes"}:
         cmd.extend(["--quantization", "bitsandbytes", "--load-format", "bitsandbytes"])
+
+    # Blackwell G4 (sm_120) guard: keep KV cache in BF16 (auto), never fp8 (vllm#41651).
+    kv_cache_dtype = str(getattr(args, "kv_cache_dtype", "auto") or "auto")
+    if (is_sm120_g4 or str(getattr(args, "gpu_tier", "")).upper() == "G4") and "fp8" in kv_cache_dtype.lower():
+        print(
+            "[serve_vllm] WARNING: Blocking fp8 KV cache on G4/sm_120 (vllm#41651); forcing 'auto' (BF16).",
+            file=sys.stderr,
+        )
+        kv_cache_dtype = "auto"
+    if kv_cache_dtype and kv_cache_dtype != "auto":
+        cmd.extend(["--kv-cache-dtype", kv_cache_dtype])
+    elif is_sm120_g4 or str(getattr(args, "gpu_tier", "")).upper() == "G4":
+        cmd.extend(["--kv-cache-dtype", "auto"])
+
+    if getattr(args, "enable_prefix_caching", False):
+        cmd.append("--enable-prefix-caching")
+
+    if getattr(args, "enable_sleep_mode", False):
+        cmd.append("--enable-sleep-mode")
+
+    if getattr(args, "language_model_only", False):
+        cmd.append("--language-model-only")
 
     if args.trust_remote_code:
         cmd.append("--trust-remote-code")
@@ -109,6 +169,12 @@ def build_vllm_command(args: argparse.Namespace, supports_bf16: bool) -> list[st
         parser_name = infer_reasoning_parser(args.model_id)
     if parser_name:
         cmd.extend(["--enable-reasoning", "--reasoning-parser", parser_name])
+
+    tool_parser = getattr(args, "tool_call_parser", "")
+    if tool_parser == "auto":
+        tool_parser = infer_tool_call_parser(args.model_id) or ""
+    if tool_parser:
+        cmd.extend(["--enable-auto-tool-choice", "--tool-call-parser", tool_parser])
 
     if args.extra_args:
         cmd.extend(args.extra_args)
@@ -161,9 +227,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--quantization",
-        choices=["none", "fp16", "bf16", "int8", "nf4", "fp4", "awq", "gptq", "bitsandbytes"],
+        choices=["none", "fp16", "bf16", "fp8", "int8", "nf4", "fp4", "mxfp4", "awq", "gptq", "bitsandbytes"],
         default=os.environ.get("OBF_RE_RL_QUANTIZATION", "none"),
         help="Quantization backend.",
+    )
+    parser.add_argument(
+        "--kv-cache-dtype",
+        default=os.environ.get("OBF_RE_RL_KV_CACHE_DTYPE", "auto"),
+        help="KV cache dtype (forced to 'auto' BF16 on G4/sm_120 to avoid vllm#41651).",
+    )
+    parser.add_argument(
+        "--gpu-tier",
+        default=os.environ.get("OBF_RE_RL_GPU_TIER", ""),
+        help="Optional GPU tier hint (T4/L4/G4/A100/H100).",
     )
     parser.add_argument(
         "--max-model-len",
@@ -198,6 +274,29 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--reasoning-parser",
         default=os.environ.get("OBF_RE_RL_REASONING_PARSER", ""),
         help="vLLM reasoning parser name (e.g. deepseek_r1, qwen3, auto, or empty).",
+    )
+    parser.add_argument(
+        "--tool-call-parser",
+        default=os.environ.get("OBF_RE_RL_TOOL_CALL_PARSER", ""),
+        help="vLLM tool-call parser (e.g. qwen3_coder, hermes, mistral, glm47, auto).",
+    )
+    parser.add_argument(
+        "--enable-prefix-caching",
+        action="store_true",
+        default=_env_bool("OBF_RE_RL_PREFIX_CACHING", False),
+        help="Enable vLLM automatic prefix caching for multi-turn agentic rollouts.",
+    )
+    parser.add_argument(
+        "--enable-sleep-mode",
+        action="store_true",
+        default=_env_bool("OBF_RE_RL_SLEEP_MODE", False),
+        help="Enable vLLM Sleep Mode (1s offload/wake for decoupled RL step weight sync).",
+    )
+    parser.add_argument(
+        "--language-model-only",
+        action="store_true",
+        default=_env_bool("OBF_RE_RL_LANGUAGE_MODEL_ONLY", False),
+        help="Skip vision tower weights for VLM-wrapped text models (Qwen3.5/3.6/3.8).",
     )
     parser.add_argument(
         "--trust-remote-code",
@@ -246,12 +345,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    supports_bf16, gpu_name = detect_bf16_support()
-    cmd = build_vllm_command(args, supports_bf16=supports_bf16)
+    supports_bf16, is_sm120_g4, gpu_name = detect_gpu_capabilities()
+    cmd = build_vllm_command(args, supports_bf16=supports_bf16, is_sm120_g4=is_sm120_g4)
 
     payload: dict[str, Any] = {
         "gpu_name": gpu_name,
         "supports_bf16": supports_bf16,
+        "is_sm120_g4": is_sm120_g4,
         "command": cmd,
         "endpoint": f"http://{args.host}:{args.port}/v1",
     }
@@ -261,7 +361,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     print(
-        f"[serve_vllm] Launching vLLM on {gpu_name} (bf16={supports_bf16}): {' '.join(cmd)}",
+        f"[serve_vllm] Launching vLLM on {gpu_name} (bf16={supports_bf16}, sm120={is_sm120_g4}): {' '.join(cmd)}",
         file=sys.stderr,
     )
     if args.daemon:

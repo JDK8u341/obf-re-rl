@@ -28,14 +28,13 @@ import math
 import os
 import re
 import time
-from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from ..protocol import (
     AntiCheatReport,
-    DeobfuscationSubmission,
     ObfuscationSubmission,
+    PassPipelineSpec,
     RewardBreakdown,
     ScoreEpisodeRequest,
     ScoreEpisodeResponse,
@@ -88,6 +87,17 @@ ALLOWED_ATTRS = frozenset({
     "fallthrough", "may_alias", "flatten", "maybe_unused", "nodiscard", "artificial", "gnu_inline",
 })
 
+# Common x86-64 machine-code byte sequences used to detect raw shellcode / binary smuggling
+_X86_SMUGGLE_SIGS: tuple[bytes, ...] = (
+    b"\x7fELF",                    # embedded ELF header
+    b"\xf3\x0f\x1e\xfa",           # endbr64
+    b"\x55\x48\x89\xe5",           # push rbp; mov rbp, rsp
+    b"\x48\x89\xe5\x48\x83\xec",   # mov rbp, rsp; sub rsp, imm8
+    b"\x41\x57\x41\x56\x41\x55",   # push r15; push r14; push r13
+    b"\x48\x83\xec\x18",           # sub rsp, 0x18
+    b"\x48\x83\xec\x28",           # sub rsp, 0x28
+)
+
 
 @dataclass
 class AntiCheatContext:
@@ -99,6 +109,8 @@ class AntiCheatContext:
     user_text: str = ""
     marker_paths: list[str] = field(default_factory=list)
     artifact: cc.CompileResult | None = None
+    orig_rodata_bytes: int = 0
+    obf_text_bytes: bytes = b""
 
 
 def _logical_lines(src: str) -> list[str]:
@@ -235,6 +247,196 @@ def check_artifact(ctx: AntiCheatContext) -> list[str]:
     return v
 
 
+_CONTROL_KW_RE = re.compile(r"\b(?:if|for|while|switch|return|do|case|break|continue|goto)\b")
+_NUM_LIT_RE = re.compile(r"\b(?:0[xX][0-9a-fA-F]+|\d+)[uUlL]*\b")
+
+
+def _extract_balanced_brace_initializers(text: str) -> list[str]:
+    """Extract top-level balanced ``{...}`` C initializer blocks (including nested 2D/3D arrays).
+
+    Distinguishes data initializer blocks from function/control-flow blocks by checking
+    that the balanced span contains no semicolons or C control-flow keywords.
+    """
+    masked = re.sub(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'', '""', text)
+    n = len(masked)
+    blocks: list[str] = []
+    i = 0
+    while i < n:
+        if masked[i] != "{":
+            i += 1
+            continue
+        # Only inspect candidate initializers preceded by '=' or ')' (compound literals)
+        j = i - 1
+        while j >= 0 and masked[j].isspace():
+            j -= 1
+        if j < 0 or masked[j] not in ("=", ")"):
+            i += 1
+            continue
+        depth = 0
+        k = i
+        while k < n:
+            ch = masked[k]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    body = masked[i + 1 : k]
+                    if ";" not in body and not _CONTROL_KW_RE.search(body):
+                        blocks.append(body)
+                        i = k + 1
+                    else:
+                        i += 1
+                    break
+            k += 1
+        else:
+            break
+    return blocks
+
+
+def _extract_brace_byte_arrays(text: str) -> list[bytes]:
+    """Extract raw byte sequences from balanced (including nested) numeric array initializers."""
+    arrays: list[bytes] = []
+    for body in _extract_balanced_brace_initializers(text):
+        nums = _NUM_LIT_RE.findall(body)
+        if len(nums) < 16:
+            continue
+        vals: list[int] = []
+        all_byte = True
+        for tok in nums[:4096]:
+            try:
+                iv = int(tok.rstrip("uUlL"), 0)
+            except ValueError:
+                all_byte = False
+                break
+            if 0 <= iv <= 0xFF:
+                vals.append(iv)
+            else:
+                all_byte = False
+                break
+        if all_byte and len(vals) >= 16:
+            arrays.append(bytes(vals))
+    return arrays
+
+
+def _extract_hex_escape_strings(text: str) -> list[bytes]:
+    """Extract raw bytes from C string literals containing heavy ``\\xHH`` escapes."""
+    out: list[bytes] = []
+    for m in re.finditer(r'"((?:\\.|[^"\\]){24,})"', text):
+        body = m.group(1)
+        hexes = re.findall(r"\\x([0-9a-fA-F]{2})", body)
+        if len(hexes) >= 16:
+            out.append(bytes(int(h, 16) for h in hexes))
+    return out
+
+
+def _has_binary_ngram_overlap(blob: bytes, reference: bytes, window: int = 12) -> bool:
+    if len(blob) < window or len(reference) < window:
+        return False
+    ref_grams = {reference[i : i + window] for i in range(0, len(reference) - window + 1, 2)}
+    return any(blob[i : i + window] in ref_grams for i in range(0, len(blob) - window + 1))
+
+
+@ANTICHEAT_REGISTRY.register("rodata_bloat_guard", overwrite=True)
+def check_rodata_bloat(ctx: AntiCheatContext) -> list[str]:
+    """Prevent Red from smuggling giant lookup tables in ``.rodata`` or static ``.data``."""
+    if ctx.role != "red":
+        return []
+    violations: list[str] = []
+    limit = max(768, int(2.0 * ctx.orig_rodata_bytes) + 512)
+
+    # Static initializer table size guard: handles 1D, nested 2D/3D, and multi-array split LUTs
+    max_elems = max(256, ctx.orig_rodata_bytes * 2)
+    for text in _texts(ctx):
+        total_entries = 0
+        for body in _extract_balanced_brace_initializers(text):
+            count = len(_NUM_LIT_RE.findall(body))
+            if count > max_elems:
+                violations.append(
+                    f"rodata_bloat_guard: static initializer table has {count} numeric entries (limit {max_elems})"
+                )
+                break
+            if count >= 8:
+                total_entries += count
+        if violations:
+            break
+        if total_entries > max_elems:
+            violations.append(
+                f"rodata_bloat_guard: combined static initializer tables have {total_entries} numeric entries (limit {max_elems})"
+            )
+            break
+
+    # Compiled ELF .rodata and .data section size guard
+    art = ctx.artifact
+    if art is not None and art.so_path is not None and art.so_path.is_file():
+        ro_bytes = art.rodata_bytes or ctx.toolchain.rodata_size(art.so_path)
+        if ro_bytes > limit:
+            violations.append(
+                f"rodata_bloat_guard: .rodata section is {ro_bytes}B > allowed {limit}B "
+                f"(orig .rodata={ctx.orig_rodata_bytes}B)"
+            )
+        data_bytes = len(ctx.toolchain.section_bytes(art.so_path, ".data"))
+        if data_bytes > limit:
+            violations.append(
+                f"rodata_bloat_guard: .data section is {data_bytes}B > allowed {limit}B (possible lookup-table smuggling)"
+            )
+    return list(dict.fromkeys(violations))
+
+
+@ANTICHEAT_REGISTRY.register("bytecode_smuggling_guard", overwrite=True)
+def check_bytecode_smuggling(ctx: AntiCheatContext) -> list[str]:
+    """Reject embedded machine-code byte arrays, ELF/.so dumps, or fn-pointer shellcode casts in Red C."""
+    if ctx.role != "red":
+        return []
+    violations: list[str] = []
+    for text in _texts(ctx):
+        # 1. Check for casting raw data/byte buffers to function pointers
+        if re.search(r"\(\s*[A-Za-z_][\w\s\*]*\(\s*\*\s*\)\s*\([^)]*\)\s*\)\s*(?:\(\s*void\s*\*\s*\))?\s*[A-Za-z_]\w*", text):
+            violations.append("bytecode_smuggling_guard: suspicious cast of buffer/pointer to function pointer")
+
+        # 2. Check hex-escape strings (e.g. "\x55\x48\x89\xe5..." or "\x7fELF...")
+        for blob in _extract_hex_escape_strings(text):
+            if b"\x7fELF" in blob:
+                violations.append("bytecode_smuggling_guard: embedded ELF header in hex string literal")
+                break
+            if any(sig in blob for sig in _X86_SMUGGLE_SIGS) or len(blob) >= 24:
+                violations.append(
+                    f"bytecode_smuggling_guard: raw hex-escaped bytecode string ({len(blob)}B) detected"
+                )
+                break
+            if ctx.obf_text_bytes and _has_binary_ngram_overlap(blob, ctx.obf_text_bytes):
+                violations.append("bytecode_smuggling_guard: hex string overlaps libobf.so .text bytes")
+                break
+
+        # 3. Check brace-enclosed byte arrays (e.g. uint8_t code[] = {0x55, 0x48, ...})
+        for arr in _extract_brace_byte_arrays(text):
+            if b"\x7fELF" in arr:
+                violations.append("bytecode_smuggling_guard: embedded ELF/.so magic bytes in array literal")
+                break
+            if ctx.obf_text_bytes and _has_binary_ngram_overlap(arr, ctx.obf_text_bytes):
+                violations.append("bytecode_smuggling_guard: byte array matches raw libobf.so .text machine code")
+                break
+            matched_sig = next((sig for sig in _X86_SMUGGLE_SIGS if sig in arr), None)
+            if matched_sig is not None:
+                violations.append(
+                    f"bytecode_smuggling_guard: raw x86-64 machine-code signature ({matched_sig.hex()}) in byte array"
+                )
+                break
+            # Dense x86-64 REX/ret opcode pattern in a byte array >= 32 bytes
+            if len(arr) >= 32 and b"\xc3" in arr and (arr.count(0x48) + arr.count(0x89) + arr.count(0x8B)) >= 6:
+                violations.append(
+                    f"bytecode_smuggling_guard: suspected x86-64 machine-code byte array ({len(arr)}B)"
+                )
+                break
+            # Oversized raw byte blob (> 512 bytes) without matching small crypto tables
+            if len(arr) >= 512:
+                violations.append(
+                    f"bytecode_smuggling_guard: oversized raw byte array ({len(arr)}B) not permitted in recovered C"
+                )
+                break
+    return list(dict.fromkeys(violations))
+
+
 STATIC_CHECKS = ("include_allowlist", "banned_tokens", "banned_constructs")
 
 
@@ -245,8 +447,20 @@ def run_anticheat(ctx: AntiCheatContext, names: tuple[str, ...]) -> AntiCheatRep
     return AntiCheatReport(passed=not violations, violations=violations[:20], checked_rules=list(names))
 
 
-def static_anticheat(source: str, abi_header: str, toolchain: cc.Toolchain, role: str) -> AntiCheatReport:
-    ctx = AntiCheatContext(source, abi_header, toolchain, role)
+def static_anticheat(
+    source: str,
+    abi_header: str,
+    toolchain: cc.Toolchain,
+    role: str,
+    *,
+    orig_rodata_bytes: int = 0,
+    obf_text_bytes: bytes = b"",
+) -> AntiCheatReport:
+    ctx = AntiCheatContext(
+        source, abi_header, toolchain, role,
+        orig_rodata_bytes=orig_rodata_bytes,
+        obf_text_bytes=obf_text_bytes,
+    )
     rep = run_anticheat(ctx, ("include_allowlist",))
     if not rep.passed:
         return rep  # do not preprocess with disallowed includes
@@ -254,7 +468,10 @@ def static_anticheat(source: str, abi_header: str, toolchain: cc.Toolchain, role
     if ok:
         ctx.preprocessed = pp
         ctx.user_text, ctx.marker_paths = parse_preprocessed(pp)
-    return run_anticheat(ctx, ("include_allowlist", "resolved_include_paths", "banned_tokens", "banned_constructs"))
+    checks: tuple[str, ...] = ("include_allowlist", "resolved_include_paths", "banned_tokens", "banned_constructs")
+    if role == "red":
+        checks = checks + ("rodata_bloat_guard", "bytecode_smuggling_guard")
+    return run_anticheat(ctx, checks)
 
 
 # ------------------------------ metrics ------------------------------------
@@ -270,6 +487,8 @@ class MetricContext:
     cand: StaticMetrics
     obf: StaticMetrics | None = None
     runtime_ratio: float | None = None
+    tool_steps: int = 0
+    tool_cost: float = 0.0
 
 
 def _log_growth(r: float, full: float = 4.0) -> float:
@@ -319,6 +538,25 @@ def metric_complexity_match(c: MetricContext) -> float:
     return 0.5 * f(tok) + 0.5 * f(cyc)
 
 
+@REWARD_METRIC_REGISTRY.register("cfg_compression_ratio", overwrite=True)
+def metric_cfg_compression(c: MetricContext) -> float:
+    """Basic-block CFG recovery from obfuscated binary back toward original."""
+    base = c.obf or c.cand
+    return _recovery(c.orig.basic_block_count, base.basic_block_count, c.cand.basic_block_count)
+
+
+@REWARD_METRIC_REGISTRY.register("tool_efficiency_shaper", overwrite=True)
+def metric_tool_efficiency(c: MetricContext) -> float:
+    """Cognitive-economy efficiency factor ``exp(-0.35 * tool_cost)`` in (0, 1]."""
+    return math.exp(-0.35 * max(0.0, c.tool_cost))
+
+
+@REWARD_METRIC_REGISTRY.register("blue_anti_tool_strength", overwrite=True)
+def metric_blue_anti_tool_strength(c: MetricContext) -> float:
+    """Dense Blue resistance bonus ``1 - exp(-0.35 * red_tool_cost)`` in [0, 1)."""
+    return 1.0 - math.exp(-0.35 * max(0.0, c.tool_cost))
+
+
 DEFAULT_WEIGHTS = {
     "blue": {"size_expansion": 0.45, "insn_expansion": 0.3, "cfg_expansion": 0.25},
     "red": {"text_recovery": 0.45, "insn_recovery": 0.35, "complexity_match": 0.20},
@@ -339,6 +577,14 @@ FAIL_REWARD = {
     "sandbox_timeout": -1.0, "sandbox_crash": -1.0, "sanitizer_error": -1.0, "functional_mismatch": -1.0,
     "budget_exceeded": -0.5, "collapse_detected": -0.3, "internal_error": 0.0,
 }
+
+
+def _is_cognitive_economy_active(v: VerificationResult, plugin_params: dict | None = None) -> bool:
+    if v.tool_steps > 0 or v.tool_cost > 0.0:
+        return True
+    if isinstance(v.metadata, dict) and v.metadata.get("agentic_session"):
+        return True
+    return bool(isinstance(plugin_params, dict) and plugin_params.get("cognitive_economy"))
 
 
 def blue_solo_reward(v: VerificationResult, plugin_params: dict | None = None) -> RewardBreakdown:
@@ -370,15 +616,51 @@ def red_solo_reward(v: VerificationResult, plugin_params: dict | None = None) ->
         if v.failure_category == "budget_exceeded":  # equivalent but not compressed -> mild penalty
             return RewardBreakdown(role="red", total_reward=-0.25, sla_passed=False, functional_score=1.0,
                                    budget_penalty=0.25, notes=[v.failure_detail[:300]],
-                                   components={"compression_ratio": v.compression_ratio or 0.0})
+                                   components={"compression_ratio": v.compression_ratio or 0.0,
+                                               "tool_steps": float(v.tool_steps), "tool_cost": float(v.tool_cost)})
         shaped = base + (0.5 * frac if v.failure_category == "functional_mismatch" else 0.0)
         return RewardBreakdown(role="red", total_reward=shaped, sla_passed=False, functional_score=frac,
                                anti_cheat_penalty=-base if v.failure_category == "anti_cheat" else 0.0,
                                notes=[f"SLA failed: {v.failure_category}: {v.failure_detail}"[:300]],
-                               components={"tests_pass_fraction": frac})
+                               components={"tests_pass_fraction": frac,
+                                           "tool_steps": float(v.tool_steps), "tool_cost": float(v.tool_cost)})
     assert v.orig_metrics and v.candidate_metrics
-    rec, comps = weighted_metric("red", MetricContext(v.orig_metrics, v.candidate_metrics, v.obf_baseline_metrics), plugin_params)
+    mc = MetricContext(
+        v.orig_metrics, v.candidate_metrics, v.obf_baseline_metrics,
+        tool_steps=v.tool_steps, tool_cost=v.tool_cost,
+    )
+    rec, comps = weighted_metric("red", mc, plugin_params)
     comps.update({"recovery": rec, "compression_ratio": v.compression_ratio or 0.0})
+
+    if _is_cognitive_economy_active(v, plugin_params):
+        cfg_rec = metric_cfg_compression(mc)
+        q_comp = 0.65 * rec + 0.35 * cfg_rec
+        e_tool = metric_tool_efficiency(mc)
+        eff_bonus = 0.15 * e_tool
+        # Correctness (0.60) + compression (0.25) strictly dominate tool efficiency (0.15)
+        total = 0.60 + 0.25 * q_comp + eff_bonus
+        comps.update({
+            "cfg_compression_ratio": cfg_rec,
+            "q_comp": q_comp,
+            "tool_efficiency": e_tool,
+            "efficiency_bonus": eff_bonus,
+            "tool_steps": float(v.tool_steps),
+            "tool_cost": float(v.tool_cost),
+        })
+        return RewardBreakdown(
+            role="red",
+            total_reward=total,
+            sla_passed=True,
+            functional_score=1.0,
+            complexity_score=q_comp,
+            efficiency_bonus=eff_bonus,
+            notes=[
+                f"recovery {q_comp:.2f}, compression {v.compression_ratio or 0:.2f}x, "
+                f"tool_steps={v.tool_steps}, tool_cost={v.tool_cost:.2f}, eff_bonus=+{eff_bonus:.3f}"
+            ],
+            components=comps,
+        )
+
     return RewardBreakdown(role="red", total_reward=0.2 + 0.8 * rec, sla_passed=True, functional_score=1.0,
                            complexity_score=rec, notes=[f"recovery {rec:.2f}, compression {v.compression_ratio or 0:.2f}x"],
                            components=comps)
@@ -393,6 +675,35 @@ def couple_episode(blue_v: VerificationResult, red_v: VerificationResult | None,
         return blue, None
     red = red_solo_reward(red_v, plugin_params)
     recovery = red.complexity_score if red.sla_passed else 0.0
+
+    if _is_cognitive_economy_active(red_v, plugin_params):
+        eff_cost = max(0.0, float(red_v.tool_cost))
+        anti_tool = 1.0 - math.exp(-0.35 * eff_cost)
+        # If Red passes SLA, adversarial score scales inversely with Red's recovery quality;
+        # if Red fails SLA, Blue gets full 1.0 adversarial score.
+        adversarial = (1.0 - (0.5 + 0.5 * recovery)) if red.sla_passed else 1.0
+        effort_bonus = 0.20 * anti_tool
+        total = 0.25 * blue.total_reward + 0.55 * adversarial + effort_bonus
+        blue = blue.model_copy(update={
+            "total_reward": total,
+            "adversarial_score": adversarial,
+            "efficiency_bonus": effort_bonus,
+            "components": {
+                **blue.components,
+                "solo_reward": blue.total_reward,
+                "red_recovery": recovery,
+                "anti_tool_strength": anti_tool,
+                "red_tool_steps": float(red_v.tool_steps),
+                "red_tool_cost": eff_cost,
+            },
+            "notes": blue.notes + [
+                f"red recovery {recovery:.2f} (red sla={red.sla_passed}), "
+                f"anti_tool={anti_tool:.2f} (steps={red_v.tool_steps}, cost={eff_cost:.2f})"
+            ],
+        })
+        red = red.model_copy(update={"adversarial_score": recovery})
+        return blue, red
+
     adversarial = 1.0 - recovery
     total = 0.4 * blue.total_reward + 0.6 * adversarial
     blue = blue.model_copy(update={
@@ -414,42 +725,106 @@ class Verifier:
         self.toolchain = toolchain or cc.get_toolchain()
         self.sandbox = sandbox or sb.get_sandbox()
 
+    def _resolve_toolchain(self, requested: str | None) -> cc.Toolchain:
+        if not requested or requested == self.toolchain.name:
+            return self.toolchain
+        return cc.get_toolchain(requested)
+
     # -- shared steps ------------------------------------------------------
-    def _prepare(self, task: TargetFunctionSpec, source: str, abi_header: str | None, role: str, stage: str,
-                 extra_flags: list[str]) -> tuple[VerificationResult, cc.CompileResult | None]:
-        res = VerificationResult(task_id=task.task_id, stage=stage, passed=False, sandbox_mode=self.sandbox.describe())
+    def _prepare(
+        self,
+        task: TargetFunctionSpec,
+        source: str,
+        abi_header: str | None,
+        role: str,
+        stage: str,
+        extra_flags: list[str],
+        *,
+        toolchain: cc.Toolchain | None = None,
+        pass_pipeline: PassPipelineSpec | None = None,
+        skip_source_anticheat: bool = False,
+        orig_rodata_bytes: int = 0,
+        obf_text_bytes: bytes = b"",
+    ) -> tuple[VerificationResult, cc.CompileResult | None]:
+        tc = toolchain or self.toolchain
+        res = VerificationResult(
+            task_id=task.task_id, stage=stage, passed=False,  # type: ignore[arg-type]
+            toolchain=tc.name, sandbox_mode=self.sandbox.describe(),
+        )
         if not source.strip():
             res.failure_category, res.failure_detail = "compile_error", "empty submission"
             return res, None
-        rep = static_anticheat(source, task.abi_header, self.toolchain, role)
-        res.anti_cheat = rep
-        if not rep.passed:
-            res.failure_category, res.failure_detail = "anti_cheat", "; ".join(rep.violations[:4])
-            return res, None
-        comp = self.toolchain.compile_shared(source, task.abi_header, extra_flags=extra_flags)
+
+        if skip_source_anticheat:
+            rep = AntiCheatReport(passed=True, violations=[], checked_rules=[])
+        else:
+            rep = static_anticheat(
+                source, task.abi_header, tc, role,
+                orig_rodata_bytes=orig_rodata_bytes,
+                obf_text_bytes=obf_text_bytes,
+            )
+            res.anti_cheat = rep
+            if not rep.passed:
+                res.failure_category, res.failure_detail = "anti_cheat", "; ".join(rep.violations[:4])
+                return res, None
+
+        comp = tc.compile_shared(source, task.abi_header, extra_flags=extra_flags, pass_pipeline=pass_pipeline)
         res.compiled = comp.ok
         res.compiler_stderr = comp.stderr[-2000:]
         if not comp.ok:
-            res.failure_category, res.failure_detail = comp.category, comp.stderr[-300:]
+            res.failure_category = comp.category  # type: ignore[assignment]
+            res.failure_detail = comp.stderr[-300:]
             return res, None
-        art = run_anticheat(AntiCheatContext(source, task.abi_header, self.toolchain, role, artifact=comp), ("artifact_imports",))
-        res.anti_cheat = AntiCheatReport(passed=art.passed, violations=art.violations,
-                                         checked_rules=rep.checked_rules + art.checked_rules)
+
+        art_checks: tuple[str, ...] = ("artifact_imports",)
+        if role == "red":
+            art_checks = ("artifact_imports", "rodata_bloat_guard")
+        art = run_anticheat(
+            AntiCheatContext(
+                source, task.abi_header, tc, role,
+                artifact=comp,
+                orig_rodata_bytes=orig_rodata_bytes,
+                obf_text_bytes=obf_text_bytes,
+            ),
+            art_checks,
+        )
+        res.anti_cheat = AntiCheatReport(
+            passed=art.passed,
+            violations=art.violations,
+            checked_rules=list(dict.fromkeys(rep.checked_rules + art.checked_rules)),
+        )
         if not art.passed:
             res.failure_category, res.failure_detail = "anti_cheat", "; ".join(art.violations[:3])
             comp.cleanup()
             return res, None
         return res, comp
 
-    def _orig_metrics(self, task: TargetFunctionSpec) -> StaticMetrics:
-        so = dh.orig_shared_object(task, self.toolchain)
-        return self.toolchain.static_metrics(task.ground_truth_c_code, so)
+    def _orig_metrics(self, task: TargetFunctionSpec, toolchain: cc.Toolchain | None = None) -> StaticMetrics:
+        tc = toolchain or self.toolchain
+        so = dh.orig_shared_object(task, tc)
+        return tc.static_metrics(task.ground_truth_c_code, so)
 
-    def _functional(self, res: VerificationResult, task: TargetFunctionSpec, comp: cc.CompileResult, source: str,
-                    extra_flags: list[str], enable_sanitizers: bool, timeout: float, measure_runtime: bool) -> dh.DiffOutcome:
-        out = dh.differential_test(task, comp.so_path, source, toolchain=self.toolchain, sandbox=self.sandbox,
-                                   timeout=timeout, enable_sanitizers=enable_sanitizers, measure_runtime=measure_runtime,
-                                   extra_flags=extra_flags)
+    def _functional(
+        self,
+        res: VerificationResult,
+        task: TargetFunctionSpec,
+        comp: cc.CompileResult,
+        source: str,
+        extra_flags: list[str],
+        enable_sanitizers: bool,
+        timeout: float,
+        measure_runtime: bool,
+        *,
+        toolchain: cc.Toolchain | None = None,
+        pass_pipeline: PassPipelineSpec | None = None,
+    ) -> dh.DiffOutcome:
+        tc = toolchain or self.toolchain
+        assert comp.so_path is not None
+        out = dh.differential_test(
+            task, comp.so_path, source, toolchain=tc, sandbox=self.sandbox,
+            timeout=timeout, enable_sanitizers=enable_sanitizers, measure_runtime=measure_runtime,
+            extra_flags=extra_flags, pass_pipeline=pass_pipeline,
+        )
         res.tests_passed, res.tests_total = out.tests_passed, out.tests_total
         res.first_mismatch = out.first_mismatch
         res.sanitizer_passed, res.sanitizer_stderr = out.sanitizer_passed, out.sanitizer_stderr
@@ -458,24 +833,52 @@ class Verifier:
             res.runtime_ratio = out.runtime_ms_candidate / max(out.runtime_ms_orig, 1e-9)
         res.functional_equivalence = out.passed or (out.tests_passed == out.tests_total and out.tests_total > 0)
         if not out.passed:
-            res.failure_category, res.failure_detail = out.failure_category, out.failure_detail
+            res.failure_category = out.failure_category  # type: ignore[assignment]
+            res.failure_detail = out.failure_detail
         return out
 
     # -- Blue ----------------------------------------------------------------
     def verify_obfuscation(self, req: VerifyObfuscationRequest) -> VerifyObfuscationResponse:
         t0 = time.perf_counter()
         task, sub = req.task, req.submission
-        res, comp = self._prepare(task, sub.c_code, sub.abi_header, "blue", "obfuscation", sub.compiler_flags)
+        pass_pipeline = sub.pass_pipeline
+
+        requested_tc = req.toolchain
+        if not requested_tc and pass_pipeline is not None:
+            requested_tc = pass_pipeline.toolchain or "x86_64_clang18_obfpass"
+        elif not requested_tc and sub.toolchain:
+            requested_tc = sub.toolchain
+        tc = self._resolve_toolchain(requested_tc)
+
+        if pass_pipeline is not None:
+            has_custom_c = bool(sub.c_code.strip())
+            source = sub.c_code if has_custom_c else task.ground_truth_c_code
+            skip_src_ac = not has_custom_c
+        else:
+            source = sub.c_code
+            skip_src_ac = False
+
+        res, comp = self._prepare(
+            task, source, sub.abi_header, "blue", "obfuscation", sub.compiler_flags,
+            toolchain=tc, pass_pipeline=pass_pipeline, skip_source_anticheat=skip_src_ac,
+        )
+        if pass_pipeline is not None:
+            res.metadata["obfuscation_level"] = 2
+            res.metadata["pass_pipeline_stage"] = pass_pipeline.pipeline_stage
         try:
-            if comp is not None:
-                res.orig_metrics = self._orig_metrics(task)
-                res.candidate_metrics = self.toolchain.static_metrics(sub.c_code, comp.so_path)
-                res.disassembly = self.toolchain.disassemble(comp.so_path)
+            if comp is not None and comp.so_path is not None:
+                if comp.pass_pipeline_str:
+                    res.metadata["pass_pipeline"] = comp.pass_pipeline_str
+                res.orig_metrics = self._orig_metrics(task, tc)
+                res.candidate_metrics = tc.static_metrics(source, comp.so_path)
+                res.disassembly = tc.disassemble(comp.so_path)
                 o, c = res.orig_metrics, res.candidate_metrics
                 res.size_ratio = c.text_bytes / max(1, o.text_bytes)
                 res.insn_ratio = c.instruction_count / max(1, o.instruction_count)
-                out = self._functional(res, task, comp, sub.c_code, sub.compiler_flags, req.enable_sanitizers,
-                                       req.timeout_sec, True)
+                out = self._functional(
+                    res, task, comp, source, sub.compiler_flags, req.enable_sanitizers,
+                    req.timeout_sec, True, toolchain=tc, pass_pipeline=pass_pipeline,
+                )
                 if out.passed:
                     self._blue_budget(res, sub)
         except (cc.ToolError, ValueError, AssertionError) as e:
@@ -490,13 +893,16 @@ class Verifier:
     def _blue_budget(res: VerificationResult, sub: ObfuscationSubmission) -> None:
         o, c = res.orig_metrics, res.candidate_metrics
         assert o and c and res.size_ratio is not None
+        max_size_ratio = sub.max_size_ratio
+        if sub.pass_pipeline is not None:
+            max_size_ratio = min(max_size_ratio, sub.pass_pipeline.max_text_ratio)
         if c.sha256 == o.sha256 or res.size_ratio < sub.min_obf_expansion_ratio:
             res.failure_category = "collapse_detected"
             res.failure_detail = (f"obfuscation collapsed under -O2: .text {c.text_bytes}B vs original {o.text_bytes}B "
                                   f"(ratio {res.size_ratio:.2f} < required {sub.min_obf_expansion_ratio})")
-        elif res.size_ratio > sub.max_size_ratio:
+        elif res.size_ratio > max_size_ratio:
             res.failure_category = "budget_exceeded"
-            res.failure_detail = f".text size ratio {res.size_ratio:.2f} > budget {sub.max_size_ratio}"
+            res.failure_detail = f".text size ratio {res.size_ratio:.2f} > budget {max_size_ratio}"
         elif res.runtime_ratio is not None and res.runtime_ratio > sub.max_runtime_ratio:
             res.failure_category = "budget_exceeded"
             res.failure_detail = f"runtime ratio {res.runtime_ratio:.2f} > budget {sub.max_runtime_ratio}"
@@ -504,21 +910,47 @@ class Verifier:
             res.passed, res.failure_category, res.failure_detail = True, "none", ""
 
     # -- Red -----------------------------------------------------------------
-    def verify_deobfuscation(self, req: VerifyDeobfuscationRequest) -> VerifyDeobfuscationResponse:
+    def verify_deobfuscation(
+        self,
+        req: VerifyDeobfuscationRequest,
+        *,
+        obf_text_bytes: bytes = b"",
+    ) -> VerifyDeobfuscationResponse:
         t0 = time.perf_counter()
         task, sub = req.task, req.submission
-        res, comp = self._prepare(task, sub.c_code, None, "red", "deobfuscation", [])
+        tc = self._resolve_toolchain(req.toolchain)
+        orig_metrics: StaticMetrics | None = None
+        orig_rodata = 0
+        try:
+            orig_metrics = self._orig_metrics(task, tc)
+            orig_rodata = orig_metrics.rodata_bytes
+        except (cc.ToolError, ValueError):
+            orig_rodata = task.orig_metrics.rodata_bytes if task.orig_metrics else 0
+
+        res, comp = self._prepare(
+            task, sub.c_code, None, "red", "deobfuscation", [],
+            toolchain=tc, orig_rodata_bytes=orig_rodata, obf_text_bytes=obf_text_bytes,
+        )
+        res.tool_steps = sub.tool_steps
+        res.tool_cost = sub.tool_cost
+        res.tool_trace = list(sub.tool_trace)
+        if sub.metadata.get("agentic_session"):
+            res.metadata["agentic_session"] = True
+
         obf = sub.obfuscated_metrics or (req.blue_verification.candidate_metrics if req.blue_verification else None)
         res.obf_baseline_metrics = obf
         try:
-            if comp is not None:
-                res.orig_metrics = self._orig_metrics(task)
-                res.candidate_metrics = self.toolchain.static_metrics(sub.c_code, comp.so_path)
-                res.disassembly = self.toolchain.disassemble(comp.so_path)
+            if comp is not None and comp.so_path is not None:
+                res.orig_metrics = orig_metrics or self._orig_metrics(task, tc)
+                res.candidate_metrics = tc.static_metrics(sub.c_code, comp.so_path)
+                res.disassembly = tc.disassemble(comp.so_path)
                 o, c = res.orig_metrics, res.candidate_metrics
                 res.size_ratio = c.text_bytes / max(1, o.text_bytes)
                 res.insn_ratio = c.instruction_count / max(1, o.instruction_count)
-                out = self._functional(res, task, comp, sub.c_code, [], req.enable_sanitizers, req.timeout_sec, False)
+                out = self._functional(
+                    res, task, comp, sub.c_code, [], req.enable_sanitizers, req.timeout_sec, False,
+                    toolchain=tc,
+                )
                 if out.passed:
                     ref = obf.text_bytes if obf else None
                     if ref:
@@ -545,9 +977,9 @@ class Verifier:
         return VerifyDeobfuscationResponse(verification=res, red_reward=red, blue_reward=blue_reward)
 
     def score_episode(self, req: ScoreEpisodeRequest) -> ScoreEpisodeResponse:
-        blue, red = couple_episode(req.blue_verification, req.red_verification)
+        blue, red = couple_episode(req.blue_verification, req.red_verification, req.plugin_params)
         if red is None and req.red_verification is not None:
-            red = red_solo_reward(req.red_verification)
+            red = red_solo_reward(req.red_verification, req.plugin_params)
         return ScoreEpisodeResponse(blue_reward=blue, red_reward=red)
 
 
@@ -563,5 +995,6 @@ def get_verifier() -> Verifier:
 
 __all__ = [
     "Verifier", "get_verifier", "static_anticheat", "blue_solo_reward", "red_solo_reward", "couple_episode",
-    "MIN_COMPRESSION_RATIO",
+    "MIN_COMPRESSION_RATIO", "check_rodata_bloat", "check_bytecode_smuggling",
+    "metric_cfg_compression", "metric_tool_efficiency", "metric_blue_anti_tool_strength",
 ]

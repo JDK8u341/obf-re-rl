@@ -1,0 +1,299 @@
+# Flagship Colab Pro+ G4 (NVIDIA RTX PRO 6000 Blackwell, 96GB GDDR7, sm_120, ~10-12 CU/hr) profile.
+#
+# Unrivaled single-GPU workhorse for 24B-36B Dense & Sparse MoE BF16 Split-LoRA GSPO:
+#   - 96 GB ECC GDDR7 (~95.5 GiB usable) + ~176 GB DDR5 host RAM (~55% the CU cost of H100).
+#   - Native BF16 + FP8 + FP4 Tensor Cores; deterministic 96 GB allocation (no A100 40/80GB lottery).
+#   - Automatic fallback_gpu_tier: A100_80GB if G4 returns HTTP 400/412/503 scarcity.
+#   - Keeps vLLM KV cache strictly in BF16 (kv_cache_dtype: auto) on sm_120 (avoids vllm#41651).
+#   - Enables MoE GSPO (sequence-level IS, eps_low=3e-4, eps_high=4e-4, frozen routers,
+#     aux_loss_coef=0.0, 512-tok chunked masked lm_head, DAPO zero-variance filtering, Dr.GRPO)
+#     plus declarative post-training architecture customization (`ARCH_MOD_REGISTRY`).
+
+profile_name: default_g4
+workflow: agentic_self_play
+backend: colab
+
+hardware:
+  name: colab_g4_96gb_blackwell
+  gpu_tier: G4
+  backend_kind: colab
+  vram_gb: 96.0
+  supports_bf16: true
+  supports_fp8: true
+  preferred_dtype: bfloat16
+  default_quantization: none
+  high_mem: true
+  fallback_gpu_tier: A100_80GB
+  estimated_cu_per_hour: 11.5
+  max_cu_budget: 60.0
+  max_batch_size: 16
+  max_context_tokens: 16384
+  recommended_param_range_b: [14.0, 36.0]
+  metadata:
+    architecture: Blackwell_sm120
+    notes: "96GB GDDR7 ECC; keep vLLM kv_cache_dtype=auto (BF16) to avoid sm_120 FP8 KV bug."
+
+blue_model:
+  model_id: Qwen/Qwen3-Coder-30B-A3B-Instruct
+  display_name: Qwen3-Coder-30B-A3B-Instruct
+  family: qwen3_coder_moe
+  params_b: 30.53
+  active_params_b: 3.3
+  architecture: moe
+  dtype: bfloat16
+  quantization: none
+  max_model_len: 16384
+  supports_thinking: false
+  prompt_strategy: qwen3_coder
+  trust_remote_code: false
+  extra_engine_args:
+    enable_prefix_caching: true
+    kv_cache_dtype: auto
+  arch_mods:
+    - name: special_tokens_resize
+      enabled: true
+      params:
+        init_strategy: mean
+        train_embeddings: true
+    - name: moe_shared_expert_adapter
+      enabled: false
+      params:
+        intermediate_size: 256
+        freeze_routers: true
+        freeze_ple: true
+
+red_model:
+  model_id: Qwen/Qwen3.6-35B-A3B
+  display_name: Qwen3.6-35B-A3B
+  family: qwen3_6_moe
+  params_b: 35.95
+  active_params_b: 3.0
+  architecture: moe
+  dtype: bfloat16
+  quantization: none
+  max_model_len: 16384
+  supports_thinking: true
+  thinking_mode: medium
+  thinking_budget_tokens: 3072
+  prompt_strategy: qwen3_coder
+  trust_remote_code: false
+  extra_engine_args:
+    language_model_only: true
+    enable_prefix_caching: true
+    kv_cache_dtype: auto
+  arch_mods:
+    - name: special_tokens_resize
+      enabled: true
+      params:
+        init_strategy: mean
+        train_embeddings: true
+    - name: moe_shared_expert_adapter
+      enabled: false
+      params:
+        intermediate_size: 256
+        freeze_routers: true
+        freeze_ple: true
+    - name: identity_block_expansion
+      enabled: false
+      params:
+        num_new_layers: 2
+        strategy: interleaved
+    - name: rope_yarn_scale
+      enabled: false
+      params:
+        scaling_type: yarn
+        factor: 2.0
+
+verifier:
+  base_url: http://127.0.0.1:8787
+  timeout_sec: 120.0
+  enable_sanitizers: true
+  verify_timeout_sec: 5.0
+  toolchain: x86_64_clang18_obfpass
+  sandbox_backend: seccomp_rlimit
+
+colab:
+  colab_bin: /home/antigravity/.local/bin/colab
+  worker_id: g4_main
+  fallback_gpu_tier: A100_80GB
+  execution_mode: managed
+  keep_session_alive: true
+  engine: vllm
+  trainer_engine: unsloth
+  min_balance_cu: 25.0
+  timeout_sec: 1800.0
+  gpu_memory_utilization: 0.88
+  install_packages:
+    - vllm
+    - transformers
+    - accelerate
+    - peft
+    - trl
+    - unsloth
+  session_prefix: obf-re-rl-g4
+  remote_work_dir: /content/obf_re_rl
+
+openai_compat:
+  base_url: http://127.0.0.1:8000/v1
+  api_key_env: OPENAI_API_KEY
+  timeout_sec: 180.0
+  max_retries: 3
+  retry_backoff_sec: 1.0
+  max_concurrency: 16
+
+generation:
+  temperature: 0.8
+  top_p: 0.95
+  max_tokens: 3072
+  seed: 42
+
+perturbation:
+  enabled: true
+  seed: 42
+  profile: heavy
+  max_edits: 8
+
+grpo:
+  enabled: true
+  trainer_backend: colab_grpo
+  algorithm: gspo
+  importance_sampling_level: sequence
+  eps_low: 0.0003
+  eps_high: 0.0004
+  freeze_routers: true
+  aux_loss_coef: 0.0
+  filter_zero_variance_groups: true
+  length_norm_mode: dr_grpo
+  chunk_size_tokens: 512
+  mask_tool_tokens: true
+  group_size: 4
+  kl_coef: 0.03
+  learning_rate: 4.0e-5
+  lora_rank: 16
+  lora_alpha: 32
+  checkpoint_dir: artifacts/checkpoints_g4
+  hall_of_fame_dir: artifacts/hall_of_fame_g4
+  hall_of_fame_every_steps: 5
+
+agentic:
+  max_steps: 6
+  probe_budget: 8
+  tool_timeout_sec: 5.0
+  session_ttl_sec: 300.0
+  blue_mode: pass_pipeline
+  prune_prior_thoughts: true
+  max_tool_output_chars: 4096
+  output_dir: artifacts/agentic_g4
+  default_pass_pipeline:
+    toolchain: x86_64_clang18_obfpass
+    pipeline_stage: optimizer_last
+    seed: 2026
+    max_text_ratio: 8.0
+    passes:
+      - name: mba_sub
+        enabled: true
+        params: {prob: 0.35, depth: 1, opaque_zero: 1}
+      - name: const_enc
+        enabled: true
+        params: {prob: 0.4, steps: 1}
+      - name: bcf
+        enabled: true
+        params: {prob: 0.2, junk: 3}
+      - name: cff
+        enabled: true
+        params: {prob: 1.0, min_blocks: 2, split_straight: 1}
+
+probe:
+  roles: [blue, red]
+  num_tasks: 8
+  samples_per_task: 2
+  fuzz_count: 64
+  output_dir: artifacts/probe_g4
+  candidates:
+    - model_id: Qwen/Qwen3-Coder-30B-A3B-Instruct
+      display_name: Qwen3-Coder-30B-A3B-Instruct
+      family: qwen3_coder_moe
+      params_b: 30.53
+      active_params_b: 3.3
+      architecture: moe
+      dtype: bfloat16
+      quantization: none
+      max_model_len: 16384
+      supports_thinking: false
+      prompt_strategy: qwen3_coder
+      extra_engine_args: {enable_prefix_caching: true, kv_cache_dtype: auto}
+    - model_id: AutoDecompiler/AutoDecompiler-30B-e2e
+      display_name: AutoDecompiler-30B-e2e
+      family: autodecompiler_moe
+      params_b: 30.53
+      active_params_b: 3.3
+      architecture: moe
+      dtype: bfloat16
+      quantization: none
+      max_model_len: 16384
+      supports_thinking: false
+      prompt_strategy: qwen3_coder
+      extra_engine_args: {enable_prefix_caching: true, kv_cache_dtype: auto}
+    - model_id: Qwen/Qwen3.6-35B-A3B
+      display_name: Qwen3.6-35B-A3B
+      family: qwen3_6_moe
+      params_b: 35.95
+      active_params_b: 3.0
+      architecture: moe
+      dtype: bfloat16
+      quantization: none
+      max_model_len: 16384
+      supports_thinking: true
+      thinking_mode: medium
+      thinking_budget_tokens: 3072
+      prompt_strategy: qwen3_coder
+      extra_engine_args: {language_model_only: true, enable_prefix_caching: true, kv_cache_dtype: auto}
+    - model_id: Qwen/Qwen3.8-27B
+      display_name: Qwen3.8-27B
+      family: qwen3_8
+      params_b: 27.78
+      architecture: hybrid
+      dtype: bfloat16
+      quantization: none
+      max_model_len: 16384
+      supports_thinking: true
+      thinking_mode: medium
+      thinking_budget_tokens: 3072
+      prompt_strategy: qwen3_coder
+      extra_engine_args: {language_model_only: true, enable_prefix_caching: true, kv_cache_dtype: auto}
+    - model_id: google/gemma-4-26B-A4B-it
+      display_name: Gemma-4-26B-A4B-it
+      family: gemma4_moe
+      params_b: 25.81
+      active_params_b: 3.8
+      architecture: moe
+      dtype: bfloat16
+      quantization: none
+      max_model_len: 16384
+      supports_thinking: true
+      thinking_mode: high
+      thinking_budget_tokens: 3072
+      prompt_strategy: gemma4
+      extra_engine_args: {enable_prefix_caching: true, kv_cache_dtype: auto}
+    - model_id: mistralai/Devstral-Small-2507
+      display_name: Devstral-Small-2507
+      family: mistral
+      params_b: 23.57
+      architecture: dense
+      dtype: bfloat16
+      quantization: none
+      max_model_len: 16384
+      supports_thinking: false
+      prompt_strategy: default
+      extra_engine_args: {enable_prefix_caching: true, kv_cache_dtype: auto}
+
+self_play:
+  num_steps: 10
+  tasks_per_step: 4
+  group_size: 4
+  fuzz_count: 64
+  max_size_ratio: 8.0
+  max_runtime_ratio: 10.0
+  min_obf_expansion_ratio: 1.25
+  train_red_on_orig_if_blue_fails: true
+  output_dir: artifacts/self_play_g4

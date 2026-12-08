@@ -1,16 +1,34 @@
-"""Cloud inference and decoupled RL trainer backends for ``obf_re_rl``.
+"""Cloud inference, decoupled RL trainer backends, and post-training arch mods.
 
-Importing this package registers the built-in inference and RL trainer plugins:
+Importing this package registers the built-in plugins:
     - Inference backends (``INFERENCE_BACKEND_REGISTRY``): ``colab``,
       ``openai_compat``, ``mock``
     - Trainer backends (``TRAINER_BACKEND_REGISTRY``): ``colab_grpo``,
       ``noop``, ``mock``
+    - Architecture modification plugins (``ARCH_MOD_REGISTRY``):
+      ``special_tokens_resize``, ``identity_block_expansion``,
+      ``moe_shared_expert_adapter``, ``rope_yarn_scale``
 """
 
 from __future__ import annotations
 
 from typing import Any
 
+from obf_re_rl.cloud.arch_mods import (
+    DEFAULT_RE_SPECIAL_TOKENS,
+    MANIFEST_FILENAME,
+    ArchModManifest,
+    ArchModPlugin,
+    IdentityBlockExpansionPlugin,
+    MoESharedExpertAdapterPlugin,
+    RoPEYaRNScalePlugin,
+    SpecialTokensResizePlugin,
+    apply_arch_mods,
+    freeze_moe_routers,
+    freeze_ple_and_vision,
+    load_arch_mod_manifest,
+    save_arch_mod_manifest,
+)
 from obf_re_rl.cloud.base import (
     CloudBackendError,
     ColabCLIError,
@@ -30,10 +48,18 @@ from obf_re_rl.cloud.colab_backend import (
     ColabInferenceBackend,
     ColabSession,
     ColabUsageInfo,
+    ConcurrentSweepResult,
+    ConcurrentWorkerResult,
+    ConcurrentWorkerSpec,
+    GlobalCUBudgetGuard,
     extract_framed_jsonl,
+    is_concurrency_limit_error,
+    is_gpu_unavailable_error,
+    isolated_worker_config_path,
     parse_colab_usage,
     resolve_colab_gpu_flag,
     resolve_safe_dtype,
+    run_concurrent_probe_sweep,
 )
 from obf_re_rl.cloud.mock_backend import MockInferenceBackend, MockRLTrainer
 from obf_re_rl.cloud.openai_compat import OpenAICompatBackend
@@ -62,8 +88,12 @@ def create_trainer_backend(kind: str, **kwargs: Any) -> RLTrainerBackend:
 
 __all__ = [
     "DEFAULT_COLAB_BIN",
+    "DEFAULT_RE_SPECIAL_TOKENS",
     "GPU_TIER_TO_CLI_FLAG",
+    "MANIFEST_FILENAME",
     "VALID_COLAB_GPU_FLAGS",
+    "ArchModManifest",
+    "ArchModPlugin",
     "CloudBackendError",
     "ColabBudgetGuard",
     "ColabCLI",
@@ -73,17 +103,34 @@ __all__ = [
     "ColabSession",
     "ColabUsageInfo",
     "ComputeUnitBudgetError",
+    "ConcurrentSweepResult",
+    "ConcurrentWorkerResult",
+    "ConcurrentWorkerSpec",
+    "GlobalCUBudgetGuard",
+    "IdentityBlockExpansionPlugin",
     "InferenceBackend",
+    "MoESharedExpertAdapterPlugin",
     "MockInferenceBackend",
     "MockRLTrainer",
     "NoopRLTrainer",
     "OpenAICompatBackend",
     "RLTrainerBackend",
+    "RoPEYaRNScalePlugin",
+    "SpecialTokensResizePlugin",
+    "apply_arch_mods",
     "create_inference_backend",
     "create_trainer_backend",
     "extract_framed_jsonl",
+    "freeze_moe_routers",
+    "freeze_ple_and_vision",
+    "is_concurrency_limit_error",
+    "is_gpu_unavailable_error",
+    "isolated_worker_config_path",
+    "load_arch_mod_manifest",
     "parse_colab_usage",
     "resolve_colab_gpu_flag",
     "resolve_safe_dtype",
+    "run_concurrent_probe_sweep",
+    "save_arch_mod_manifest",
     "split_reasoning_and_content",
 ]

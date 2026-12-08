@@ -45,6 +45,10 @@ verifier = [
   "uvicorn>=0.30",
   "pydantic>=2.7,<3.0",
   "pyyaml>=6.0",
+  "capstone>=5.0",
+  "unicorn>=2.0",
+  "z3-solver>=4.12",
+  "r2pipe>=1.8",
 ]
 cloud = [
   "httpx>=0.27",

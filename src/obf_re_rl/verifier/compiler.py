@@ -19,8 +19,9 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from ..protocol import StaticMetrics
-from ..registry import TOOLCHAIN_REGISTRY
+from ..protocol import PassPipelineSpec, StaticMetrics
+from ..registry import OBF_PASS_REGISTRY, TOOLCHAIN_REGISTRY
+from . import llvm_passes
 
 MAX_SOURCE_BYTES = 256 * 1024
 DEFAULT_COMPILE_TIMEOUT = 30.0
@@ -140,8 +141,11 @@ def _limit_child(mem_mb: int, cpu_sec: int):
 def run_tool(
     cmd: list[str], *, cwd: Path | None = None, timeout: float = DEFAULT_COMPILE_TIMEOUT,
     mem_mb: int = 3072, input_text: str | None = None,
+    extra_env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "LC_ALL": "C", "TMPDIR": str(cwd or tempfile.gettempdir())}
+    if extra_env:
+        env.update(extra_env)
     # ASan-built runtimes reserve huge virtual ranges, so only cap address space for plain tools.
     try:
         return subprocess.run(
@@ -168,6 +172,8 @@ class CompileResult:
     undefined_symbols: list[str] = field(default_factory=list)
     dynamic_tags: list[str] = field(default_factory=list)
     needed_libs: list[str] = field(default_factory=list)
+    rodata_bytes: int = 0
+    pass_pipeline_str: str = ""
 
     def cleanup(self) -> None:
         """Remove the build directory (always call once the .so is no longer needed)."""
@@ -192,7 +198,8 @@ class Toolchain(ABC):
     @abstractmethod
     def compile_shared(self, source: str, abi_header: str, *, sanitize: bool = False,
                        extra_flags: list[str] | None = None, workdir: Path | None = None,
-                       timeout: float = DEFAULT_COMPILE_TIMEOUT) -> CompileResult: ...
+                       timeout: float = DEFAULT_COMPILE_TIMEOUT,
+                       pass_pipeline: PassPipelineSpec | None = None) -> CompileResult: ...
 
     @abstractmethod
     def preprocess(self, source: str, abi_header: str, timeout: float = 15.0) -> tuple[bool, str, str]:
@@ -203,6 +210,12 @@ class Toolchain(ABC):
 
     @abstractmethod
     def static_metrics(self, source: str, so_path: Path) -> StaticMetrics: ...
+
+    def rodata_size(self, so_path: Path) -> int:
+        return 0
+
+    def section_bytes(self, so_path: Path, section_name: str = ".text") -> bytes:
+        return b""
 
     def version_info(self) -> dict[str, str]:
         return {}
@@ -301,7 +314,7 @@ def clean_disassembly(raw: str) -> tuple[str, int, int]:
     out: list[str] = []
     leaders = {first}
     after_branch = False
-    for idx, (addr, text) in enumerate(insns):
+    for _idx, (addr, text) in enumerate(insns):
         if addr == first:
             out.append("target_fn:")
         elif call_targets.get(addr):
@@ -377,41 +390,61 @@ class X86_64Clang(Toolchain):  # noqa: N801
 
     def compile_shared(self, source: str, abi_header: str, *, sanitize: bool = False,
                        extra_flags: list[str] | None = None, workdir: Path | None = None,
-                       timeout: float = DEFAULT_COMPILE_TIMEOUT) -> CompileResult:
+                       timeout: float = DEFAULT_COMPILE_TIMEOUT,
+                       pass_pipeline: PassPipelineSpec | None = None) -> CompileResult:
         """Compile; on success the caller owns ``result.build_dir`` and must call ``result.cleanup()``."""
         own_dir = workdir is None
         res = self._compile_shared(source, abi_header, sanitize=sanitize, extra_flags=extra_flags,
-                                   workdir=workdir, timeout=timeout)
+                                   workdir=workdir, timeout=timeout, pass_pipeline=pass_pipeline)
         if not res.ok and own_dir:
             res.cleanup()
         return res
 
     def _compile_shared(self, source: str, abi_header: str, *, sanitize: bool = False,
                         extra_flags: list[str] | None = None, workdir: Path | None = None,
-                        timeout: float = DEFAULT_COMPILE_TIMEOUT) -> CompileResult:
+                        timeout: float = DEFAULT_COMPILE_TIMEOUT,
+                        pass_pipeline: PassPipelineSpec | None = None) -> CompileResult:
         t0 = time.perf_counter()
         if len(source.encode("utf-8", "replace")) > MAX_SOURCE_BYTES:
             return CompileResult(False, stderr=f"source exceeds {MAX_SOURCE_BYTES} bytes", category="compile_error")
         for f in extra_flags or []:
             if f not in ALLOWED_EXTRA_FLAGS:
                 return CompileResult(False, stderr=f"compiler flag not allowed: {f}", category="anti_cheat")
+
+        pass_env: dict[str, str] | None = None
+        pass_flags: list[str] = []
+        pipeline_str = ""
+        if pass_pipeline is not None:
+            try:
+                pipeline_str, pass_env = llvm_passes.serialize_pass_pipeline(pass_pipeline)
+            except ValueError as e:
+                return CompileResult(False, stderr=str(e), category="compile_error")
+            plugin_path = llvm_passes.find_pass_plugin(auto_build=True)
+            if plugin_path is None:
+                return CompileResult(
+                    False,
+                    stderr="LLVM-18 obfuscation pass plugin (libObfPass.so) is unavailable",
+                    category="internal_error",
+                )
+            pass_flags = [f"-fpass-plugin={plugin_path}"]
+
         d = Path(workdir) if workdir else Path(tempfile.mkdtemp(prefix="build_"))
         d.mkdir(parents=True, exist_ok=True)
         self._write_inputs(d, source, abi_header)
         out = d / ("cand_san.so" if sanitize else "cand.so")
-        flags = (SAN_FLAGS if sanitize else BASE_FLAGS) + list(extra_flags or [])
+        flags = (SAN_FLAGS if sanitize else BASE_FLAGS) + pass_flags + list(extra_flags or [])
         cmd = [self.clang, *flags, "-I", str(d), "-o", str(out), str(d / "cand.c"), *LINK_FLAGS,
                f"-Wl,--version-script={d / 'exports.map'}"]
         if self.use_lld:
             cmd += ["-fuse-ld=lld", "-Wl,--undefined-version"]
         try:
-            p = run_tool(cmd, cwd=d, timeout=timeout, mem_mb=4096 if sanitize else 3072)
+            p = run_tool(cmd, cwd=d, timeout=timeout, mem_mb=4096 if sanitize else 3072, extra_env=pass_env)
         except ToolError as e:
             return CompileResult(False, stderr=str(e), category="compile_error", build_dir=d)
         if p.returncode != 0 or not out.exists():
             cat = "link_error" if "ld:" in p.stderr or "undefined reference" in p.stderr or "linker command" in p.stderr else "compile_error"
             return CompileResult(False, stderr=p.stderr[-4000:], category=cat, build_dir=d)
-        res = CompileResult(True, so_path=out, stderr=p.stderr[-1000:], build_dir=d)
+        res = CompileResult(True, so_path=out, stderr=p.stderr[-1000:], build_dir=d, pass_pipeline_str=pipeline_str)
         info = self.inspect(out)
         res.undefined_symbols, res.dynamic_tags, res.needed_libs = info["undefined"], info["tags"], info["needed"]
         if "target_fn" not in info["defined"]:
@@ -422,6 +455,7 @@ class X86_64Clang(Toolchain):  # noqa: N801
             sp = run_tool([self.strip_bin, "--strip-all", "--keep-symbol=target_fn", str(out)], cwd=d, timeout=20)
             if sp.returncode != 0:
                 res.ok, res.category, res.stderr = False, "internal_error", f"strip failed: {sp.stderr[-500:]}"
+        res.rodata_bytes = self.rodata_size(out)
         res.elapsed_ms = (time.perf_counter() - t0) * 1000
         return res
 
@@ -451,6 +485,28 @@ class X86_64Clang(Toolchain):  # noqa: N801
                 return int(parts[2], 16)
         return 0
 
+    def rodata_size(self, so: Path) -> int:
+        out = run_tool([self.objdump, "-h", str(so)], timeout=15).stdout
+        total = 0
+        for ln in out.splitlines():
+            parts = ln.split()
+            if len(parts) >= 3 and (parts[1] == ".rodata" or parts[1].startswith(".rodata.")):
+                total += int(parts[2], 16)
+        return total
+
+    def section_bytes(self, so: Path, section_name: str = ".text") -> bytes:
+        out = run_tool([self.objdump, "-h", str(so)], timeout=15).stdout
+        raw = so.read_bytes()
+        chunks: list[bytes] = []
+        for ln in out.splitlines():
+            parts = ln.split()
+            if len(parts) >= 6 and (parts[1] == section_name or parts[1].startswith(section_name + ".")):
+                size = int(parts[2], 16)
+                file_off = int(parts[5], 16)
+                if size > 0 and file_off + size <= len(raw):
+                    chunks.append(raw[file_off : file_off + size])
+        return b"".join(chunks)
+
     def disassemble_raw(self, so: Path) -> str:
         p = run_tool([self.objdump, "-d", "-M", "intel", "--no-show-raw-insn", "-j", ".text", str(so)], timeout=30)
         return p.stdout
@@ -464,13 +520,34 @@ class X86_64Clang(Toolchain):  # noqa: N801
         # text section bytes + digest of just the .text contents for identity checks
         sha = hashlib.sha256(text.encode()).hexdigest()
         return StaticMetrics(
-            text_bytes=self.text_size(so_path), instruction_count=n_insn, basic_block_count=n_bb,
-            source_lines=lines, source_tokens=tokens, cyclomatic_complexity=cyc, sha256=sha,
+            text_bytes=self.text_size(so_path),
+            rodata_bytes=self.rodata_size(so_path),
+            instruction_count=n_insn,
+            basic_block_count=n_bb,
+            source_lines=lines,
+            source_tokens=tokens,
+            cyclomatic_complexity=cyc,
+            sha256=sha,
         )
 
     def version_info(self) -> dict[str, str]:
         return {"clang": tool_version([self.clang, "--version"]), "objdump": tool_version([self.objdump, "--version"])}
 
 
+@TOOLCHAIN_REGISTRY.register("x86_64_clang18_obfpass", overwrite=True)
+class X86_64Clang18ObfPass(X86_64Clang):  # noqa: N801
+    """Clang-18 toolchain augmented with the Blue Level-2 LLVM-18 obfuscation pass plugin."""
+
+    name = "x86_64_clang18_obfpass"
+
+    def version_info(self) -> dict[str, str]:
+        info = super().version_info()
+        plugin = llvm_passes.find_pass_plugin(auto_build=False)
+        info["llvm_obf_pass"] = str(plugin) if plugin is not None else "unavailable"
+        info["obf_passes"] = ",".join(OBF_PASS_REGISTRY.list_names())
+        return info
+
+
 def get_toolchain(name: str = "x86_64_clang") -> Toolchain:
-    return TOOLCHAIN_REGISTRY.create(name)
+    tc: Toolchain = TOOLCHAIN_REGISTRY.create(name)
+    return tc

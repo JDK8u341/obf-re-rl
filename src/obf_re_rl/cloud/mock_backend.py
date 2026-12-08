@@ -1,13 +1,17 @@
 """Deterministic 0-CU local mock backends for end-to-end testing against Docker verifier.
 
 Supports:
-    - ``MockInferenceBackend``: generates valid, compiler-resistant obfuscated C
-      (for Blue, surviving ``clang -O2`` without collapsing or triggering
-      anti-cheat) and clean C reconstructions or compilable ABI stubs (for Red),
-      plus configurable failure modes (``passthrough``, ``cheat_asm``,
-      ``syntax_error``) and exact ``canned_responses`` for unit tests.
-    - ``MockRLTrainer``: deterministic GRPO group-advantage computation and local
-      adapter checkpoint marker writing with 0 CU spend.
+    - ``MockInferenceBackend``:
+      * ``smart_c``: compiler-resistant obfuscated C (Blue) and clean C stubs or
+        reference solutions (Red).
+      * ``agentic``: emits valid Blue Level-2 ``PassPipelineSpec`` JSON
+        (``mba_sub`` + ``const_enc`` + ``bcf`` + ``cff``) AND multi-turn Red
+        tool calls (``inspect_binary`` -> ``run_python_analysis`` with ``z3`` +
+        ``capstone`` -> ``submit_final_c``) so 0-CU E2E tests exercise the REAL
+        LLVM-18 pass plugin & offline Docker RE tool sandbox!
+      * ``passthrough``, ``cheat_asm``, ``syntax_error``, and ``canned_responses``.
+    - ``MockRLTrainer``: deterministic GRPO/GSPO/DAPO group-advantage computation,
+      ``arch_mods_manifest.json`` persistence, and adapter checkpoint markers at 0 CU.
 """
 
 from __future__ import annotations
@@ -18,9 +22,14 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Literal
 
+from obf_re_rl.cloud.arch_mods import save_arch_mod_manifest
 from obf_re_rl.cloud.base import InferenceBackend, RLTrainerBackend
-from obf_re_rl.cloud.remote_worker.grpo_step import compute_group_advantages
+from obf_re_rl.cloud.remote_worker.grpo_step import (
+    compute_group_advantages,
+    filter_zero_variance_groups,
+)
 from obf_re_rl.protocol import (
+    ArchModReport,
     InferenceRequest,
     InferenceResponse,
     RolloutBatch,
@@ -28,13 +37,24 @@ from obf_re_rl.protocol import (
 )
 from obf_re_rl.registry import INFERENCE_BACKEND_REGISTRY, TRAINER_BACKEND_REGISTRY
 
-MockStrategy = Literal["smart_c", "passthrough", "cheat_asm", "syntax_error"]
+MockStrategy = Literal["smart_c", "passthrough", "cheat_asm", "syntax_error", "agentic"]
 
 _CODE_BLOCK_RE = re.compile(r"```(?:c|cpp|h)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
 _EXPORT_SYMBOL_RE = re.compile(r"Exported symbol:\s*`?([A-Za-z_][A-Za-z0-9_]*)`?", re.IGNORECASE)
 _FN_PROTO_RE = re.compile(
     r"^\s*(?:extern\s+)?([A-Za-z_][A-Za-z0-9_\s\*]*?[\s\*])\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(([^;{}]*)\)\s*;",
     re.MULTILINE,
+)
+
+_MOCK_Z3_CAPSTONE_SCRIPT = (
+    "import os, z3, capstone\n"
+    "x = z3.BitVec('x', 32)\n"
+    "y = z3.BitVec('y', 32)\n"
+    "s = z3.Solver()\n"
+    "s.add(((x ^ y) + 2 * (x & y)) != (x + y))\n"
+    "print('z3_mba_identity_verified:', s.check() == z3.unsat)\n"
+    "cs = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)\n"
+    "print('capstone_ready:', cs is not None, 'libobf_exists:', os.path.exists('libobf.so'))\n"
 )
 
 
@@ -85,7 +105,6 @@ def _obfuscate_c_safely(c_code: str, symbol: str, variant: int = 0) -> str:
         "    }\n"
     )
 
-    # Locate the target symbol's function definition opening '{'.
     fn_pattern = re.compile(
         rf"\b{re.escape(symbol)}\s*\([^;{{}}]*\)\s*\{{",
         re.DOTALL,
@@ -95,7 +114,6 @@ def _obfuscate_c_safely(c_code: str, symbol: str, variant: int = 0) -> str:
         insert_pos = match.end()
         return c_code[:insert_pos] + opaque_block + c_code[insert_pos:]
 
-    # Fallback: locate the first function-like '){' in source.
     fallback = re.search(r"\)\s*\{", c_code)
     if fallback:
         insert_pos = fallback.end()
@@ -125,6 +143,47 @@ def _synthesize_abi_stub(abi_header: str, symbol: str) -> str:
         "    return 0;\n"
         "}\n"
     )
+
+
+def _synthesize_mock_pass_pipeline(variant: int = 0) -> str:
+    """Emit a deterministic Blue Level-2 LLVM-18 PassPipelineSpec JSON calibrated within budgets."""
+    seed = 1337 + variant * 17
+    pipelines = [
+        {
+            "toolchain": "x86_64_clang18_obfpass",
+            "pipeline_stage": "optimizer_last",
+            "seed": seed,
+            "max_text_ratio": 8.0,
+            "passes": [
+                {"name": "mba_sub", "enabled": True, "params": {"prob": 0.5, "depth": 1, "opaque_zero": 1, "seed": seed}},
+                {"name": "const_enc", "enabled": True, "params": {"prob": 0.6, "steps": 1, "seed": seed + 1}},
+            ],
+        },
+        {
+            "toolchain": "x86_64_clang18_obfpass",
+            "pipeline_stage": "optimizer_last",
+            "seed": seed,
+            "max_text_ratio": 8.0,
+            "passes": [
+                {"name": "mba_sub", "enabled": True, "params": {"prob": 0.35, "depth": 1, "opaque_zero": 1, "seed": seed}},
+                {"name": "const_enc", "enabled": True, "params": {"prob": 0.4, "steps": 1, "seed": seed + 1}},
+                {"name": "bcf", "enabled": True, "params": {"prob": 0.2, "junk": 3, "seed": seed + 2}},
+                {"name": "cff", "enabled": True, "params": {"prob": 1.0, "min_blocks": 2, "split_straight": 1, "seed": seed + 3}},
+            ],
+        },
+    ]
+    spec = pipelines[variant % len(pipelines)]
+    return f"<obf_pipeline>\n{json.dumps(spec, indent=2)}\n</obf_pipeline>"
+
+
+def _count_tool_responses(messages: list[dict[str, str]]) -> int:
+    count = 0
+    for msg in messages:
+        role = str(msg.get("role", "")).lower()
+        content = str(msg.get("content", ""))
+        if role == "tool" or "<tool_response" in content.lower():
+            count += 1
+    return count
 
 
 @INFERENCE_BACKEND_REGISTRY.register("mock")
@@ -183,6 +242,17 @@ class MockInferenceBackend(InferenceBackend):
         )
 
         if request.role == "blue":
+            wants_pipeline = (
+                self.strategy == "agentic"
+                and (
+                    request.metadata.get("blue_mode") == "pass_pipeline"
+                    or "<obf_pipeline>" in prompt_text
+                    or "mba_sub" in prompt_text
+                )
+            )
+            if wants_pipeline:
+                return trace, _synthesize_mock_pass_pipeline(variant=sample_idx)
+
             source_c = str(request.metadata.get("source_c_code") or (blocks[-1] if blocks else ""))
             if not source_c:
                 source_c = f"int {symbol}(int x) {{ return x + 1; }}"
@@ -191,7 +261,39 @@ class MockInferenceBackend(InferenceBackend):
             obfuscated = _obfuscate_c_safely(source_c, symbol=symbol, variant=sample_idx)
             return trace, f"```c\n{obfuscated}\n```"
 
-        # Red role (deobfuscation): use explicit test reference solution if provided,
+        # Agentic multi-turn Red mode: inspect_binary -> run_python_analysis (z3+capstone) -> submit_final_c
+        is_agentic_red = self.strategy == "agentic" and (
+            bool(request.metadata.get("agentic"))
+            or "inspect_binary" in prompt_text
+            or "submit_final_c" in prompt_text
+        )
+        if is_agentic_red:
+            turn_idx = _count_tool_responses(request.messages)
+            if turn_idx == 0:
+                call = {
+                    "name": "inspect_binary",
+                    "arguments": {"mode": "disasm", "max_lines": 120},
+                }
+                return trace, f"<tool_call>{json.dumps(call)}</tool_call>"
+            if turn_idx == 1:
+                call = {
+                    "name": "run_python_analysis",
+                    "arguments": {"script": _MOCK_Z3_CAPSTONE_SCRIPT},
+                }
+                return trace, f"<tool_call>{json.dumps(call)}</tool_call>"
+
+            if request.task_id in self.reference_solutions:
+                final_c = self.reference_solutions[request.task_id].strip()
+            else:
+                abi_header = str(request.metadata.get("abi_header") or (blocks[0] if blocks else ""))
+                final_c = _synthesize_abi_stub(abi_header, symbol=symbol).strip()
+            call = {
+                "name": "submit_final_c",
+                "arguments": {"c_code": final_c},
+            }
+            return trace, f"<tool_call>{json.dumps(call)}</tool_call>"
+
+        # Single-turn Red role: use explicit test reference solution if provided,
         # otherwise emit a clean compilable C stub matching the ABI header from prompt.
         if request.task_id in self.reference_solutions:
             return trace, f"```c\n{self.reference_solutions[request.task_id].strip()}\n```"
@@ -250,7 +352,7 @@ class MockInferenceBackend(InferenceBackend):
 
 @TRAINER_BACKEND_REGISTRY.register("mock")
 class MockRLTrainer(RLTrainerBackend):
-    """Deterministic 0-CU RL trainer that exercises GRPO advantage math & checkpoints."""
+    """Deterministic 0-CU RL trainer exercising GRPO/GSPO/DAPO math & checkpoints."""
 
     trainer_kind: str = "mock"
 
@@ -261,13 +363,34 @@ class MockRLTrainer(RLTrainerBackend):
     def train_step(self, batch: RolloutBatch) -> TrainStepResult:
         self.recorded_batches.append(batch)
         sample_dicts = [s.model_dump() for s in batch.samples]
-        advantages = compute_group_advantages(sample_dicts)
+        scale_by_std = batch.algorithm != "dr_grpo" and batch.length_norm_mode != "dr_grpo"
+        advantages = compute_group_advantages(sample_dicts, scale_by_std=scale_by_std)
+
+        dropped_zero_var = 0
+        kept_advs = advantages
+        if batch.filter_zero_variance_groups or batch.algorithm == "dapo":
+            _kept_s, kept_advs, dropped_zero_var = filter_zero_variance_groups(
+                sample_dicts, advantages
+            )
+
         mean_reward = (
             sum(s.reward for s in batch.samples) / len(batch.samples) if batch.samples else 0.0
         )
         mean_abs_adv = (
-            sum(abs(a) for a in advantages) / len(advantages) if advantages else 0.0
+            sum(abs(a) for a in kept_advs) / len(kept_advs) if kept_advs else 0.0
         )
+
+        arch_reports = [
+            ArchModReport(
+                name=spec.name,
+                applied=spec.enabled,
+                added_params=0,
+                trainable_params=0,
+                identity_verified=spec.enabled,
+                details={"mock": True, "params": dict(spec.params)},
+            )
+            for spec in batch.model.arch_mods
+        ]
 
         ckpt_dir: Path | None = None
         if batch.output_checkpoint_dir:
@@ -284,6 +407,12 @@ class MockRLTrainer(RLTrainerBackend):
                         "mock": True,
                         "role": batch.role,
                         "step": batch.step,
+                        "algorithm": batch.algorithm,
+                        "importance_sampling_level": batch.importance_sampling_level,
+                        "eps_low": batch.eps_low,
+                        "eps_high": batch.eps_high,
+                        "freeze_routers": batch.freeze_routers,
+                        "aux_loss_coef": batch.aux_loss_coef,
                         "base_model_name_or_path": batch.model.model_id,
                         "r": batch.lora_rank,
                         "lora_alpha": batch.lora_alpha,
@@ -294,6 +423,8 @@ class MockRLTrainer(RLTrainerBackend):
                 + "\n",
                 encoding="utf-8",
             )
+            if batch.model.arch_mods:
+                save_arch_mod_manifest(ckpt_dir, batch.model.arch_mods, arch_reports)
             ckpt_str = str(ckpt_dir)
 
         return TrainStepResult(
@@ -301,6 +432,12 @@ class MockRLTrainer(RLTrainerBackend):
             step=batch.step,
             role=batch.role,
             trainer_backend=self.trainer_kind,
+            algorithm=batch.algorithm,
+            importance_sampling_level=batch.importance_sampling_level,
+            eps_low=batch.eps_low,
+            eps_high=batch.eps_high,
+            freeze_routers=batch.freeze_routers,
+            aux_loss_coef=batch.aux_loss_coef,
             loss=round(max(0.0, 0.25 - 0.05 * mean_reward), 6),
             kl_divergence=round(0.01 * mean_abs_adv, 6),
             mean_reward=round(mean_reward, 6),
@@ -308,8 +445,10 @@ class MockRLTrainer(RLTrainerBackend):
             peak_vram_gb=0.0,
             wall_time_sec=0.01,
             estimated_cu_used=0.0,
+            arch_mod_reports=arch_reports,
             metrics={
-                "num_samples": float(len(batch.samples)),
+                "num_samples": float(len(kept_advs)),
+                "dropped_zero_variance_samples": float(dropped_zero_var),
                 "mean_abs_advantage": round(mean_abs_adv, 6),
                 "mock": 1.0,
             },

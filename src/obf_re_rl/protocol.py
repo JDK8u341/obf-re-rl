@@ -15,10 +15,10 @@ Extensibility:
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 # ---------------------------------------------------------------------------
 # Common type aliases
@@ -30,6 +30,7 @@ BackendKind = Literal["colab", "openai_compat", "mock"]
 GPUTier = Literal[
     "T4",
     "L4",
+    "G4",
     "A100",
     "A100_80GB",
     "H100",
@@ -38,7 +39,20 @@ GPUTier = Literal[
     "EXTERNAL_API",
 ]
 PrecisionDType = Literal["float16", "bfloat16", "float32", "auto"]
-QuantizationMode = Literal["none", "fp16", "bf16", "int8", "nf4", "fp4", "awq", "gptq"]
+QuantizationMode = Literal[
+    "none", "fp16", "bf16", "fp8", "int8", "nf4", "fp4", "mxfp4", "awq", "gptq"
+]
+RLAlgorithm = Literal["grpo", "gspo", "dapo", "dr_grpo", "sapo", "sft", "dpo"]
+SUPPORTED_RL_ALGORITHMS: tuple[str, ...] = (
+    "grpo",
+    "gspo",
+    "dapo",
+    "dr_grpo",
+    "sapo",
+    "sft",
+    "dpo",
+)
+ImportanceSamplingLevel = Literal["token", "sequence"]
 FailureCategory = Literal[
     "none",
     "anti_cheat",
@@ -84,6 +98,7 @@ class StaticMetrics(ProtocolModel):
     """Compiled binary (.text / disassembly) and C source complexity metrics."""
 
     text_bytes: int = Field(default=0, ge=0)
+    rodata_bytes: int = Field(default=0, ge=0)
     instruction_count: int = Field(default=0, ge=0)
     basic_block_count: int = Field(default=0, ge=0)
     source_lines: int = Field(default=0, ge=0)
@@ -172,13 +187,33 @@ class TargetFunctionSpec(ProtocolModel):
 # ---------------------------------------------------------------------------
 
 
+class ObfPassStep(ProtocolModel):
+    """Single LLVM/IR obfuscation pass invocation in a Level-2 Blue pass pipeline."""
+
+    name: str
+    enabled: bool = True
+    params: dict[str, Any] = Field(default_factory=dict)
+
+
+class PassPipelineSpec(ProtocolModel):
+    """Structured Level-2 Blue obfuscation pass-pipeline specification."""
+
+    passes: list[ObfPassStep] = Field(default_factory=list)
+    seed: int = 0
+    max_text_ratio: float = Field(default=8.0, gt=0.0)
+    pipeline_stage: Literal["pre_o2", "post_o2", "optimizer_last"] = "optimizer_last"
+    toolchain: str | None = None
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
 class ObfuscationSubmission(ProtocolModel):
-    """Candidate obfuscated C implementation submitted by the Blue agent."""
+    """Candidate obfuscated C source (Level 1) or LLVM pass pipeline (Level 2) from Blue."""
 
     task_id: str
     episode_id: str = ""
     model_id: str = ""
-    c_code: str
+    c_code: str = ""
+    pass_pipeline: PassPipelineSpec | None = None
     abi_header: str | None = None
     toolchain: str = "x86_64_clang"
     compiler_flags: list[str] = Field(default_factory=list)
@@ -203,6 +238,9 @@ class DeobfuscationSubmission(ProtocolModel):
     obfuscated_metrics: StaticMetrics | None = None
     raw_response: str | None = None
     reasoning_trace: str | None = None
+    tool_steps: int = Field(default=0, ge=0)
+    tool_cost: float = Field(default=0.0, ge=0.0)
+    tool_trace: list[dict[str, Any]] = Field(default_factory=list)
     plugin_params: dict[str, Any] = Field(default_factory=dict)
     metadata: dict[str, Any] = Field(default_factory=dict)
 
@@ -239,6 +277,9 @@ class VerificationResult(ProtocolModel):
     runtime_ratio: float | None = None
     wall_time_ms: float = Field(default=0.0, ge=0.0)
     sandbox_mode: str = "seccomp_rlimit"
+    tool_steps: int = Field(default=0, ge=0)
+    tool_cost: float = Field(default=0.0, ge=0.0)
+    tool_trace: list[dict[str, Any]] = Field(default_factory=list)
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -251,6 +292,7 @@ class RewardBreakdown(ProtocolModel):
     functional_score: float = 0.0
     adversarial_score: float = 0.0
     complexity_score: float = 0.0
+    efficiency_bonus: float = 0.0
     budget_penalty: float = 0.0
     anti_cheat_penalty: float = 0.0
     format_penalty: float = 0.0
@@ -260,7 +302,7 @@ class RewardBreakdown(ProtocolModel):
 
 
 # ---------------------------------------------------------------------------
-# Hardware, model, cloud inference, and RL rollout contracts
+# Hardware, architecture customization, cloud inference, and RL rollout contracts
 # ---------------------------------------------------------------------------
 
 
@@ -272,9 +314,11 @@ class HardwareProfile(ProtocolModel):
     backend_kind: str = "colab"
     vram_gb: float = Field(gt=0.0)
     supports_bf16: bool
+    supports_fp8: bool = False
     preferred_dtype: PrecisionDType = "bfloat16"
     default_quantization: QuantizationMode = "none"
     high_mem: bool = False
+    fallback_gpu_tier: GPUTier | None = None
     estimated_cu_per_hour: float = Field(default=0.0, ge=0.0)
     max_cu_budget: float = Field(default=50.0, ge=0.0)
     max_batch_size: int = Field(default=8, ge=1)
@@ -290,11 +334,34 @@ class HardwareProfile(ProtocolModel):
                 "NVIDIA T4 (Turing sm_75) does not support native bfloat16; "
                 "set supports_bf16=False and preferred_dtype='float16'."
             )
+        if self.gpu_tier == "T4" and self.supports_fp8:
+            raise ValueError(
+                "NVIDIA T4 (Turing sm_75) does not support native FP8; set supports_fp8=False."
+            )
         return self
 
 
+class ArchModSpec(ProtocolModel):
+    """Declarative architecture modification applied during post-training / RL."""
+
+    name: str
+    enabled: bool = True
+    params: dict[str, Any] = Field(default_factory=dict)
+
+
+class ArchModReport(ProtocolModel):
+    """Audit report returned after applying an ``ARCH_MOD_REGISTRY`` plugin."""
+
+    name: str
+    applied: bool
+    added_params: int = Field(default=0, ge=0)
+    trainable_params: int = Field(default=0, ge=0)
+    identity_verified: bool = False
+    details: dict[str, Any] = Field(default_factory=dict)
+
+
 class ModelSpec(ProtocolModel):
-    """Model-agnostic specification for any 1.5B-9B+ open-weight or API model."""
+    """Model-agnostic specification for any 1.5B-35B+ dense, hybrid, or MoE model."""
 
     model_id: str
     display_name: str = ""
@@ -310,6 +377,7 @@ class ModelSpec(ProtocolModel):
     thinking_budget_tokens: int | None = Field(default=None, ge=0)
     prompt_strategy: str = "default"
     lora_adapter_path: str | None = None
+    arch_mods: list[ArchModSpec] = Field(default_factory=list)
     chat_template: str | None = None
     trust_remote_code: bool = False
     extra_engine_args: dict[str, Any] = Field(default_factory=dict)
@@ -366,7 +434,7 @@ class InferenceResponse(ProtocolModel):
 
 
 class RolloutSample(ProtocolModel):
-    """Single locally-scored trajectory item shipped to cloud GPU for GRPO."""
+    """Single locally-scored trajectory item shipped to cloud GPU for GRPO/GSPO."""
 
     sample_id: str
     episode_id: str
@@ -374,7 +442,12 @@ class RolloutSample(ProtocolModel):
     role: Role
     group_id: str
     messages: list[dict[str, str]] = Field(default_factory=list)
-    completion: str
+    completion: str = ""
+    turns: list[dict[str, Any]] = Field(default_factory=list)
+    assistant_token_mask: list[int] | None = None
+    action_token_spans: list[tuple[int, int]] = Field(default_factory=list)
+    tool_steps: int = Field(default=0, ge=0)
+    tool_cost: float = Field(default=0.0, ge=0.0)
     reward: float
     reward_breakdown: RewardBreakdown | None = None
     advantage: float | None = None
@@ -392,6 +465,15 @@ class RolloutBatch(ProtocolModel):
     hardware: HardwareProfile | None = None
     trainer_backend: str = "colab_grpo"
     algorithm: str = "grpo"
+    importance_sampling_level: ImportanceSamplingLevel = "token"
+    eps_low: float | None = Field(default=None, gt=0.0)
+    eps_high: float | None = Field(default=None, gt=0.0)
+    freeze_routers: bool = False
+    aux_loss_coef: float = Field(default=0.0, ge=0.0)
+    filter_zero_variance_groups: bool = False
+    length_norm_mode: Literal["token", "dr_grpo", "sequence"] = "token"
+    chunk_size_tokens: int = Field(default=512, ge=1)
+    mask_tool_tokens: bool = True
     samples: list[RolloutSample] = Field(default_factory=list)
     kl_coef: float = Field(default=0.04, ge=0.0)
     learning_rate: float = Field(default=1e-5, gt=0.0)
@@ -401,7 +483,26 @@ class RolloutBatch(ProtocolModel):
     hall_of_fame_snapshot: bool = False
     plugin_params: dict[str, Any] = Field(default_factory=dict)
     metadata: dict[str, Any] = Field(default_factory=dict)
-    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+
+    @field_validator("algorithm")
+    @classmethod
+    def _validate_algorithm(cls, value: str) -> str:
+        if value not in SUPPORTED_RL_ALGORITHMS:
+            allowed = ", ".join(SUPPORTED_RL_ALGORITHMS)
+            raise ValueError(f"Unsupported RL algorithm {value!r}. Expected one of: {allowed}.")
+        return value
+
+    @model_validator(mode="after")
+    def _resolve_algorithm_defaults(self) -> RolloutBatch:
+        if self.algorithm == "gspo" and "importance_sampling_level" not in self.model_fields_set:
+            self.importance_sampling_level = "sequence"
+        is_seq = self.algorithm == "gspo" or self.importance_sampling_level == "sequence"
+        if self.eps_low is None:
+            self.eps_low = 3e-4 if is_seq else 0.2
+        if self.eps_high is None:
+            self.eps_high = 4e-4 if is_seq else 0.2
+        return self
 
 
 class TrainStepResult(ProtocolModel):
@@ -411,23 +512,44 @@ class TrainStepResult(ProtocolModel):
     step: int = Field(ge=0)
     role: Role
     trainer_backend: str = "colab_grpo"
+    algorithm: str = "grpo"
+    importance_sampling_level: ImportanceSamplingLevel = "token"
+    eps_low: float | None = Field(default=None, gt=0.0)
+    eps_high: float | None = Field(default=None, gt=0.0)
+    freeze_routers: bool = False
+    aux_loss_coef: float = Field(default=0.0, ge=0.0)
     loss: float = 0.0
     kl_divergence: float = 0.0
     mean_reward: float = 0.0
     checkpoint_path: str = ""
-    peak_vram_gb: float | None = Field(default=None, ge=0.0)
+    peak_vram_gb: float | None = Field(default=0.0, ge=0.0)
     wall_time_sec: float = Field(default=0.0, ge=0.0)
     estimated_cu_used: float = Field(default=0.0, ge=0.0)
+    arch_mod_reports: list[ArchModReport] = Field(default_factory=list)
     metrics: dict[str, float] = Field(default_factory=dict)
     error: str | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("algorithm")
+    @classmethod
+    def _validate_algorithm(cls, value: str) -> str:
+        if value not in SUPPORTED_RL_ALGORITHMS:
+            allowed = ", ".join(SUPPORTED_RL_ALGORITHMS)
+            raise ValueError(f"Unsupported RL algorithm {value!r}. Expected one of: {allowed}.")
+        return value
 
 
 class EpisodeRecord(ProtocolModel):
     """End-to-end audit record of a probe or Blue<->Red self-play episode."""
 
     episode_id: str
-    mode: Literal["probe_blue", "probe_red", "self_play"] = "self_play"
+    mode: Literal[
+        "probe_blue",
+        "probe_red",
+        "self_play",
+        "agentic_probe_red",
+        "agentic_self_play",
+    ] = "self_play"
     workflow: str = "self_play"
     task_mode: str = "c_func_deobf"
     step: int = Field(default=0, ge=0)
@@ -440,9 +562,12 @@ class EpisodeRecord(ProtocolModel):
     red_submission: DeobfuscationSubmission | None = None
     red_verification: VerificationResult | None = None
     red_reward: RewardBreakdown | None = None
+    tool_steps: int = Field(default=0, ge=0)
+    tool_cost: float = Field(default=0.0, ge=0.0)
+    tool_trace: list[dict[str, Any]] = Field(default_factory=list)
     inference_telemetry: dict[str, Any] = Field(default_factory=dict)
     metadata: dict[str, Any] = Field(default_factory=dict)
-    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
 
 
 # ---------------------------------------------------------------------------
@@ -456,6 +581,9 @@ VERIFIER_ENDPOINTS: dict[str, str] = {
     "verify_obfuscation": "/v1/verify/obfuscation",
     "verify_deobfuscation": "/v1/verify/deobfuscation",
     "score_episode": "/v1/score/episode",
+    "red_session_start": "/v1/session/red/start",
+    "red_session_tool": "/v1/session/red/tool",
+    "red_session_submit": "/v1/session/red/submit",
 }
 
 
@@ -471,6 +599,7 @@ class HealthResponse(ProtocolModel):
     corpus_projects: list[str] = Field(default_factory=list)
     tasks_available: int = Field(default=0, ge=0)
     registered_plugins: dict[str, list[str]] = Field(default_factory=dict)
+    available_tools: dict[str, Any] = Field(default_factory=dict)
 
 
 class TaskSummary(ProtocolModel):
@@ -572,3 +701,80 @@ class ScoreEpisodeResponse(ProtocolModel):
 
     blue_reward: RewardBreakdown
     red_reward: RewardBreakdown | None = None
+
+
+class StartRedSessionRequest(ProtocolModel):
+    """POST /v1/session/red/start request creating an isolated offline Red tool sandbox."""
+
+    task: TargetFunctionSpec
+    blue_submission: ObfuscationSubmission | None = None
+    blue_verification: VerificationResult | None = None
+    pass_pipeline: PassPipelineSpec | None = None
+    episode_id: str = ""
+    model_id: str = ""
+    max_steps: int = Field(default=8, ge=1, le=32)
+    probe_budget: int = Field(default=8, ge=0, le=64)
+    tool_timeout_sec: float = Field(default=5.0, gt=0.0, le=60.0)
+    session_ttl_sec: float = Field(default=300.0, gt=0.0, le=3600.0)
+    allowed_tools: list[str] | None = None
+    toolchain: str | None = None
+    sandbox_backend: str | None = None
+    enable_sanitizers: bool = True
+    plugin_params: dict[str, Any] = Field(default_factory=dict)
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class StartRedSessionResponse(ProtocolModel):
+    """POST /v1/session/red/start response returning session handle and initial triage info."""
+
+    session_id: str
+    task_id: str
+    abi_header: str
+    available_tools: list[str] = Field(default_factory=list)
+    max_steps: int = Field(default=8, ge=1)
+    probe_budget: int = Field(default=8, ge=0)
+    initial_summary: str = ""
+    obfuscated_metrics: StaticMetrics | None = None
+    obfuscated_disassembly_preview: str | None = None
+    obfuscated_disassembly_sha256: str = ""
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class RedToolCallRequest(ProtocolModel):
+    """POST /v1/session/red/tool request executing one bounded RE tool call."""
+
+    session_id: str
+    tool_name: str
+    arguments: dict[str, Any] = Field(default_factory=dict)
+    timeout_sec: float | None = Field(default=None, gt=0.0, le=60.0)
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class RedToolCallResponse(ProtocolModel):
+    """POST /v1/session/red/tool response with bounded output and budget telemetry."""
+
+    session_id: str = ""
+    tool_name: str = ""
+    ok: bool
+    output: str = ""
+    error: str | None = None
+    elapsed_ms: float = Field(default=0.0, ge=0.0)
+    step_index: int = Field(default=0, ge=0)
+    remaining_steps: int = Field(default=0, ge=0)
+    remaining_probes: int = Field(default=0, ge=0)
+    tool_cost: float = Field(default=0.0, ge=0.0)
+    truncated: bool = False
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class SubmitRedSessionRequest(ProtocolModel):
+    """POST /v1/session/red/submit request ending a Red tool session and grading recovered C."""
+
+    session_id: str
+    recovered_c_code: str
+    episode_id: str = ""
+    model_id: str = ""
+    raw_response: str | None = None
+    reasoning_trace: str | None = None
+    plugin_params: dict[str, Any] = Field(default_factory=dict)
+    metadata: dict[str, Any] = Field(default_factory=dict)

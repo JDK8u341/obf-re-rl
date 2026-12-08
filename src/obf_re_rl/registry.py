@@ -2,21 +2,20 @@
 
 Every extensible subsystem in ``obf_re_rl`` (perturbation passes, compiler
 toolchains, sandboxes, anti-cheat checks, reward metrics, inference backends,
-RL trainer backends, prompt strategies, and episode workflows) registers
-implementations into a named :class:`PluginRegistry`. New backends or passes
-can be plugged in via decorators or YAML configuration without editing core
-verification or orchestration loops.
+RL trainer backends, prompt strategies, episode workflows, post-training
+architecture modifications, Blue obfuscation passes, and offline Red RE tools)
+registers implementations into a named :class:`PluginRegistry`. New backends,
+passes, tools, or architecture mods can be plugged in via decorators or YAML
+configuration without editing core verification or orchestration loops.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
-from typing import Any, Generic, TypeVar
-
-T = TypeVar("T")
+from typing import Any
 
 
-class PluginRegistry(Generic[T]):
+class PluginRegistry[T]:
     """Generic named registry supporting decorator registration and instantiation."""
 
     def __init__(self, namespace: str) -> None:
@@ -123,6 +122,9 @@ INFERENCE_BACKEND_REGISTRY: PluginRegistry[Any] = PluginRegistry("inference_back
 TRAINER_BACKEND_REGISTRY: PluginRegistry[Any] = PluginRegistry("trainer_backends")
 PROMPT_STRATEGY_REGISTRY: PluginRegistry[Any] = PluginRegistry("prompt_strategies")
 WORKFLOW_REGISTRY: PluginRegistry[Any] = PluginRegistry("workflows")
+ARCH_MOD_REGISTRY: PluginRegistry[Any] = PluginRegistry("arch_mods")
+OBF_PASS_REGISTRY: PluginRegistry[Any] = PluginRegistry("obf_passes")
+RED_TOOL_REGISTRY: PluginRegistry[Any] = PluginRegistry("red_tools")
 
 ALL_REGISTRIES: dict[str, PluginRegistry[Any]] = {
     "perturbers": PERTURBER_REGISTRY,
@@ -134,6 +136,9 @@ ALL_REGISTRIES: dict[str, PluginRegistry[Any]] = {
     "trainer_backends": TRAINER_BACKEND_REGISTRY,
     "prompt_strategies": PROMPT_STRATEGY_REGISTRY,
     "workflows": WORKFLOW_REGISTRY,
+    "arch_mods": ARCH_MOD_REGISTRY,
+    "obf_passes": OBF_PASS_REGISTRY,
+    "red_tools": RED_TOOL_REGISTRY,
 }
 
 

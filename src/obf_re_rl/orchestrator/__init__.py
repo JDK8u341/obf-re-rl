@@ -2,8 +2,10 @@
 
 Importing this package registers:
     - Prompt strategies (``PROMPT_STRATEGY_REGISTRY``): ``default``, ``spark``,
-      ``qwen3``, ``deepseek_r1``, ``gemma``, ``phi4``, ``llm4decompile``
-    - Episode workflows (``WORKFLOW_REGISTRY``): ``probe``, ``self_play``
+      ``qwen3``, ``qwen3_coder``, ``deepseek_r1``, ``gemma``, ``gemma4``,
+      ``phi4``, ``gpt_oss``, ``llm4decompile``
+    - Episode workflows (``WORKFLOW_REGISTRY``): ``probe``, ``self_play``,
+      ``agentic_re_probe``, ``agentic_self_play``
 """
 
 from __future__ import annotations
@@ -12,7 +14,10 @@ from typing import TYPE_CHECKING, Any
 
 from obf_re_rl.orchestrator.config import (
     MODEL_PRESETS,
+    AgenticConfig,
     ColabBackendConfig,
+    ConcurrentProbeSweepConfig,
+    ConcurrentProbeWorkerConfig,
     GenerationConfig,
     GRPOConfig,
     OpenAICompatConfig,
@@ -29,20 +34,31 @@ from obf_re_rl.orchestrator.config import (
     resolve_model_spec,
 )
 from obf_re_rl.orchestrator.prompts import (
+    AGENTIC_RED_SYSTEM_PROMPT,
+    BLUE_PASS_PIPELINE_SYSTEM_PROMPT,
     BLUE_SYSTEM_PROMPT,
     RED_SYSTEM_PROMPT,
     DeepSeekR1PromptStrategy,
     DefaultPromptStrategy,
+    Gemma4PromptStrategy,
     GemmaPromptStrategy,
+    GptOssPromptStrategy,
     LLM4DecompilePromptStrategy,
+    ParsedToolCall,
     Phi4PromptStrategy,
     PromptStrategy,
+    Qwen3CoderPromptStrategy,
     Qwen3PromptStrategy,
     SparkPromptStrategy,
+    build_agentic_red_messages,
     build_blue_messages,
+    build_blue_pass_pipeline_messages,
     build_red_messages,
     extract_c_code,
+    format_tool_response,
     get_prompt_strategy,
+    parse_pass_pipeline,
+    parse_tool_call,
 )
 from obf_re_rl.registry import WORKFLOW_REGISTRY
 
@@ -58,10 +74,22 @@ def _lazy_workflow_self_play(orchestrator: Any, **kwargs: Any) -> dict[str, Any]
     return dict(orchestrator.run_self_play(**kwargs))
 
 
+def _lazy_workflow_agentic_re_probe(orchestrator: Any, **kwargs: Any) -> dict[str, Any]:
+    return dict(orchestrator.run_agentic_re_probe(**kwargs))
+
+
+def _lazy_workflow_agentic_self_play(orchestrator: Any, **kwargs: Any) -> dict[str, Any]:
+    return dict(orchestrator.run_agentic_self_play(**kwargs))
+
+
 if "probe" not in WORKFLOW_REGISTRY:
     WORKFLOW_REGISTRY.register_plugin("probe", _lazy_workflow_probe)
 if "self_play" not in WORKFLOW_REGISTRY:
     WORKFLOW_REGISTRY.register_plugin("self_play", _lazy_workflow_self_play)
+if "agentic_re_probe" not in WORKFLOW_REGISTRY:
+    WORKFLOW_REGISTRY.register_plugin("agentic_re_probe", _lazy_workflow_agentic_re_probe)
+if "agentic_self_play" not in WORKFLOW_REGISTRY:
+    WORKFLOW_REGISTRY.register_plugin("agentic_self_play", _lazy_workflow_agentic_self_play)
 
 
 def __getattr__(name: str) -> Any:
@@ -75,37 +103,51 @@ def __getattr__(name: str) -> Any:
 
 
 __all__ = [
+    "AGENTIC_RED_SYSTEM_PROMPT",
+    "BLUE_PASS_PIPELINE_SYSTEM_PROMPT",
     "BLUE_SYSTEM_PROMPT",
     "MODEL_PRESETS",
     "RED_SYSTEM_PROMPT",
+    "AgenticConfig",
     "ColabBackendConfig",
+    "ConcurrentProbeSweepConfig",
+    "ConcurrentProbeWorkerConfig",
     "DeepSeekR1PromptStrategy",
     "DefaultPromptStrategy",
     "EpisodeOrchestrator",
     "GRPOConfig",
+    "Gemma4PromptStrategy",
     "GemmaPromptStrategy",
     "GenerationConfig",
+    "GptOssPromptStrategy",
     "LLM4DecompilePromptStrategy",
     "OpenAICompatConfig",
     "OrchestratorConfig",
+    "ParsedToolCall",
     "Phi4PromptStrategy",
     "ProbeConfig",
     "PromptStrategy",
+    "Qwen3CoderPromptStrategy",
     "Qwen3PromptStrategy",
     "SelfPlayConfig",
     "SparkPromptStrategy",
     "VerifierClient",
     "VerifierConfig",
     "apply_dotted_overrides",
+    "build_agentic_red_messages",
     "build_blue_messages",
+    "build_blue_pass_pipeline_messages",
     "build_inference_backend_from_config",
     "build_red_messages",
     "build_trainer_backend_from_config",
     "extract_c_code",
+    "format_tool_response",
     "get_prompt_strategy",
     "load_config",
     "main",
     "parse_override_value",
+    "parse_pass_pipeline",
+    "parse_tool_call",
     "resolve_model_for_hardware",
     "resolve_model_spec",
 ]

@@ -34,6 +34,7 @@ The sandbox is a pluggable backend registered in ``SANDBOX_REGISTRY``
 
 from __future__ import annotations
 
+import contextlib
 import os
 import shutil
 import signal
@@ -362,19 +363,15 @@ class SeccompRlimitSandbox(SandboxBackend):
                 timed_out = False
             except subprocess.TimeoutExpired:
                 timed_out = True
-                try:
+                with contextlib.suppress(ProcessLookupError):
                     os.killpg(proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
                 out, err = proc.communicate()
             except BrokenPipeError:
                 out, err = proc.communicate()
                 timed_out = False
             finally:
-                try:
+                with contextlib.suppress(ProcessLookupError, PermissionError):
                     os.killpg(proc.pid, signal.SIGKILL)
-                except (ProcessLookupError, PermissionError):
-                    pass
             wall = (time.perf_counter() - t0) * 1000
         rc = proc.returncode
         err_s = err.decode("utf-8", "replace")[-4000:]
@@ -426,7 +423,8 @@ class SeccompRlimitSandbox(SandboxBackend):
 
 
 def get_sandbox(name: str = "seccomp_rlimit") -> SandboxBackend:
-    return SANDBOX_REGISTRY.create(name)
+    sbx: SandboxBackend = SANDBOX_REGISTRY.create(name)
+    return sbx
 
 
 def sanitizer_summary(stderr: str, limit: int = 600) -> str:

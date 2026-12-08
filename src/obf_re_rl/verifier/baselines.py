@@ -55,7 +55,7 @@ def junk_obfuscate(task: TargetFunctionSpec, expansion: float = 0.6, junk_stmts:
     junk.append("    g_opq_b = (unsigned)acc;")
     call = f"real_impl({args})"
     body = (
-        f"    if (g_opq_a == 0x5eedbeefU) {{\n" + "\n".join(junk) + "\n    }\n"
+        "    if (g_opq_a == 0x5eedbeefU) {\n" + "\n".join(junk) + "\n    }\n"
         + (f"    {call};\n" if ret.strip() == "void" else f"    return {call};\n")
     )
     wrapper = (

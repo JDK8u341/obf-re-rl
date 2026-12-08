@@ -26,6 +26,14 @@ _GEMMA_THOUGHT_RE = re.compile(
     r"<\|channel>thought\s*\n?(.*?)<channel\|>",
     re.DOTALL | re.IGNORECASE,
 )
+_HARMONY_ANALYSIS_RE = re.compile(
+    r"<\|channel\|>analysis<\|message\|>(.*?)(?:<\|end\|>|<\|return\|>)",
+    re.DOTALL | re.IGNORECASE,
+)
+_HARMONY_FINAL_RE = re.compile(
+    r"<\|channel\|>final<\|message\|>(.*?)(?:<\|end\|>|<\|return\|>|$)",
+    re.DOTALL | re.IGNORECASE,
+)
 
 
 class CloudBackendError(RuntimeError):
@@ -56,13 +64,22 @@ class ColabCLIError(CloudBackendError):
 
 
 def split_reasoning_and_content(text: str) -> tuple[str | None, str]:
-    """Extract optional ``<think>...</think>`` or Gemma-4 thought trace from text."""
+    """Extract optional ``<think>...</think>``, Gemma-4 thought, or Harmony analysis trace."""
     for pattern in (_THINK_TAG_RE, _GEMMA_THOUGHT_RE):
         match = pattern.search(text)
         if match:
             trace = match.group(1).strip()
             cleaned = (text[: match.start()] + text[match.end() :]).strip()
             return (trace or None), cleaned
+    harm_match = _HARMONY_ANALYSIS_RE.search(text)
+    if harm_match:
+        trace = harm_match.group(1).strip()
+        final_match = _HARMONY_FINAL_RE.search(text)
+        if final_match:
+            cleaned = final_match.group(1).strip()
+        else:
+            cleaned = (text[: harm_match.start()] + text[harm_match.end() :]).strip()
+        return (trace or None), cleaned
     if "<think>" in text and "</think>" not in text:
         before, after = text.split("<think>", 1)
         return (after.strip() or None), before.strip()

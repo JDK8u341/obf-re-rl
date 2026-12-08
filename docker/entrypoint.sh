@@ -1,10 +1,11 @@
 #!/bin/sh
 # obf-re-rl verifier container entrypoint.
 #
-#   serve [args]        HTTP API (default). Env: OBF_RE_RL_HOST/PORT, OBF_RE_RL_UDS (unix socket, works with --network none),
+#   serve [args]        HTTP API (default, incl. /v1/session/red/{start,tool,submit}).
+#                       Env: OBF_RE_RL_HOST/PORT, OBF_RE_RL_UDS (unix socket, works with --network none),
 #                       OBF_RE_RL_TOKEN (optional shared secret, header X-Verifier-Token)
 #   job --in F --out F  one-shot offline job (JSON or JSONL), no sockets
-#   selftest [--quick]  end-to-end corpus + verifier + adversarial selftest
+#   selftest [--quick]  end-to-end corpus + LLVM-18 passes + Red tool sandbox + adversarial selftest
 #   corpus-verify       sha256 + known-answer check of the vendored real C corpus
 #   tasks | health | sample [...]   CLI helpers
 #   healthcheck         exit 0 if the running service answers /health
