@@ -5,7 +5,9 @@
 #   - Open 24K-32K context windows (24,576 on Qwen3-14B FP8; 32,768 on 4B-8B BF16) with
 #     prefix caching, wall-clock time governance, dual-mode context compaction, and 16-way async concurrency.
 #   - Live empirical winners:
-#       * Compact Capability Winner (Red): Qwen/Qwen3-14B FP8 (35.71% static compile, 20.5 GB VRAM).
+#       * Compact Capability Winner (Red): Qwen/Qwen3-14B FP8 (35.71% static compile, 20.5 GB VRAM)
+#         or Marlin W4A16 30B MoE `nm-testing/Qwen3-Coder-30B-A3B-Instruct-W4A16-awq` at full 32,768 ctx
+#         (20.62 / 22.49 GiB VRAM, 14 concurrent agents, 245 turns & 5 autonomous compactions in 0.94 CU!).
 #       * Ultra-Fast Edge Student (Blue/Distill): Qwen/Qwen3.5-4B BF16 with enable_thinking=False
 #         (thinking_mode: none, thinking_budget_tokens: 0) hitting 239.0 tok/s and 17.6x KV concurrency.
 #   - Swap any HF model via YAML or `--model` / `--set blue_model.model_id=...`.
@@ -114,7 +116,7 @@ openai_compat:
 generation:
   temperature: 0.7
   top_p: 0.95
-  max_tokens: 16384
+  max_tokens: 10240
   seed: 42
 
 perturbation:

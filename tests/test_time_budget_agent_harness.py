@@ -39,15 +39,18 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Iterator
 from pathlib import Path
 
+import httpx
 import pytest
 from pydantic import ValidationError
 
 from obf_re_rl.cloud.colab_backend import ColabInferenceBackend
 from obf_re_rl.cloud.mock_backend import MockInferenceBackend
+from obf_re_rl.cloud.openai_compat import OpenAICompatBackend
 from obf_re_rl.cloud.remote_worker.serve_vllm import (
     plan_single_gpu_instances,
     recommend_context_and_concurrency,
@@ -55,7 +58,9 @@ from obf_re_rl.cloud.remote_worker.serve_vllm import (
 from obf_re_rl.orchestrator.agent_harness import (
     AgentContextManager,
     AgentEpisodeSpec,
+    AsyncInferenceDispatcher,
     AsyncREAgentRunner,
+    AsyncVerifierClient,
     BestDraftTracker,
 )
 from obf_re_rl.orchestrator.config import load_config
@@ -94,6 +99,7 @@ from obf_re_rl.protocol import (
     estimate_task_time_budget,
 )
 from obf_re_rl.registry import REWARD_METRIC_REGISTRY
+from obf_re_rl.verifier.red_tools import RedReToolSandbox, RedSession
 from obf_re_rl.verifier.scoring import MetricContext, metric_time_efficiency, red_solo_reward
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -1656,3 +1662,411 @@ def test_docker_orchestrator_concurrent_agentic_re_probe_persists_records(
             assert rec.red_verification is not None and rec.red_verification.passed is True
 
     assert _docker_list_red_sessions(cname) == []
+
+
+# ---------------------------------------------------------------------------
+# 7. Production Hardening Regression Tests (#116, #118a, #118b, #120)
+# ---------------------------------------------------------------------------
+
+
+def test_openai_compat_agenerate_cancellation_aborts_socket_without_thread_leak(
+    sample_model_spec: ModelSpec,
+) -> None:
+    """Fix #116: native httpx.AsyncClient agenerate aborts TCP connection on wait_for timeout."""
+
+    async def _run() -> None:
+        client_disconnected = asyncio.Event()
+        request_count = 0
+
+        async def _handle_conn(
+            reader: asyncio.StreamReader,
+            writer: asyncio.StreamWriter,
+        ) -> None:
+            nonlocal request_count
+            try:
+                raw_hdr = await reader.readuntil(b"\r\n\r\n")
+                header_text = raw_hdr.decode("latin1")
+                content_len = 0
+                for line in header_text.splitlines():
+                    if line.lower().startswith("content-length:"):
+                        content_len = int(line.split(":", 1)[1].strip())
+                if content_len > 0:
+                    await reader.readexactly(content_len)
+
+                request_count += 1
+                if request_count == 1:
+                    # Simulate a stalled vLLM decode: do not send response headers; wait until
+                    # the client aborts the TCP socket when asyncio.wait_for cancels agenerate().
+                    try:
+                        chunk = await asyncio.wait_for(reader.read(1), timeout=5.0)
+                        if chunk == b"":
+                            client_disconnected.set()
+                    except (ConnectionResetError, BrokenPipeError):
+                        client_disconnected.set()
+                else:
+                    body = json.dumps(
+                        {
+                            "model": sample_model_spec.model_id,
+                            "choices": [
+                                {
+                                    "message": {
+                                        "role": "assistant",
+                                        "reasoning_content": "verified",
+                                        "content": "```c\nint target_fn(int x){return x;}\n```",
+                                    },
+                                    "finish_reason": "stop",
+                                }
+                            ],
+                            "usage": {"prompt_tokens": 12, "completion_tokens": 8},
+                        }
+                    ).encode("utf-8")
+                    writer.write(
+                        b"HTTP/1.1 200 OK\r\n"
+                        b"Content-Type: application/json\r\n"
+                        + f"Content-Length: {len(body)}\r\n".encode("ascii")
+                        + b"Connection: close\r\n\r\n"
+                        + body
+                    )
+                    await writer.drain()
+            except (asyncio.IncompleteReadError, ConnectionResetError, BrokenPipeError):
+                client_disconnected.set()
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        server = await asyncio.start_server(_handle_conn, "127.0.0.1", 0)
+        sock = server.sockets[0]
+        port = int(sock.getsockname()[1])
+        backend = OpenAICompatBackend(
+            base_url=f"http://127.0.0.1:{port}/v1",
+            max_retries=2,
+            retry_backoff_sec=0.0,
+            timeout_sec=30.0,
+        )
+        req = InferenceRequest(
+            request_id="req-cancel-116",
+            task_id="t1",
+            model=sample_model_spec,
+            messages=[{"role": "user", "content": "analyze libobf.so"}],
+        )
+
+        try:
+            threads_before = threading.active_count()
+            async with AsyncInferenceDispatcher(backend, max_concurrency=8) as dispatcher:
+                # Native agenerate -> ZERO ThreadPoolExecutor spawned!
+                assert dispatcher._executor is None
+                t0 = time.monotonic()
+                with pytest.raises(TimeoutError):
+                    await dispatcher.generate(req, timeout_sec=0.15)
+                elapsed = time.monotonic() - t0
+                assert elapsed < 1.5, f"Cancellation stalled for {elapsed:.2f}s"
+
+                # Prove the real TCP socket closed immediately so vLLM aborts server-side decode!
+                await asyncio.wait_for(client_disconnected.wait(), timeout=2.0)
+                assert request_count == 1  # CancelledError MUST NOT trigger retries
+                assert threading.active_count() <= threads_before
+
+            # AsyncInferenceDispatcher.__aexit__ must call backend.aclose()!
+            assert backend._async_client is None
+
+            # Subsequent agenerate lazily recreates httpx.AsyncClient and succeeds cleanly.
+            resp = await backend.agenerate(req)
+            assert resp.reasoning_traces == ["verified"]
+            assert "target_fn" in resp.completions[0]
+            assert request_count == 2
+        finally:
+            await backend.aclose()
+            backend.close()
+            server.close()
+            await server.wait_closed()
+
+    asyncio.run(_run())
+
+
+def test_parse_tool_call_repairs_multiline_raw_newlines_and_escapes() -> None:
+    """Fix #118a: multi-line Python/C strings with raw newlines/tabs/backslashes parse cleanly."""
+    # Exact production #118 pattern: raw literal newlines, regex \d, hex \x7f, f-string braces,
+    # and embedded empty dict `{}` inside the Python script string literal.
+    py_tool_call = (
+        '<tool_call>{"name": "run_python_analysis", "arguments": {"script": "import re\n'
+        "data = open('abi.h').read()\n"
+        "seen = {}\n"
+        "constants = set(re.findall(r'0x[0-9a-fA-F]+|\\d+', data))\n"
+        "magic = b'\\x7fELF'\n"
+        "print(f'{sorted(constants)}')\n"
+        '"}}</tool_call>'
+    )
+    parsed_py = parse_tool_call(py_tool_call)
+    assert parsed_py is not None
+    assert parsed_py.name == "run_python_analysis"
+    script = parsed_py.arguments["script"]
+    assert "import re\n" in script
+    assert "seen = {}" in script
+    assert r"r'0x[0-9a-fA-F]+|\d+'" in script
+    assert r"b'\x7fELF'" in script
+    assert "print(f'{sorted(constants)}')" in script
+
+    # Multi-line C code inside compile_and_check_c with raw newlines, tabs, escaped quotes,
+    # '\0', and C preprocessor line continuation (`\` + raw newline).
+    c_tool_call = (
+        '<tool_call>{"name": "compile_and_check_c", "arguments": {"c_code": '
+        '"#include \\"abi.h\\"\n'
+        "#define MIX(a, b) \\\n"
+        "\t((a) ^ (b))\n"
+        "uint32_t target_fn(uint32_t x, uint32_t y) {\n"
+        "\tchar z = '\\0';\n"
+        "\treturn MIX(x, 0x7f4a7c15u) + (uint32_t)z + y;\n"
+        '}\n"}}</tool_call>'
+    )
+    parsed_c = parse_tool_call(c_tool_call)
+    assert parsed_c is not None
+    assert parsed_c.name == "compile_and_check_c"
+    c_code = parsed_c.arguments["c_code"]
+    assert '#include "abi.h"\n' in c_code
+    assert "#define MIX(a, b) \\\n\t((a) ^ (b))\n" in c_code
+    assert "char z = '\\0';" in c_code
+    assert "target_fn" in c_code
+
+
+def test_malformed_tool_call_with_python_fstring_does_not_trigger_premature_c_exit(
+    configs_dir: Path,
+    sample_target_task: TargetFunctionSpec,
+) -> None:
+    """Fix #118b: malformed <tool_call> or Python {f_string} never exits prematurely as C."""
+    cfg = load_config(
+        configs_dir / "default_g4.yaml",
+        overrides={"backend": "mock", "agentic.max_steps": 8},
+    )
+    stub = _MockVerifierStub(sample_target_task, time_budget_sec=240.0, difficulty_tier="easy")
+    seen_observations: list[str] = []
+
+    def scripted_llm(req: InferenceRequest, _idx: int) -> str:
+        turn = int(req.metadata.get("turn_index", 0))
+        if turn > 0:
+            seen_observations.append(req.messages[-1]["content"])
+        if turn == 0:
+            # Unrecoverably truncated/malformed <tool_call> containing `{sorted(constants)}`
+            return (
+                '<tool_call>{"name": "run_python_analysis", "arguments": {"script": '
+                "print(f'{sorted(constants)}')</tool_call>"
+            )
+        if turn == 1:
+            # Bare 2-line Python snippet with `{...}` but NO `target_fn` -> must NOT exit!
+            return "```python\nconstants = [1, 2]\nprint(f'{sorted(constants)}')\n```"
+        return (
+            '<tool_call>{"name": "submit_final_c", "arguments": {"c_code": '
+            + json.dumps(sample_target_task.ground_truth_c_code)
+            + "}}</tool_call>"
+        )
+
+    runner = AsyncREAgentRunner(cfg, verifier=stub, red_backend=MockInferenceBackend(response_fn=scripted_llm))
+    res = runner.run_one(
+        AgentEpisodeSpec(
+            task=sample_target_task,
+            red_model=cfg.effective_red_model,
+            episode_id="ep-118b-no-premature-exit",
+        )
+    )
+    assert res["red_verification"].passed is True
+    assert len(seen_observations) == 2
+    assert "[WORKSTATION CLOCK:" in seen_observations[0]
+    assert "syntax/JSON parsing error" in seen_observations[0]
+    assert "[WORKSTATION CLOCK:" in seen_observations[1]
+    assert sample_target_task.exported_symbol in seen_observations[1]
+
+    # Genuine zero-tool System-1 direct C defining `target_fn` without <tool_call> still works!
+    direct_stub = _MockVerifierStub(sample_target_task, time_budget_sec=240.0, difficulty_tier="easy")
+    direct_backend = MockInferenceBackend(
+        response_fn=lambda _req, _idx: f"```c\n{sample_target_task.ground_truth_c_code}\n```"
+    )
+    direct_runner = AsyncREAgentRunner(cfg, verifier=direct_stub, red_backend=direct_backend)
+    direct_res = direct_runner.run_one(
+        AgentEpisodeSpec(
+            task=sample_target_task,
+            red_model=cfg.effective_red_model,
+            episode_id="ep-118b-direct-c-ok",
+        )
+    )
+    assert direct_res["red_verification"].passed is True
+    assert direct_res["red_telemetry"]["num_turns"] == 1
+
+
+def test_unknown_tool_graceful_self_correction_and_concurrent_episode_isolation(
+    configs_dir: Path,
+    sample_target_task: TargetFunctionSpec,
+    tmp_path: Path,
+) -> None:
+    """Fix #120: unknown tools return ok=False self-correction & 1 bad episode never aborts peers."""
+    # 1. Server-side RedReToolSandbox.call_tool returns ok=False (not KeyError) for unknown tools,
+    #    while still raising KeyError for missing/closed sessions.
+    sess_dir = tmp_path / "sess_u1"
+    sess_dir.mkdir()
+    libobf = sess_dir / "libobf.so"
+    abi = sess_dir / "abi.h"
+    libobf.write_bytes(b"")
+    abi.write_text(sample_target_task.abi_header, encoding="utf-8")
+    now = time.monotonic()
+    sbx = RedReToolSandbox()
+    sbx._sessions["sess-u1"] = RedSession(
+        session_id="sess-u1",
+        task=sample_target_task,
+        session_dir=sess_dir,
+        libobf_path=libobf,
+        abi_path=abi,
+        obf_metrics=StaticMetrics(),
+        disasm="",
+        disasm_sha256="",
+        obf_text_bytes=b"",
+        orig_rodata_bytes=0,
+        toolchain_name="x86_64_clang",
+        sandbox_name="seccomp_rlimit",
+        enable_sanitizers=False,
+        blue_verification=None,
+        max_steps=32,
+        probe_budget=64,
+        tool_timeout_sec=5.0,
+        expires_at=now + 600.0,
+        allowed_tools=["inspect_binary", "run_python_analysis", "submit_final_c"],
+        started_at=now,
+        deadline_at=now + 240.0,
+        submit_deadline_at=now + 270.0,
+    )
+    unk_resp = sbx.call_tool(
+        RedToolCallRequest(session_id="sess-u1", tool_name="hallucinated_bash", arguments={})
+    )
+    assert unk_resp.ok is False
+    assert "Unknown tool 'hallucinated_bash'" in (unk_resp.error or "")
+    assert "Available tools:" in (unk_resp.error or "")
+    assert unk_resp.remaining_steps == 32
+    with pytest.raises(KeyError, match="Unknown or expired Red session"):
+        sbx.call_tool(RedToolCallRequest(session_id="no-such-session", tool_name="inspect_binary"))
+
+    # 2. Client-side AsyncVerifierClient.call_red_tool catches legacy HTTP 404 on unknown tool
+    #    while preserving HTTP 404 propagation for expired/closed sessions!
+    def _legacy_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        if body["session_id"] == "expired-sess":
+            return httpx.Response(404, json={"detail": "Unknown or expired Red session: 'expired-sess'"})
+        return httpx.Response(
+            404,
+            json={"detail": f"Unknown Red tool {body['tool_name']!r}. Available: ['inspect_binary']"},
+        )
+
+    async def _check_async_verifier_404() -> None:
+        avc = AsyncVerifierClient(verifier=object())
+        avc._async_client = httpx.AsyncClient(
+            transport=httpx.MockTransport(_legacy_handler),
+            base_url="http://verifier.local",
+        )
+        try:
+            syn = await avc.call_red_tool(
+                RedToolCallRequest(session_id="live-sess", tool_name="read_file", arguments={})
+            )
+            assert syn.ok is False
+            assert "Unknown tool 'read_file'" in (syn.error or "")
+            assert syn.metadata.get("synthetic_unknown_tool") is True
+
+            with pytest.raises(httpx.HTTPStatusError) as exc_info:
+                await avc.call_red_tool(
+                    RedToolCallRequest(session_id="expired-sess", tool_name="inspect_binary")
+                )
+            assert exc_info.value.response.status_code == 404
+        finally:
+            await avc._async_client.aclose()
+
+    asyncio.run(_check_async_verifier_404())
+
+    # 3. End-to-end concurrent batch:
+    #    - ep-0 calls unknown `read_file` (legacy HTTP 404) -> receives ok=False feedback -> self-corrects & PASSES!
+    #    - ep-1 raises unhandled RuntimeError -> isolated into error record without aborting ep-0/ep-2/ep-3!
+    #    - ep-2 & ep-3 run normally -> PASS cleanly!
+    class _Legacy404AndCrashStub(_MockVerifierStub):
+        def start_red_session(self, request: StartRedSessionRequest) -> StartRedSessionResponse:
+            if request.episode_id == "ep-crash":
+                raise RuntimeError("boom in verifier")
+            return super().start_red_session(request)
+
+        def call_red_tool(self, request: RedToolCallRequest) -> RedToolCallResponse:
+            if request.tool_name == "read_file":
+                req_obj = httpx.Request("POST", "http://verifier.local/v1/session/red/tool")
+                resp_obj = httpx.Response(
+                    404,
+                    json={"detail": "Unknown Red tool 'read_file'. Available: ['inspect_binary']"},
+                    request=req_obj,
+                )
+                raise httpx.HTTPStatusError("404 Not Found", request=req_obj, response=resp_obj)
+            return super().call_red_tool(request)
+
+    cfg = load_config(
+        configs_dir / "default_g4.yaml",
+        overrides={"backend": "mock", "agentic.max_steps": 8, "agentic.max_concurrent_episodes": 4},
+    )
+    stub = _Legacy404AndCrashStub(sample_target_task, time_budget_sec=240.0, difficulty_tier="easy")
+    ep0_turn1_obs: list[str] = []
+
+    def multi_llm(req: InferenceRequest, _idx: int) -> str:
+        turn = int(req.metadata.get("turn_index", 0))
+        if req.request_id.startswith("ep-unknown-tool"):
+            if turn == 0:
+                return '<tool_call>{"name": "read_file", "arguments": {"path": "abi.h"}}</tool_call>'
+            if turn == 1:
+                ep0_turn1_obs.append(req.messages[-1]["content"])
+                return (
+                    '<tool_call>{"name": "compile_and_check_c", "arguments": {"c_code": '
+                    + json.dumps(sample_target_task.ground_truth_c_code)
+                    + "}}</tool_call>"
+                )
+            return (
+                '<tool_call>{"name": "submit_final_c", "arguments": {"c_code": '
+                + json.dumps(sample_target_task.ground_truth_c_code)
+                + "}}</tool_call>"
+            )
+        if turn == 0:
+            return '<tool_call>{"name": "inspect_binary", "arguments": {"mode": "disasm"}}</tool_call>'
+        return (
+            '<tool_call>{"name": "submit_final_c", "arguments": {"c_code": '
+            + json.dumps(sample_target_task.ground_truth_c_code)
+            + "}}</tool_call>"
+        )
+
+    runner = AsyncREAgentRunner(cfg, verifier=stub, red_backend=MockInferenceBackend(response_fn=multi_llm))
+    specs = [
+        AgentEpisodeSpec(task=sample_target_task, red_model=cfg.effective_red_model, episode_id="ep-unknown-tool"),
+        AgentEpisodeSpec(task=sample_target_task, red_model=cfg.effective_red_model, episode_id="ep-crash"),
+        AgentEpisodeSpec(task=sample_target_task, red_model=cfg.effective_red_model, episode_id="ep-peer-1"),
+        AgentEpisodeSpec(task=sample_target_task, red_model=cfg.effective_red_model, episode_id="ep-peer-2"),
+    ]
+    results = runner.run_episodes(specs)
+    assert [r["episode_id"] for r in results] == ["ep-unknown-tool", "ep-crash", "ep-peer-1", "ep-peer-2"]
+
+    # ep-0 self-corrected after receiving ok=False + preserved remaining_probes (64) and PASSED!
+    assert results[0]["red_verification"].passed is True
+    assert ep0_turn1_obs
+    assert "Unknown tool 'read_file'" in ep0_turn1_obs[0]
+    assert '"ok": false' in ep0_turn1_obs[0]
+    assert "Probes left: 64/64" in ep0_turn1_obs[0]
+
+    # ep-1 exception was cleanly isolated into a schema-valid EpisodeRecord payload!
+    assert results[1]["red_verification"].passed is False
+    assert results[1]["red_verification"].failure_category == "internal_error"
+    assert "RuntimeError: boom in verifier" in results[1]["error"]
+    err_record = EpisodeRecord(
+        episode_id=results[1]["episode_id"],
+        mode="agentic_probe_red",
+        task=sample_target_task,
+        red_model=cfg.effective_red_model,
+        red_submission=results[1]["red_submission"],
+        red_verification=results[1]["red_verification"],
+        red_reward=results[1]["red_reward"],
+        difficulty_tier=results[1]["difficulty_tier"],
+        time_budget_sec=results[1]["time_budget_sec"],
+        elapsed_sec=results[1]["elapsed_sec"],
+        remaining_sec=results[1]["remaining_sec"],
+        inference_telemetry=results[1]["red_telemetry"],
+    )
+    assert err_record.red_verification is not None and not err_record.red_verification.passed
+
+    # Peer episodes 2 & 3 completed completely unaffected!
+    assert results[2]["red_verification"].passed is True
+    assert results[3]["red_verification"].passed is True
+

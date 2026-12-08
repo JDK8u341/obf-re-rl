@@ -240,8 +240,80 @@ def extract_c_code(response_text: str) -> tuple[str | None, str]:
     return trace, cleaned.strip()
 
 
+_VALID_JSON_ESCAPES = frozenset({'"', "\\", "/", "b", "f", "n", "r", "t"})
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+
+
+def _repair_json_string_literals(raw: str) -> str:
+    """Escape raw control chars (newlines/tabs) and invalid backslashes inside JSON strings.
+
+    Models frequently emit multi-line Python scripts or C code inside ``<tool_call>{...}</tool_call>``
+    with literal newlines/tabs or Python/C backslashes (e.g. ``\\d``, ``\\x7f``, ``\\0``, ``\\'``)
+    inside quoted JSON string values. This single-pass string-aware scan preserves valid RFC 8259
+    escapes and leaves structure outside quoted strings untouched.
+    """
+    out: list[str] = []
+    in_string = False
+    i = 0
+    n = len(raw)
+    while i < n:
+        ch = raw[i]
+        if not in_string:
+            out.append(ch)
+            if ch == '"':
+                in_string = True
+            i += 1
+            continue
+
+        if ch == "\\":
+            if i + 1 < n:
+                nxt = raw[i + 1]
+                if nxt in _VALID_JSON_ESCAPES:
+                    out.append("\\")
+                    out.append(nxt)
+                    i += 2
+                    continue
+                if (
+                    nxt == "u"
+                    and i + 6 <= n
+                    and all(c in _HEX_DIGITS for c in raw[i + 2 : i + 6])
+                ):
+                    out.append(raw[i : i + 6])
+                    i += 6
+                    continue
+            out.append("\\\\")
+            i += 1
+            continue
+
+        if ch == '"':
+            out.append(ch)
+            in_string = False
+            i += 1
+            continue
+
+        if ch == "\n":
+            out.append("\\n")
+        elif ch == "\r":
+            out.append("\\r")
+        elif ch == "\t":
+            out.append("\\t")
+        elif ord(ch) < 0x20:
+            out.append(f"\\u{ord(ch):04x}")
+        else:
+            out.append(ch)
+        i += 1
+
+    return "".join(out)
+
+
 def _try_parse_json_object(raw: str) -> dict[str, Any] | None:
-    """Safely extract and parse the first valid JSON object from ``raw``."""
+    """Safely extract and parse the first valid JSON object from ``raw``.
+
+    Attempts strict JSON decoding first, and falls back to string-aware repair
+    (:func:`_repair_json_string_literals`) at each candidate outer ``{`` boundary
+    before advancing to nested braces (so embedded ``{}`` inside a multi-line
+    Python/C string never shadows the enclosing tool-call JSON object).
+    """
     stripped = raw.strip()
     if not stripped:
         return None
@@ -253,15 +325,27 @@ def _try_parse_json_object(raw: str) -> dict[str, Any] | None:
         pass
 
     decoder = json.JSONDecoder()
+    repair_attempts = 0
     for idx, ch in enumerate(stripped):
         if ch != "{":
             continue
+        candidate = stripped[idx:]
         try:
-            obj, _end = decoder.raw_decode(stripped[idx:])
+            obj, _end = decoder.raw_decode(candidate)
             if isinstance(obj, dict):
                 return obj
         except json.JSONDecodeError:
-            continue
+            pass
+        if repair_attempts < 16:
+            repair_attempts += 1
+            repaired = _repair_json_string_literals(candidate)
+            if repaired != candidate:
+                try:
+                    obj, _end = decoder.raw_decode(repaired)
+                    if isinstance(obj, dict):
+                        return obj
+                except json.JSONDecodeError:
+                    pass
     return None
 
 

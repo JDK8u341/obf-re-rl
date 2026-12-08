@@ -1602,7 +1602,21 @@ class RedReToolSandbox(sb.SandboxBackend):
         tool_name = req.tool_name.strip()
 
         if tool_name not in RED_TOOL_REGISTRY:
-            raise KeyError(f"Unknown Red tool {tool_name!r}. Available: {RED_TOOL_REGISTRY.list_names()}")
+            available = (
+                sorted(sess.allowed_tools)
+                if sess.allowed_tools
+                else sorted(RED_TOOL_REGISTRY.list_names())
+            )
+            return P.RedToolCallResponse(
+                session_id=sess.session_id,
+                tool_name=tool_name,
+                ok=False,
+                error=f"Unknown tool {tool_name!r}. Available tools: {', '.join(available)}",
+                step_index=sess.step_index,
+                remaining_steps=max(0, sess.max_steps - sess.step_index),
+                remaining_probes=sess.remaining_probes,
+                **self._timing_kwargs(sess),
+            )
         if tool_name not in sess.allowed_tools:
             return P.RedToolCallResponse(
                 session_id=sess.session_id,

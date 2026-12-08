@@ -28,6 +28,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import inspect
 import json
 import logging
 import time
@@ -42,6 +43,7 @@ from obf_re_rl.cloud.base import InferenceBackend
 from obf_re_rl.orchestrator.config import OrchestratorConfig
 from obf_re_rl.orchestrator.prompts import (
     AGENTIC_RED_SYSTEM_PROMPT,
+    AGENTIC_RED_TOOLS,
     COMPACT_CONTEXT_TOOL_NAME,
     PromptStrategy,
     build_compaction_summarizer_messages,
@@ -64,6 +66,7 @@ from obf_re_rl.protocol import (
     PassPipelineSpec,
     RedToolCallRequest,
     RedToolCallResponse,
+    RewardBreakdown,
     StartRedSessionRequest,
     StartRedSessionResponse,
     SubmitRedSessionRequest,
@@ -844,6 +847,61 @@ class AgentContextManager:
         return ack_final, event
 
 
+def _extract_http_error_detail(resp: httpx.Response) -> str:
+    """Extract a concise diagnostic string from a non-2xx ``httpx.Response``."""
+    try:
+        payload = resp.json()
+        if isinstance(payload, dict) and payload.get("detail") is not None:
+            return str(payload["detail"])
+    except Exception:  # noqa: BLE001
+        pass
+    return resp.text[:400]
+
+
+def _is_unknown_tool_http_error(tool_name: str, status_code: int, detail: str) -> bool:
+    """Return True when HTTP 400/404 on ``/v1/session/red/tool`` indicates an unknown tool name."""
+    if status_code not in {400, 404}:
+        return False
+    detail_lower = detail.lower()
+    is_session_error = "session" in detail_lower and any(
+        marker in detail_lower for marker in ("expired", "closed", "unknown or expired")
+    )
+    if is_session_error:
+        return False
+    if "unknown" in detail_lower and "tool" in detail_lower:
+        return True
+    return tool_name.strip() not in AGENTIC_RED_TOOLS
+
+
+def _synthetic_unknown_tool_response(
+    request: RedToolCallRequest,
+    *,
+    detail: str = "",
+    status_code: int | None = None,
+) -> RedToolCallResponse:
+    """Build a non-fatal ``RedToolCallResponse(ok=False)`` so the agent can self-correct."""
+    available = ", ".join(AGENTIC_RED_TOOLS)
+    if status_code is not None and detail:
+        suffix = f" (verifier HTTP {status_code}: {detail[:200]})"
+    elif detail:
+        suffix = f" ({detail[:200]})"
+    else:
+        suffix = ""
+    meta: dict[str, Any] = {"synthetic_unknown_tool": True}
+    if status_code is not None:
+        meta["http_status"] = status_code
+    return RedToolCallResponse(
+        session_id=request.session_id,
+        tool_name=request.tool_name,
+        ok=False,
+        output="",
+        error=f"Unknown tool {request.tool_name!r}. Available tools: {available}.{suffix}",
+        remaining_steps=1,
+        remaining_probes=0,
+        metadata=meta,
+    )
+
+
 class AsyncVerifierClient:
     """Async non-blocking client for concurrent local Docker verifier sessions.
 
@@ -898,11 +956,40 @@ class AsyncVerifierClient:
 
     async def call_red_tool(self, request: RedToolCallRequest) -> RedToolCallResponse:
         if self._async_client is None:
-            return await asyncio.to_thread(self._sync.call_red_tool, request)
+            try:
+                return await asyncio.to_thread(self._sync.call_red_tool, request)
+            except httpx.HTTPStatusError as exc:
+                detail = _extract_http_error_detail(exc.response)
+                if _is_unknown_tool_http_error(request.tool_name, exc.response.status_code, detail):
+                    return _synthetic_unknown_tool_response(
+                        request,
+                        detail=detail,
+                        status_code=exc.response.status_code,
+                    )
+                raise
+            except KeyError as exc:
+                detail = str(exc)
+                detail_lower = detail.lower()
+                is_session_err = "session" in detail_lower and any(
+                    marker in detail_lower for marker in ("expired", "closed", "unknown or expired")
+                )
+                if not is_session_err and (
+                    "tool" in detail_lower or request.tool_name.strip() not in AGENTIC_RED_TOOLS
+                ):
+                    return _synthetic_unknown_tool_response(request, detail=detail)
+                raise
         resp = await self._async_client.post(
             VERIFIER_ENDPOINTS["red_session_tool"],
             json=request.model_dump(mode="json"),
         )
+        if resp.status_code in {400, 404}:
+            detail = _extract_http_error_detail(resp)
+            if _is_unknown_tool_http_error(request.tool_name, resp.status_code, detail):
+                return _synthetic_unknown_tool_response(
+                    request,
+                    detail=detail,
+                    status_code=resp.status_code,
+                )
         resp.raise_for_status()
         return RedToolCallResponse.model_validate(resp.json())
 
@@ -923,13 +1010,13 @@ class AsyncVerifierClient:
 class AsyncInferenceDispatcher:
     """Async inference dispatcher driving continuous-batching backends without lockstep.
 
-    - Backends with native ``agenerate`` (e.g. ``MockInferenceBackend``) run directly on
-      the event loop with full concurrency.
+    - Backends with native ``agenerate`` (e.g. ``OpenAICompatBackend``, ``MockInferenceBackend``)
+      run directly on the event loop with full concurrency and clean cancellation (no orphan
+      ``ThreadPoolExecutor`` zombie HTTP decodes!).
     - ``ColabInferenceBackend`` uses an async micro-batch coalescer so concurrent turns
       from 14–28 live RE episodes naturally pack into single high-throughput GPU batches
       without waiting for slow/tool-bound episodes!
-    - Sync HTTP backends (``OpenAICompatBackend``) execute concurrently across a wide
-      ``ThreadPoolExecutor`` so vLLM's continuous batching stays saturated.
+    - Custom sync-only backends without ``agenerate`` fall back to a ``ThreadPoolExecutor``.
     """
 
     def __init__(
@@ -963,6 +1050,11 @@ class AsyncInferenceDispatcher:
         if self._executor is not None:
             self._executor.shutdown(wait=False)
             self._executor = None
+        aclose_fn = getattr(self.backend, "aclose", None)
+        if callable(aclose_fn):
+            res = aclose_fn()
+            if inspect.isawaitable(res):
+                await res
 
     async def _flush_colab_microbatch(self) -> None:
         await asyncio.sleep(self._colab_coalesce_sec)
@@ -1433,18 +1525,53 @@ class AsyncREAgentRunner:
                         float(ag_cfg.tool_timeout_sec),
                         max(1.0, rem_before_tool),
                     )
-                    tool_resp = await avc.call_red_tool(
-                        RedToolCallRequest(
-                            session_id=session_resp.session_id,
-                            tool_name=tool_call.name,
-                            arguments=tool_call.arguments,
-                            timeout_sec=eff_tool_timeout,
-                        )
+                    tool_req = RedToolCallRequest(
+                        session_id=session_resp.session_id,
+                        tool_name=tool_call.name,
+                        arguments=tool_call.arguments,
+                        timeout_sec=eff_tool_timeout,
                     )
+                    try:
+                        tool_resp = await avc.call_red_tool(tool_req)
+                    except httpx.HTTPStatusError as exc:
+                        detail = _extract_http_error_detail(exc.response)
+                        if _is_unknown_tool_http_error(
+                            tool_call.name, exc.response.status_code, detail
+                        ):
+                            tool_resp = _synthetic_unknown_tool_response(
+                                tool_req,
+                                detail=detail,
+                                status_code=exc.response.status_code,
+                            )
+                        else:
+                            raise
+                    is_synthetic_unknown = bool(tool_resp.metadata.get("synthetic_unknown_tool"))
                     tool_steps += 1
                     tool_cost = round(tool_cost + float(tool_resp.tool_cost), 6)
-                    remaining_probes = tool_resp.remaining_probes
-                    ctx.update_workspace_files(tool_resp.workspace_files)
+                    if is_synthetic_unknown:
+                        eff_rem_steps = max(0, ag_cfg.max_steps - tool_steps)
+                        eff_rem_probes = (
+                            remaining_probes
+                            if remaining_probes is not None
+                            else session_resp.probe_budget
+                        )
+                        now_syn = time.monotonic()
+                        tool_resp = tool_resp.model_copy(
+                            update={
+                                "step_index": tool_steps,
+                                "remaining_steps": eff_rem_steps,
+                                "remaining_probes": eff_rem_probes,
+                                "difficulty_tier": difficulty_tier,
+                                "time_budget_sec": round(time_budget_sec, 3),
+                                "elapsed_sec": round(max(0.0, now_syn - t0), 3),
+                                "remaining_sec": round(max(0.0, deadline - now_syn), 3),
+                                "workspace_files": list(ctx.workspace_files),
+                                "best_draft_status": ctx.best_draft.status_summary(),
+                            }
+                        )
+                    else:
+                        remaining_probes = tool_resp.remaining_probes
+                        ctx.update_workspace_files(tool_resp.workspace_files)
 
                     if tool_call.name == "compile_and_check_c":
                         cand_c = str(
@@ -1512,9 +1639,20 @@ class AsyncREAgentRunner:
                         break
                     continue
 
-                # No tool call emitted: if model output a C function body directly, treat as
-                # fast zero-tool System-1 submission; otherwise prompt with live clock header.
-                if "{" in extracted_c and "}" in extracted_c:
+                # No tool call emitted: ONLY take the zero-tool System-1 direct-C shortcut when
+                # no tool-call markup was attempted AND extracted_c defines exported_symbol.
+                completion_lower = completion.lower()
+                has_tool_call_markup = (
+                    "<tool_call" in completion_lower
+                    or "<function=" in completion_lower
+                    or "<|call:" in completion_lower
+                )
+                if (
+                    not has_tool_call_markup
+                    and "{" in extracted_c
+                    and "}" in extracted_c
+                    and task.exported_symbol in extracted_c
+                ):
                     recovered_c = extracted_c
                     break
 
@@ -1535,12 +1673,22 @@ class AsyncREAgentRunner:
                     best_draft_status=ctx.best_draft.status_summary(),
                     compaction_count=ctx.compaction_count,
                 )
+                if has_tool_call_markup:
+                    reminder_body = (
+                        "Your `<tool_call>` had a syntax/JSON parsing error and could not be executed. "
+                        'Emit valid JSON inside `<tool_call>{"name": "...", "arguments": {...}}</tool_call>` '
+                        "(escape newlines as `\\n` and quotes as `\\\"`), or call `submit_final_c` with clean C11 code."
+                    )
+                else:
+                    reminder_body = (
+                        f"No valid `<tool_call>` or complete `{task.exported_symbol}` C function body detected. "
+                        "Either invoke a tool (`inspect_binary`, `run_python_analysis`, `probe_emulate`, "
+                        "`compile_and_check_c`, `compact_context`) or call `submit_final_c` with clean C11 code."
+                    )
                 reminder = (
                     f"{clock_hdr}\n"
                     '<tool_response name="orchestrator">\n'
-                    "No valid `<tool_call>` or C function body detected. Either invoke a tool "
-                    "(`inspect_binary`, `run_python_analysis`, `probe_emulate`, "
-                    "`compile_and_check_c`, `compact_context`) or call `submit_final_c` with clean C11 code.\n"
+                    f"{reminder_body}\n"
                     "</tool_response>"
                 )
                 ctx.append_tool_observation("orchestrator", reminder, turn_index=turn_idx + 1)
@@ -1664,11 +1812,137 @@ class AsyncREAgentRunner:
             "red_telemetry": agg_telemetry,
         }
 
+    def _build_error_episode_result(
+        self,
+        spec: AgentEpisodeSpec,
+        exc: BaseException,
+    ) -> dict[str, Any]:
+        """Construct a schema-valid failed episode payload when an episode raises unexpectedly."""
+        ag_cfg = self.config.agentic
+        task = spec.task
+        eff_tier: DifficultyTier = spec.difficulty_tier or ag_cfg.difficulty_tier or "medium"
+        eff_budget = float(
+            spec.time_budget_sec
+            if spec.time_budget_sec is not None
+            else (
+                ag_cfg.time_budget_sec
+                if ag_cfg.time_budget_sec is not None
+                else ag_cfg.time_budget_policy.budget_for_tier(eff_tier)
+            )
+        )
+        eff_budget = max(0.05, eff_budget)
+        err_msg = f"{type(exc).__name__}: {exc}"[:600]
+        now_mono = time.monotonic()
+        obf_metrics = (
+            spec.blue_verification.candidate_metrics
+            if spec.blue_verification is not None
+            else task.orig_metrics
+        )
+        max_ctx_tokens = int(
+            spec.max_context_tokens
+            if spec.max_context_tokens is not None
+            else min(spec.red_model.max_model_len, self.config.hardware.max_context_tokens)
+        )
+        red_sub = DeobfuscationSubmission(
+            task_id=task.task_id,
+            episode_id=spec.episode_id,
+            model_id=spec.red_model.model_id,
+            c_code="",
+            obfuscated_disassembly_sha256=obf_metrics.sha256 if obf_metrics else "",
+            obfuscated_metrics=obf_metrics,
+            difficulty_tier=eff_tier,
+            time_budget_sec=eff_budget,
+            elapsed_sec=0.0,
+            compaction_count=0,
+            metadata={"episode_error": err_msg},
+        )
+        red_ver = VerificationResult(
+            task_id=task.task_id,
+            stage="deobfuscation",
+            passed=False,
+            failure_category="internal_error",
+            failure_detail=err_msg,
+            compiled=False,
+            functional_equivalence=False,
+            orig_metrics=task.orig_metrics,
+            obf_baseline_metrics=obf_metrics,
+            difficulty_tier=eff_tier,
+            time_budget_sec=eff_budget,
+            elapsed_sec=0.0,
+            remaining_sec=eff_budget,
+            compaction_count=0,
+            metadata={"episode_error": err_msg},
+        )
+        red_rew = RewardBreakdown(
+            role="red",
+            total_reward=-1.0,
+            sla_passed=False,
+            functional_score=0.0,
+            notes=[f"episode_error: {err_msg}"],
+            metadata={"episode_error": err_msg},
+        )
+        agg_telemetry = {
+            "session_id": "",
+            "backend": self.red_backend.backend_kind,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "latency_ms": 0.0,
+            "tokens_per_sec": 0.0,
+            "peak_vram_gb": None,
+            "estimated_cu_used": 0.0,
+            "num_turns": 0,
+            "tool_steps": 0,
+            "tool_cost": 0.0,
+            "difficulty_tier": eff_tier,
+            "time_budget_sec": round(eff_budget, 3),
+            "elapsed_sec": 0.0,
+            "remaining_sec": round(eff_budget, 3),
+            "compaction_count": 0,
+            "auto_submitted": False,
+            "timed_out": False,
+            "best_draft_status": "none",
+            "max_context_tokens": max_ctx_tokens,
+            "completed_at_monotonic": round(now_mono, 6),
+            "error": err_msg,
+        }
+        return {
+            "episode_id": spec.episode_id,
+            "session_id": "",
+            "red_messages": [],
+            "red_turns": [],
+            "trajectory_segments": [],
+            "assistant_token_mask": [],
+            "red_completion": "",
+            "red_submission": red_sub,
+            "red_verification": red_ver,
+            "red_reward": red_rew,
+            "blue_reward": None,
+            "tool_steps": 0,
+            "tool_cost": 0.0,
+            "tool_trace": [],
+            "difficulty_tier": eff_tier,
+            "time_budget_sec": eff_budget,
+            "elapsed_sec": 0.0,
+            "remaining_sec": eff_budget,
+            "compaction_count": 0,
+            "compaction_events": [],
+            "auto_submitted": False,
+            "timed_out": False,
+            "best_draft_status": "none",
+            "completed_at_monotonic": now_mono,
+            "error": err_msg,
+            "red_telemetry": agg_telemetry,
+        }
+
     async def run_episodes_async(
         self,
         specs: Sequence[AgentEpisodeSpec],
     ) -> list[dict[str, Any]]:
-        """Execute all ``specs`` concurrently with full async task-level parallelism."""
+        """Execute all ``specs`` concurrently with full async task-level parallelism.
+
+        Individual episode exceptions are isolated via ``return_exceptions=True`` so one
+        anomalous episode can never abort concurrent peer episodes in the batch.
+        """
         spec_list = list(specs)
         if not spec_list:
             return []
@@ -1687,7 +1961,24 @@ class AsyncREAgentRunner:
                 )
                 for spec in spec_list
             ]
-            return list(await asyncio.gather(*tasks))
+            raw_results = await asyncio.gather(*tasks, return_exceptions=True)
+            results: list[dict[str, Any]] = []
+            for spec, res in zip(spec_list, raw_results, strict=True):
+                if isinstance(res, BaseException):
+                    if isinstance(res, (KeyboardInterrupt, SystemExit)):
+                        raise res
+                    logger.error(
+                        "Agent episode %s (task=%s) failed with unhandled %s: %s",
+                        spec.episode_id,
+                        spec.task.task_id,
+                        type(res).__name__,
+                        res,
+                        exc_info=res,
+                    )
+                    results.append(self._build_error_episode_result(spec, res))
+                else:
+                    results.append(res)
+            return results
 
     def run_episodes(self, specs: Sequence[AgentEpisodeSpec]) -> list[dict[str, Any]]:
         """Synchronous entrypoint running all ``specs`` concurrently in an ``asyncio`` event loop."""

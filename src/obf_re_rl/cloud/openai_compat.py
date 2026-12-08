@@ -7,6 +7,7 @@ Colab session via ``remote_worker/serve_vllm.py`` and forwarded over SSH.
 
 from __future__ import annotations
 
+import asyncio
 import os
 import time
 from collections.abc import Sequence
@@ -46,6 +47,7 @@ class OpenAICompatBackend(InferenceBackend):
         extra_headers: dict[str, str] | None = None,
         default_extra_body: dict[str, Any] | None = None,
         client: httpx.Client | None = None,
+        async_client: httpx.AsyncClient | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         if not self.base_url.endswith("/v1"):
@@ -77,13 +79,48 @@ class OpenAICompatBackend(InferenceBackend):
                 timeout=httpx.Timeout(self.timeout_sec),
             )
         )
+        self._owns_async_client = async_client is None
+        self._async_client: httpx.AsyncClient | None = async_client
+        self._async_client_loop: asyncio.AbstractEventLoop | None = None
         self._headers = headers
 
-    def _endpoint_url(self, path: str) -> str:
+    def _endpoint_url(self, path: str, *, client_base_url: httpx.URL | None = None) -> str:
         rel = path.lstrip("/")
-        if self._client.base_url and str(self._client.base_url).rstrip("/").endswith("/v1"):
+        base = client_base_url if client_base_url is not None else self._client.base_url
+        if base and str(base).rstrip("/").endswith("/v1"):
             return f"/{rel}"
         return f"{self.base_url}/{rel}"
+
+    def _get_async_client(self) -> httpx.AsyncClient:
+        loop: asyncio.AbstractEventLoop | None = None
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+
+        if self._async_client is not None:
+            if not self._owns_async_client:
+                return self._async_client
+            loop_stale = (
+                self._async_client_loop is not None
+                and loop is not None
+                and self._async_client_loop is not loop
+            )
+            if not self._async_client.is_closed and not loop_stale:
+                return self._async_client
+
+        pool_limit = max(64, self.max_concurrency * 2)
+        self._async_client = httpx.AsyncClient(
+            base_url=self.base_url,
+            headers=self._headers,
+            timeout=httpx.Timeout(self.timeout_sec),
+            limits=httpx.Limits(
+                max_connections=pool_limit,
+                max_keepalive_connections=min(64, pool_limit),
+            ),
+        )
+        self._async_client_loop = loop
+        return self._async_client
 
     def _build_payload(self, request: InferenceRequest) -> tuple[str, dict[str, Any]]:
         use_chat = bool(request.messages)
@@ -154,12 +191,43 @@ class OpenAICompatBackend(InferenceBackend):
                 ) from exc
         raise CloudBackendError(f"OpenAI-compatible request failed: {last_error}")
 
-    def generate(self, request: InferenceRequest) -> InferenceResponse:
-        endpoint, payload = self._build_payload(request)
-        t0 = time.perf_counter()
-        data = self._post_with_retries(endpoint, payload)
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    async def _apost_with_retries(self, endpoint: str, payload: dict[str, Any]) -> dict[str, Any]:
+        client = self._get_async_client()
+        url = self._endpoint_url(endpoint, client_base_url=client.base_url)
+        last_error: Exception | None = None
+        for attempt in range(self.max_retries + 1):
+            try:
+                resp = await client.post(url, json=payload, headers=self._headers)
+                if resp.status_code in _RETRYABLE_STATUS_CODES and attempt < self.max_retries:
+                    await asyncio.sleep(self.retry_backoff_sec * (2**attempt))
+                    continue
+                if resp.status_code >= 400:
+                    raise CloudBackendError(
+                        f"OpenAI-compatible endpoint {url} returned HTTP {resp.status_code}: "
+                        f"{resp.text[:400]}"
+                    )
+                return dict(resp.json())
+            except asyncio.CancelledError:
+                # Immediately propagate cancellation so httpx closes the TCP connection and
+                # vLLM aborts the server-side decode instead of burning KV cache.
+                raise
+            except (httpx.TimeoutException, httpx.TransportError) as exc:
+                last_error = exc
+                if attempt < self.max_retries:
+                    await asyncio.sleep(self.retry_backoff_sec * (2**attempt))
+                    continue
+                raise CloudBackendError(
+                    f"OpenAI-compatible request to {url} failed after {attempt + 1} attempts: {exc}"
+                ) from exc
+        raise CloudBackendError(f"OpenAI-compatible request failed: {last_error}")
 
+    def _parse_response(
+        self,
+        request: InferenceRequest,
+        endpoint: str,
+        data: dict[str, Any],
+        elapsed_ms: float,
+    ) -> InferenceResponse:
         choices = list(data.get("choices") or [])
         completions: list[str] = []
         reasoning_traces: list[str | None] = []
@@ -205,6 +273,26 @@ class OpenAICompatBackend(InferenceBackend):
             metadata={"endpoint": endpoint, "base_url": self.base_url},
         )
 
+    def generate(self, request: InferenceRequest) -> InferenceResponse:
+        endpoint, payload = self._build_payload(request)
+        t0 = time.perf_counter()
+        data = self._post_with_retries(endpoint, payload)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        return self._parse_response(request, endpoint, data, elapsed_ms)
+
+    async def agenerate(self, request: InferenceRequest) -> InferenceResponse:
+        """Execute a native async HTTP inference request using ``httpx.AsyncClient``.
+
+        Cancellation via ``asyncio.wait_for`` aborts the in-flight HTTP connection
+        immediately so upstream servers (e.g. ``vllm serve``) cancel decode right away
+        instead of running orphan zombie generations in a ``ThreadPoolExecutor``.
+        """
+        endpoint, payload = self._build_payload(request)
+        t0 = time.perf_counter()
+        data = await self._apost_with_retries(endpoint, payload)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        return self._parse_response(request, endpoint, data, elapsed_ms)
+
     def generate_batch(self, requests: Sequence[InferenceRequest]) -> list[InferenceResponse]:
         req_list = list(requests)
         if not req_list:
@@ -235,6 +323,20 @@ class OpenAICompatBackend(InferenceBackend):
                 "error": str(exc),
             }
 
+    async def aclose(self) -> None:
+        """Close the managed ``httpx.AsyncClient`` if owned by this backend."""
+        if self._owns_async_client and self._async_client is not None:
+            client = self._async_client
+            self._async_client = None
+            self._async_client_loop = None
+            await client.aclose()
+
     def close(self) -> None:
         if self._owns_client:
             self._client.close()
+
+    async def __aenter__(self) -> OpenAICompatBackend:
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        await self.aclose()
