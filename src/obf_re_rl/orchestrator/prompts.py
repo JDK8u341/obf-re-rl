@@ -130,33 +130,74 @@ RED_SYSTEM_PROMPT = (
     "5. Respond with ONE complete, self-contained C code block fenced with ```c ... ```."
 )
 
+COMPACT_CONTEXT_TOOL_NAME = "compact_context"
+AGENTIC_RED_TOOLS: tuple[str, ...] = (
+    "inspect_binary",
+    "run_python_analysis",
+    "probe_emulate",
+    "compile_and_check_c",
+    "submit_final_c",
+    COMPACT_CONTEXT_TOOL_NAME,
+)
+URGENT_TIME_FRACTION_THRESHOLD: float = 0.25
+URGENT_TIME_SEC_THRESHOLD: float = 60.0
+CONTEXT_PRESSURE_RATIO: float = 0.65
+
 AGENTIC_RED_SYSTEM_PROMPT = (
-    "You are Red, an expert tool-augmented binary reverse engineer and C deobfuscator.\n"
-    "You operate inside an air-gapped offline RE sandbox containing ONLY the stripped "
-    "`libobf.so` binary and `abi.h`. Your objective is to recover clean, simplified, 100% "
-    "functionally equivalent C11 source code for `target_fn`.\n\n"
-    "Available offline RE tools (invoke ONE tool per turn using `<tool_call>...</tool_call>`):\n"
-    "1. `inspect_binary` (cost 0.15): static analysis on `libobf.so`. Arguments: "
-    "`{\"mode\": \"disasm\"|\"cfg\"|\"sections\"|\"rodata\"|\"symbols\"|\"decompile\"|\"summary\", "
-    "\"offset\": 0, \"max_lines\": 200, \"section\": \".rodata\"}`.\n"
-    "2. `run_python_analysis` (cost 0.35): run an offline Python 3.12 script in the sandbox "
-    "(`capstone`, `unicorn`, `z3` are pre-installed; `libobf.so` and `abi.h` are in cwd). "
-    "Use this to simplify MBA expressions with Z3, decode CFG dispatchers, or inspect bytes. "
+    "You are Red, an expert reverse engineer working at an air-gapped Linux RE workstation.\n"
+    "Your session workspace contains the stripped obfuscated binary `libobf.so`, the target C ABI "
+    "header `abi.h`, and persistent scratchpad files (`notes.md`, `draft.c`) that survive across "
+    "turns within this session. Your goal is to recover clean, simplified, idiomatic, 100% "
+    "functionally equivalent C11 source code for `target_fn` within your wall-clock time budget.\n\n"
+    "Wall-Clock Governance & Iterative Workflow:\n"
+    "- You are governed by a difficulty-aware wall-clock deadline (NOT an artificial tiny step or "
+    "token cap). Every turn begins with a live `[WORKSTATION CLOCK: ...]` status header showing "
+    "exact remaining wall-clock seconds, difficulty tier, context token utilization, workspace files, "
+    "and best compiled draft status.\n"
+    "- Use your full native reasoning and real iterative RE workflow:\n"
+    "  `inspect_binary` (disasm / CFG / `.rodata` / `r2` decompile) -> `run_python_analysis` "
+    "(`z3` MBA simplification, `capstone` decoding, `unicorn` micro-emulation; persist findings to "
+    "`notes.md` / `draft.c`) -> `probe_emulate` (test concrete hex inputs on `libobf.so`) -> "
+    "`compile_and_check_c` (compile `draft.c` with `clang -O2`, inspect real compiler diagnostics "
+    "and concrete input/output counterexamples vs `libobf.so`, fix every mismatch) -> "
+    "`submit_final_c`.\n"
+    "- Pace yourself by the live clock: investigate thoroughly while plenty of time remains, and "
+    "pivot immediately to finalizing, verifying via `compile_and_check_c`, and calling "
+    "`submit_final_c` whenever `<25%` or `<60s` remains.\n\n"
+    "Available Tools (invoke ONE tool per turn using `<tool_call>...</tool_call>`):\n"
+    "1. `inspect_binary`: read-only static inspection on `libobf.so` (and workspace `notes`/`draft`). "
+    "Arguments: `{\"mode\": \"disasm\"|\"cfg\"|\"sections\"|\"rodata\"|\"symbols\"|\"decompile\"|"
+    "\"summary\"|\"notes\"|\"draft\", \"offset\": 0, \"max_lines\": 200, \"section\": \".rodata\"}`.\n"
+    "2. `run_python_analysis`: run a Python 3.12 script inside the isolated workstation sandbox "
+    "(`capstone`, `unicorn`, `z3` pre-installed; `libobf.so` and `abi.h` are read-only in cwd; "
+    "`notes.md` and `draft.c` are writable persistent scratch files in cwd). Use this to simplify "
+    "MBA formulas with Z3, decode CFF dispatchers, extract constants, or run Unicorn traces. "
     "Arguments: `{\"script\": \"...\"}`.\n"
-    "3. `probe_emulate` (cost 0.25, budgeted): dynamically execute/emulate `target_fn` in "
-    "`libobf.so` on bounded hex-encoded inputs to verify hypotheses. "
-    "Arguments: `{\"inputs\": [\"<hex>\", ...]}`.\n"
-    "4. `compile_and_check_c` (cost 0.25): compile a draft C candidate with `clang -O2` "
-    "(anti-cheat checked) and self-test it ONLY against `libobf.so` on your probe inputs. "
+    "3. `probe_emulate`: dynamically execute/emulate `target_fn` inside `libobf.so` on concrete "
+    "hex-encoded input frames (or `{\"mode\": \"unicorn\", \"args\": [...]}`) to test hypotheses "
+    "and gather ground-truth I/O behavior of `libobf.so`. Arguments: `{\"inputs\": [\"<hex>\", ...]}`.\n"
+    "4. `compile_and_check_c`: save your draft to `draft.c`, compile with `clang -O2` (anti-cheat "
+    "checked), and differentially self-test ONLY against `libobf.so` on your probe inputs. Returns "
+    "real compiler diagnostics/warnings, `.text` compression ratio, and exact mismatch counterexamples. "
     "Arguments: `{\"c_code\": \"...\", \"probe_inputs\": [\"<hex>\", ...]}`.\n"
-    "5. `submit_final_c` (cost 0.0): submit your final clean, compressed C11 implementation "
-    "for authoritative verification. Arguments: `{\"c_code\": \"...\"}`.\n\n"
-    "Cognitive-economy & anti-cheat rules:\n"
-    "- Correctness + structural compression strictly dominate. Solve trivial code directly if "
-    "certain, or escalate surgically to `inspect_binary`, `run_python_analysis` (`z3`/`capstone`), "
-    "`probe_emulate`, and `compile_and_check_c` when facing MBA, BCF, or CFF obfuscation.\n"
-    "- NEVER hardcode lookup tables (`.rodata` bloat guard), raw machine-code byte arrays, "
-    "inline `asm`, or 1:1 register transliterations.\n"
+    "5. `submit_final_c`: submit your final clean, simplified, 100% equivalent C11 implementation "
+    "for authoritative verification against hidden tests. Arguments: `{\"c_code\": \"...\"}`.\n"
+    "6. `compact_context` (agent meta-tool, zero sandbox cost): fold bulky older turns (raw "
+    "disassembly dumps, verbose stdout, superseded hypotheses) into a structured "
+    "`<compacted_working_memory>` checkpoint while preserving pinned `abi.h`, binary triage digest, "
+    "persistent `notes.md` / latest verified `draft.c`, confirmed invariants, and live clock. "
+    "Call proactively when context fills up; automatic dual-stage compaction also protects you near "
+    "the context limit. Arguments: `{\"working_memory_summary\": \"...\", "
+    "\"confirmed_facts\": [\"...\"], \"next_hypothesis\": \"...\"}`.\n\n"
+    "Hard SLA & Anti-Cheat Rules:\n"
+    "- Match the EXACT constants, bit-shifts, multipliers, thresholds, and edge cases in `libobf.so`. "
+    "NEVER assume memorized upstream constants — constants may be semantically perturbed.\n"
+    "- Produce clean, minimal, compressed C11 (simplify MBA/BCF/CFF; avoid bloated 1:1 register "
+    "transliterations). Allowed headers ONLY: `stdint.h`, `stddef.h`, `stdbool.h`, `limits.h`, "
+    "`string.h`, `stdlib.h`, `ctype.h`, `assert.h`, `inttypes.h`, `stdalign.h`, `stdarg.h`, "
+    "`math.h`, and `\"abi.h\"`.\n"
+    "- STRICTLY FORBIDDEN: lookup-table smuggling (`.rodata` bloat), raw machine-code byte arrays, "
+    "inline `asm`, `#pragma`, non-allowlisted attributes, or I/O/socket/exec/dl*/mmap.\n"
     "- Emit tool calls strictly as:\n"
     "<tool_call>{\"name\": \"tool_name\", \"arguments\": {...}}</tool_call>"
 )
@@ -287,8 +328,38 @@ def _tool_call_from_dict(obj: dict[str, Any], raw: str) -> ParsedToolCall | None
     return ParsedToolCall(name=name.strip(), arguments=args, raw=raw)
 
 
+def _normalize_parsed_tool_call(call: ParsedToolCall) -> ParsedToolCall:
+    """Normalize canonical names and arguments for built-in meta-tools like ``compact_context``."""
+    lower = call.name.strip().lower()
+    if lower in {COMPACT_CONTEXT_TOOL_NAME, "compact_memory", "compact"}:
+        args = dict(call.arguments)
+        summary = args.get("working_memory_summary")
+        if summary is None:
+            summary = args.get("summary") or args.get("memory") or ""
+        raw_facts = args.get("confirmed_facts")
+        if raw_facts is None:
+            raw_facts = args.get("facts") or []
+        if isinstance(raw_facts, str):
+            facts = [raw_facts.strip()] if raw_facts.strip() else []
+        elif isinstance(raw_facts, list):
+            facts = [str(item).strip() for item in raw_facts if str(item).strip()]
+        else:
+            facts = [str(raw_facts)]
+        next_hyp = args.get("next_hypothesis")
+        if next_hyp is None:
+            next_hyp = args.get("hypothesis") or args.get("next_step") or ""
+        args["working_memory_summary"] = str(summary)
+        args["confirmed_facts"] = facts
+        args["next_hypothesis"] = str(next_hyp)
+        return ParsedToolCall(name=COMPACT_CONTEXT_TOOL_NAME, arguments=args, raw=call.raw)
+    return call
+
+
 def parse_tool_call(response_text: str) -> ParsedToolCall | None:
-    """Parse a structured tool call from Qwen3/XML, Gemma-4, Harmony, or JSON output."""
+    """Parse a structured tool call from Qwen3/XML, Gemma-4, Harmony, or JSON output.
+
+    Supports all 5 verifier RE tools plus the 6th agent meta-tool ``compact_context``.
+    """
     _trace, cleaned = split_reasoning_and_content(response_text)
 
     # 1. Harmony channel tool call (may appear alongside <|channel|>analysis in raw text).
@@ -301,14 +372,18 @@ def parse_tool_call(response_text: str) -> ParsedToolCall | None:
         parsed_args = _try_parse_json_object(body)
         if parsed_args is None:
             parsed_args = {"script": body} if fn_name in {"python", "run_python_analysis"} else {}
-        return ParsedToolCall(name=fn_name, arguments=parsed_args, raw=harm_match.group(0))
+        return _normalize_parsed_tool_call(
+            ParsedToolCall(name=fn_name, arguments=parsed_args, raw=harm_match.group(0))
+        )
 
     # 2. Gemma-4 native `<|call:fn{...}<call|>` syntax.
     g4_match = _GEMMA4_CALL_RE.search(cleaned) or _GEMMA4_CALL_RE.search(response_text)
     if g4_match:
         fn_name = g4_match.group(1).strip()
         parsed_args = _normalize_gemma4_call_json(g4_match.group(2)) or {}
-        return ParsedToolCall(name=fn_name, arguments=parsed_args, raw=g4_match.group(0))
+        return _normalize_parsed_tool_call(
+            ParsedToolCall(name=fn_name, arguments=parsed_args, raw=g4_match.group(0))
+        )
 
     # 3. `<tool_call>...</tool_call>` (JSON or Qwen3-Coder XML `<function=...>`).
     tc_match = _TOOL_CALL_TAG_RE.search(cleaned) or _TOOL_CALL_TAG_RE.search(response_text)
@@ -322,13 +397,15 @@ def parse_tool_call(response_text: str) -> ParsedToolCall | None:
             xml_args: dict[str, Any] = {}
             for pm in _QWEN_XML_PARAM_RE.finditer(params_body):
                 xml_args[pm.group(1).strip()] = _coerce_xml_param_value(pm.group(2))
-            return ParsedToolCall(name=fn_name, arguments=xml_args, raw=tc_match.group(0))
+            return _normalize_parsed_tool_call(
+                ParsedToolCall(name=fn_name, arguments=xml_args, raw=tc_match.group(0))
+            )
         # 3b. JSON inside `<tool_call>...</tool_call>`
         obj = _try_parse_json_object(inner)
         if obj is not None:
             parsed = _tool_call_from_dict(obj, tc_match.group(0))
             if parsed is not None:
-                return parsed
+                return _normalize_parsed_tool_call(parsed)
 
     # 4. Bare Qwen3-Coder XML `<function=...>` without outer `<tool_call>` wrapper.
     xml_bare = _QWEN_XML_FUNC_RE.search(cleaned)
@@ -338,7 +415,9 @@ def parse_tool_call(response_text: str) -> ParsedToolCall | None:
             pm.group(1).strip(): _coerce_xml_param_value(pm.group(2))
             for pm in _QWEN_XML_PARAM_RE.finditer(xml_bare.group(2))
         }
-        return ParsedToolCall(name=fn_name, arguments=xml_args, raw=xml_bare.group(0))
+        return _normalize_parsed_tool_call(
+            ParsedToolCall(name=fn_name, arguments=xml_args, raw=xml_bare.group(0))
+        )
 
     # 5. Fenced ```json {"name": ..., "arguments": {...}} ``` fallback.
     for match in _FENCED_CODE_RE.finditer(cleaned):
@@ -348,7 +427,7 @@ def parse_tool_call(response_text: str) -> ParsedToolCall | None:
             if obj is not None:
                 parsed = _tool_call_from_dict(obj, match.group(0))
                 if parsed is not None:
-                    return parsed
+                    return _normalize_parsed_tool_call(parsed)
 
     # 6. Direct raw JSON tool call if the whole cleaned text is a JSON object.
     if cleaned.lstrip().startswith("{"):
@@ -356,7 +435,7 @@ def parse_tool_call(response_text: str) -> ParsedToolCall | None:
         if obj is not None:
             parsed = _tool_call_from_dict(obj, cleaned)
             if parsed is not None:
-                return parsed
+                return _normalize_parsed_tool_call(parsed)
 
     return None
 
@@ -399,13 +478,244 @@ def parse_pass_pipeline(response_text: str) -> PassPipelineSpec | None:
     return None
 
 
+def estimate_tokens(text: str) -> int:
+    """Fast character-based token estimate (~4 chars/token) for context budgeting."""
+    if not text:
+        return 0
+    return max(1, (len(text) + 3) // 4)
+
+
+def estimate_messages_tokens(messages: Sequence[dict[str, str]]) -> int:
+    """Estimate total chat prompt tokens across ``messages`` (including role framing)."""
+    return sum(estimate_tokens(m.get("content", "")) + 6 for m in messages)
+
+
+def format_agent_status_header(
+    *,
+    remaining_sec: float,
+    time_budget_sec: float,
+    difficulty_tier: str = "medium",
+    context_tokens_used: int = 0,
+    max_context_tokens: int = 65536,
+    turn_index: int = 1,
+    remaining_probes: int | None = None,
+    probe_budget: int | None = None,
+    workspace_files: Sequence[str] | None = None,
+    best_draft_status: str = "",
+    compaction_count: int = 0,
+    in_grace_window: bool = False,
+) -> str:
+    """Render the live per-turn workstation clock, context, and urgency status header."""
+    budget = max(1.0, float(time_budget_sec))
+    rem = max(0.0, float(remaining_sec))
+    frac_left = min(1.0, rem / budget)
+    pct_left = int(round(100.0 * frac_left))
+    max_ctx = max(1, int(max_context_tokens))
+    ctx_used = max(0, int(context_tokens_used))
+    ctx_frac = min(1.0, ctx_used / max_ctx)
+    ctx_pct = int(round(100.0 * ctx_frac))
+    tier_label = str(difficulty_tier or "medium").upper()
+
+    clock_parts = [
+        f"remaining {rem:.0f}s / {budget:.0f}s ({pct_left}% left)",
+        f"Difficulty: {tier_label}",
+        f"Context: {ctx_used:,} / {max_ctx:,} tok ({ctx_pct}%)",
+        f"Turn {turn_index}",
+    ]
+    if remaining_probes is not None:
+        if probe_budget is not None:
+            clock_parts.append(f"Probes left: {remaining_probes}/{probe_budget}")
+        else:
+            clock_parts.append(f"Probes left: {remaining_probes}")
+    if compaction_count > 0:
+        clock_parts.append(f"Compactions: {compaction_count}")
+
+    lines = [f"[WORKSTATION CLOCK: {' | '.join(clock_parts)}]"]
+
+    ws_parts: list[str] = []
+    if workspace_files:
+        ws_parts.append("Workspace files: " + ", ".join(workspace_files))
+    if best_draft_status:
+        ws_parts.append(f"Best draft: {best_draft_status}")
+    if ws_parts:
+        lines.append(f"[WORKSPACE: {' | '.join(ws_parts)}]")
+
+    if in_grace_window or rem <= 0.0:
+        lines.append(
+            "URGENT: Wall-clock budget expired (grace submit window active)! "
+            "Stop exploratory analysis and call submit_final_c IMMEDIATELY with your best clean C implementation!"
+        )
+    elif rem < URGENT_TIME_SEC_THRESHOLD:
+        lines.append(
+            "URGENT: <60s remaining! Stop exploratory analysis, finalize your best C implementation, "
+            "run compile_and_check_c once if time permits, or call submit_final_c NOW!"
+        )
+    elif frac_left < URGENT_TIME_FRACTION_THRESHOLD:
+        lines.append(
+            f"URGENT: {rem:.0f}s ({pct_left}% left) remaining! Stop exploratory analysis, finalize your best C "
+            "implementation, run compile_and_check_c once if time permits, or call submit_final_c NOW!"
+        )
+
+    if ctx_frac >= CONTEXT_PRESSURE_RATIO:
+        lines.append(
+            f"CONTEXT NOTICE: Context is {ctx_pct}% full ({ctx_used:,} / {max_ctx:,} tok). "
+            "Consider calling `compact_context` to fold old disassembly/stdout dumps into "
+            "`<compacted_working_memory>` while preserving abi.h, notes.md, draft.c, and confirmed invariants."
+        )
+
+    return "\n".join(lines)
+
+
+def format_compacted_working_memory(
+    *,
+    working_memory_summary: str,
+    confirmed_facts: Sequence[str] = (),
+    next_hypothesis: str = "",
+    abi_header: str = "",
+    initial_summary: str = "",
+    workspace_files: Sequence[str] = (),
+    notes_md: str = "",
+    latest_draft_c: str | None = None,
+    latest_check_report: str | None = None,
+    compaction_index: int = 1,
+    tokens_before: int = 0,
+    tokens_after: int = 0,
+    trigger: str = "agent",
+) -> str:
+    """Render a canonical ``<compacted_working_memory>`` checkpoint preserving pinned RE state."""
+    sections: list[str] = [
+        f'<compacted_working_memory compaction="{compaction_index}" trigger="{trigger}" '
+        f'tokens_before="{tokens_before}" tokens_after="{tokens_after}">'
+    ]
+    if abi_header.strip():
+        sections.append(f"### Pinned ABI Header (`abi.h`)\n```c\n{abi_header.strip()}\n```")
+    if initial_summary.strip():
+        sections.append(f"### Binary Triage Digest\n{initial_summary.strip()}")
+    if workspace_files:
+        sections.append(f"### Workspace Files\n{', '.join(workspace_files)}")
+    if working_memory_summary.strip():
+        sections.append(f"### Working Memory Summary\n{working_memory_summary.strip()}")
+    if confirmed_facts:
+        bullets = "\n".join(f"- {fact}" for fact in confirmed_facts if str(fact).strip())
+        if bullets:
+            sections.append(f"### Confirmed Invariants & Constants\n{bullets}")
+    if notes_md.strip():
+        sections.append(f"### Persistent Workstation Notes (`notes.md`)\n{notes_md.strip()[:4096]}")
+    if latest_draft_c and latest_draft_c.strip():
+        sections.append(f"### Latest Draft C (`draft.c`)\n```c\n{latest_draft_c.strip()}\n```")
+    if latest_check_report and latest_check_report.strip():
+        sections.append(f"### Latest Local Diff / Compiler Report\n{latest_check_report.strip()[:2048]}")
+    if next_hypothesis.strip():
+        sections.append(f"### Next Hypothesis / Immediate Plan\n{next_hypothesis.strip()}")
+    sections.append("</compacted_working_memory>")
+    return "\n\n".join(sections)
+
+
+def format_compact_context_response(
+    *,
+    compaction_index: int,
+    tokens_before: int,
+    tokens_after: int,
+    preserved_items: Sequence[str] = ("abi.h", "binary_digest", "confirmed_facts", "latest_draft_c"),
+    remaining_sec: float | None = None,
+    time_budget_sec: float | None = None,
+    difficulty_tier: str = "medium",
+    max_context_tokens: int = 65536,
+    turn_index: int = 1,
+    remaining_probes: int | None = None,
+    probe_budget: int | None = None,
+    workspace_files: Sequence[str] | None = None,
+    best_draft_status: str = "",
+) -> str:
+    """Format the ``<tool_response>`` returned to the agent after ``compact_context`` executes."""
+    payload = {
+        "tool_name": COMPACT_CONTEXT_TOOL_NAME,
+        "ok": True,
+        "compaction_index": compaction_index,
+        "tokens_before": tokens_before,
+        "tokens_after": tokens_after,
+        "tokens_saved": max(0, tokens_before - tokens_after),
+        "preserved": list(preserved_items),
+        "output": (
+            f"Context compacted (#{compaction_index}): {tokens_before:,} -> {tokens_after:,} tok "
+            f"(saved {max(0, tokens_before - tokens_after):,} tok). Continue your RE analysis."
+        ),
+    }
+    resp_block = (
+        f'<tool_response name="{COMPACT_CONTEXT_TOOL_NAME}">\n'
+        f"{json.dumps(payload, indent=2)}\n"
+        "</tool_response>"
+    )
+    if time_budget_sec is not None and time_budget_sec > 0.0:
+        header = format_agent_status_header(
+            remaining_sec=time_budget_sec if remaining_sec is None else remaining_sec,
+            time_budget_sec=time_budget_sec,
+            difficulty_tier=difficulty_tier,
+            context_tokens_used=tokens_after,
+            max_context_tokens=max_context_tokens,
+            turn_index=turn_index,
+            remaining_probes=remaining_probes,
+            probe_budget=probe_budget,
+            workspace_files=workspace_files,
+            best_draft_status=best_draft_status,
+            compaction_count=compaction_index,
+        )
+        return f"{header}\n{resp_block}"
+    return resp_block
+
+
+def build_compaction_summarizer_messages(
+    *,
+    abi_header: str,
+    initial_summary: str,
+    transcript_excerpt: str,
+    latest_draft_c: str | None = None,
+    remaining_sec: float = 0.0,
+    time_budget_sec: float = 420.0,
+) -> list[dict[str, str]]:
+    """Build prompt messages for automatic Stage-B LLM context compaction summarization."""
+    system_msg = (
+        "You are an expert binary reverse-engineering state compactor.\n"
+        "Compress the prior multi-turn RE investigation into a tight, lossless working-memory JSON "
+        "checkpoint so the agent can continue seamlessly with minimal token overhead.\n"
+        "Preserve EVERY confirmed hex constant, shift width, multiplier, CFG dispatcher state map, "
+        "Z3 MBA simplification result, concrete I/O probe observation, failed hypothesis (to avoid "
+        "retrying dead ends), and open mismatch to fix. NEVER invent or guess constants.\n"
+        "Respond strictly with ONE JSON object:\n"
+        '{"working_memory_summary": "...", "confirmed_facts": ["..."], "next_hypothesis": "..."}'
+    )
+    parts = [
+        f"Clock remaining: {remaining_sec:.0f}s / {time_budget_sec:.0f}s",
+        f"### ABI Header\n```c\n{abi_header.strip()}\n```",
+    ]
+    if initial_summary.strip():
+        parts.append(f"### Binary Triage\n{initial_summary.strip()}")
+    if latest_draft_c and latest_draft_c.strip():
+        parts.append(f"### Latest Draft C\n```c\n{latest_draft_c.strip()}\n```")
+    parts.append(f"### Prior Turns to Fold\n{transcript_excerpt}")
+    return [
+        {"role": "system", "content": system_msg},
+        {"role": "user", "content": "\n\n".join(parts)},
+    ]
+
+
 def format_tool_response(
     tool_name: str,
     response: RedToolCallResponse,
     *,
-    max_output_chars: int = 4096,
+    max_output_chars: int = 8192,
+    remaining_sec: float | None = None,
+    time_budget_sec: float | None = None,
+    difficulty_tier: str | None = None,
+    context_tokens_used: int = 0,
+    max_context_tokens: int = 65536,
+    turn_index: int | None = None,
+    probe_budget: int | None = None,
+    compaction_count: int = 0,
+    workspace_files: Sequence[str] | None = None,
+    best_draft_status: str | None = None,
 ) -> str:
-    """Format a bounded ``<tool_response>`` block (masked to 0 during RL training)."""
+    """Format a bounded ``<tool_response>`` block with live workstation clock & context header."""
     body = response.output
     truncated = response.truncated
     if len(body) > max_output_chars:
@@ -416,7 +726,14 @@ def format_tool_response(
             + body[-half:]
         )
         truncated = True
-    payload = {
+
+    eff_budget = time_budget_sec if time_budget_sec is not None else response.time_budget_sec
+    eff_remaining = remaining_sec if remaining_sec is not None else response.remaining_sec
+    eff_tier = difficulty_tier or response.difficulty_tier
+    eff_ws_files = list(workspace_files) if workspace_files is not None else list(response.workspace_files)
+    eff_best_draft = best_draft_status if best_draft_status is not None else response.best_draft_status
+
+    payload: dict[str, Any] = {
         "tool_name": tool_name,
         "ok": response.ok,
         "step_index": response.step_index,
@@ -428,7 +745,36 @@ def format_tool_response(
         "error": response.error,
         "output": body,
     }
-    return f"<tool_response name=\"{tool_name}\">\n{json.dumps(payload, indent=2)}\n</tool_response>"
+    if eff_budget and eff_budget > 0.0:
+        payload["difficulty_tier"] = eff_tier
+        payload["time_budget_sec"] = round(eff_budget, 2)
+        payload["elapsed_sec"] = round(response.elapsed_sec, 2)
+        payload["remaining_sec"] = round(eff_remaining, 2)
+        payload["time_expired"] = response.time_expired
+        payload["in_grace_window"] = response.in_grace_window
+    if eff_ws_files:
+        payload["workspace_files"] = eff_ws_files
+    if eff_best_draft:
+        payload["best_draft_status"] = eff_best_draft
+
+    resp_block = f'<tool_response name="{tool_name}">\n{json.dumps(payload, indent=2)}\n</tool_response>'
+    if eff_budget and eff_budget > 0.0:
+        header = format_agent_status_header(
+            remaining_sec=eff_remaining,
+            time_budget_sec=eff_budget,
+            difficulty_tier=eff_tier,
+            context_tokens_used=context_tokens_used,
+            max_context_tokens=max_context_tokens,
+            turn_index=(response.step_index + 1) if turn_index is None else turn_index,
+            remaining_probes=response.remaining_probes,
+            probe_budget=probe_budget,
+            workspace_files=eff_ws_files or None,
+            best_draft_status=eff_best_draft,
+            compaction_count=compaction_count,
+            in_grace_window=response.in_grace_window or response.time_expired,
+        )
+        return f"{header}\n{resp_block}"
+    return resp_block
 
 
 def _thinking_instruction(model: ModelSpec, thinking_budget_tokens: int | None = None) -> str:
@@ -443,8 +789,8 @@ def _thinking_instruction(model: ModelSpec, thinking_budget_tokens: int | None =
         return "\nDo not emit lengthy chain-of-thought; output the final ```c code block directly."
     if budget is not None and budget > 0:
         return (
-            f"\nKeep your internal reasoning concise (target <= {budget} tokens) before "
-            "outputting the final ```c code block."
+            f"\nReason thoroughly through ABI, constants, control flow, and edge cases "
+            f"(advisory reasoning budget ~{budget} tokens) before outputting the final ```c code block."
         )
     if model.thinking_mode in {"low", "medium", "high"}:
         return (
@@ -518,39 +864,74 @@ def _red_user_content(
 def _agentic_red_user_content(
     task: TargetFunctionSpec,
     session_info: StartRedSessionResponse,
+    *,
+    max_context_tokens: int = 65536,
+    remaining_sec: float | None = None,
+    context_tokens_used: int | None = None,
+    turn_index: int = 1,
 ) -> str:
     # Anti-leakage invariant: NEVER reference task.original_c_code or task.perturbed_c_code!
-    tools_str = ", ".join(session_info.available_tools) or (
-        "inspect_binary, run_python_analysis, probe_emulate, compile_and_check_c, submit_final_c"
-    )
-    parts = [
+    avail_tools = list(session_info.available_tools) or list(AGENTIC_RED_TOOLS[:-1])
+    if COMPACT_CONTEXT_TOOL_NAME not in avail_tools:
+        avail_tools.append(COMPACT_CONTEXT_TOOL_NAME)
+    tools_str = ", ".join(avail_tools)
+    ws_files = list(session_info.workspace_files) or ["abi.h", "libobf.so"]
+
+    body_parts = [
         f"Task ID: {task.task_id}",
         f"Session ID: {session_info.session_id}",
         f"Exported symbol: `{task.exported_symbol}`",
         f"Target architecture: `{task.target_arch}`",
         f"Available tools: {tools_str}",
-        f"Budgets: max_steps={session_info.max_steps}, probe_budget={session_info.probe_budget}",
+        (
+            f"Session Governance: difficulty={session_info.difficulty_tier.upper()}, "
+            f"wall_clock_budget={session_info.time_budget_sec:.0f}s "
+            f"(+{session_info.submit_grace_sec:.0f}s submit grace), "
+            f"safety_max_steps={session_info.max_steps}, probe_budget={session_info.probe_budget}"
+        ),
         "",
-        f"### ABI Header\n```c\n{session_info.abi_header.strip()}\n```",
+        f"### ABI Header (`abi.h`)\n```c\n{session_info.abi_header.strip()}\n```",
     ]
     if session_info.initial_summary:
-        parts.extend(["", f"### Binary Triage Summary\n{session_info.initial_summary.strip()}"])
+        body_parts.extend(["", f"### Binary Triage Summary\n{session_info.initial_summary.strip()}"])
     if session_info.obfuscated_disassembly_preview:
-        parts.extend(
+        body_parts.extend(
             [
                 "",
                 f"### Initial Disassembly Preview\n```asm\n{session_info.obfuscated_disassembly_preview.strip()}\n```",
             ]
         )
-    parts.extend(
+    body_parts.extend(
         [
             "",
-            "Analyze `libobf.so` using tools as needed (or directly if simple), and finish by "
-            "calling `submit_final_c` with clean, simplified, 100% equivalent C11 code for "
-            f"`{task.exported_symbol}`.",
+            "Analyze `libobf.so` iteratively (static inspection, Z3/Capstone/Unicorn scripts, "
+            "`probe_emulate`, and `compile_and_check_c` local diff checks — persisting notes to "
+            "`notes.md` and drafts to `draft.c` as needed), use `compact_context` if context grows "
+            "large, and finish within your wall-clock budget by calling `submit_final_c` with clean, "
+            f"simplified, 100% equivalent C11 code for `{task.exported_symbol}`.",
         ]
     )
-    return "\n".join(parts)
+    body = "\n".join(body_parts)
+
+    eff_remaining = session_info.remaining_sec if remaining_sec is None else remaining_sec
+    eff_ctx_used = (
+        context_tokens_used
+        if context_tokens_used is not None
+        else estimate_tokens(AGENTIC_RED_SYSTEM_PROMPT) + estimate_tokens(body) + 48
+    )
+    header = format_agent_status_header(
+        remaining_sec=eff_remaining,
+        time_budget_sec=session_info.time_budget_sec,
+        difficulty_tier=session_info.difficulty_tier,
+        context_tokens_used=eff_ctx_used,
+        max_context_tokens=max_context_tokens,
+        turn_index=turn_index,
+        remaining_probes=session_info.probe_budget,
+        probe_budget=session_info.probe_budget,
+        workspace_files=ws_files,
+        best_draft_status="none",
+    )
+    return f"{header}\n\n{body}"
 
 
 class PromptStrategy(ABC):
@@ -611,9 +992,18 @@ class PromptStrategy(ABC):
         task: TargetFunctionSpec,
         session_info: StartRedSessionResponse,
         model: ModelSpec,
+        *,
+        max_context_tokens: int | None = None,
+        remaining_sec: float | None = None,
     ) -> list[dict[str, str]]:
         """Build initial multi-turn messages for tool-augmented Red (strictly zero source leakage)."""
-        user_body = _agentic_red_user_content(task, session_info)
+        eff_max_ctx = max_context_tokens if max_context_tokens is not None else model.max_model_len
+        user_body = _agentic_red_user_content(
+            task,
+            session_info,
+            max_context_tokens=eff_max_ctx,
+            remaining_sec=remaining_sec,
+        )
         if not self.supports_system_role:
             return [{"role": "user", "content": f"{AGENTIC_RED_SYSTEM_PROMPT}\n\n{user_body}"}]
         return [
@@ -647,10 +1037,34 @@ class PromptStrategy(ABC):
         tool_name: str,
         response: RedToolCallResponse,
         *,
-        max_output_chars: int = 4096,
+        max_output_chars: int = 8192,
+        remaining_sec: float | None = None,
+        time_budget_sec: float | None = None,
+        difficulty_tier: str | None = None,
+        context_tokens_used: int = 0,
+        max_context_tokens: int = 65536,
+        turn_index: int | None = None,
+        probe_budget: int | None = None,
+        compaction_count: int = 0,
+        workspace_files: Sequence[str] | None = None,
+        best_draft_status: str | None = None,
     ) -> str:
-        """Render a bounded ``<tool_response>`` observation for the next turn."""
-        return format_tool_response(tool_name, response, max_output_chars=max_output_chars)
+        """Render a bounded ``<tool_response>`` observation with live clock/context header."""
+        return format_tool_response(
+            tool_name,
+            response,
+            max_output_chars=max_output_chars,
+            remaining_sec=remaining_sec,
+            time_budget_sec=time_budget_sec,
+            difficulty_tier=difficulty_tier,
+            context_tokens_used=context_tokens_used,
+            max_context_tokens=max_context_tokens,
+            turn_index=turn_index,
+            probe_budget=probe_budget,
+            compaction_count=compaction_count,
+            workspace_files=workspace_files,
+            best_draft_status=best_draft_status,
+        )
 
 
 @PROMPT_STRATEGY_REGISTRY.register("default")
@@ -1073,7 +1487,15 @@ def build_agentic_red_messages(
     model: ModelSpec,
     *,
     strategy_override: str | None = None,
+    max_context_tokens: int | None = None,
+    remaining_sec: float | None = None,
 ) -> list[dict[str, str]]:
     """Build Red multi-turn tool-agent messages using the model's registered strategy."""
     strategy = get_prompt_strategy(model, override=strategy_override)
-    return strategy.build_agentic_red_messages(task, session_info, model)
+    return strategy.build_agentic_red_messages(
+        task,
+        session_info,
+        model,
+        max_context_tokens=max_context_tokens,
+        remaining_sec=remaining_sec,
+    )

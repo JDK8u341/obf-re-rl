@@ -16,9 +16,11 @@ Supports:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
-from collections.abc import Callable
+import threading
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, Literal
 
@@ -37,7 +39,15 @@ from obf_re_rl.protocol import (
 )
 from obf_re_rl.registry import INFERENCE_BACKEND_REGISTRY, TRAINER_BACKEND_REGISTRY
 
-MockStrategy = Literal["smart_c", "passthrough", "cheat_asm", "syntax_error", "agentic"]
+MockStrategy = Literal[
+    "smart_c",
+    "passthrough",
+    "cheat_asm",
+    "syntax_error",
+    "agentic",
+    "agentic_compact",
+    "agentic_draft_timeout",
+]
 
 _CODE_BLOCK_RE = re.compile(r"```(?:c|cpp|h)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
 _EXPORT_SYMBOL_RE = re.compile(r"Exported symbol:\s*`?([A-Za-z_][A-Za-z0-9_]*)`?", re.IGNORECASE)
@@ -200,15 +210,54 @@ class MockInferenceBackend(InferenceBackend):
         reference_solutions: dict[str, str] | None = None,
         response_fn: Callable[[InferenceRequest, int], str] | None = None,
         simulated_latency_ms: float = 2.5,
+        per_task_delay_sec: dict[str, float] | None = None,
+        per_turn_delay_sec: float = 0.0,
+        auto_finalize_on_urgent: bool = False,
     ) -> None:
         self.strategy = strategy
         self.canned_responses = dict(canned_responses or {})
         self.reference_solutions = dict(reference_solutions or {})
         self.response_fn = response_fn
         self.simulated_latency_ms = float(simulated_latency_ms)
+        self.per_task_delay_sec = dict(per_task_delay_sec or {})
+        self.per_turn_delay_sec = max(0.0, float(per_turn_delay_sec))
+        self.auto_finalize_on_urgent = bool(auto_finalize_on_urgent)
         self.recorded_requests: list[InferenceRequest] = []
+        self._lock = threading.Lock()
+        self._in_flight: int = 0
+        self.concurrent_in_flight_peak: int = 0
+
+    def _resolve_candidate_c(
+        self,
+        request: InferenceRequest,
+        blocks: list[str],
+        symbol: str,
+    ) -> str:
+        if request.task_id in self.reference_solutions:
+            return self.reference_solutions[request.task_id].strip()
+        abi_header = str(request.metadata.get("abi_header") or (blocks[0] if blocks else ""))
+        return _synthesize_abi_stub(abi_header, symbol=symbol).strip()
 
     def _generate_one(self, request: InferenceRequest, sample_idx: int) -> tuple[str | None, str]:
+        # Handle Automatic Stage-B LLM Context Compaction Fold cleanly under ANY strategy.
+        if bool(request.metadata.get("compaction_fold")):
+            symbol = _infer_exported_symbol(_extract_prompt_text(request), request.metadata)
+            fold_obj = {
+                "working_memory_summary": (
+                    f"Compacted RE working memory for `{symbol}` ({request.task_id}): "
+                    "ABI header, binary triage digest, and prior tool observations folded cleanly."
+                ),
+                "confirmed_facts": [
+                    f"target_symbol={symbol}",
+                    f"task_id={request.task_id}",
+                    "Prior bulky tool stdout folded to reclaim context window.",
+                ],
+                "next_hypothesis": (
+                    "Validate candidate C with compile_and_check_c against libobf.so and call submit_final_c."
+                ),
+            }
+            return None, json.dumps(fold_obj)
+
         if self.response_fn is not None:
             return None, self.response_fn(request, sample_idx)
 
@@ -243,7 +292,7 @@ class MockInferenceBackend(InferenceBackend):
 
         if request.role == "blue":
             wants_pipeline = (
-                self.strategy == "agentic"
+                self.strategy in {"agentic", "agentic_compact", "agentic_draft_timeout"}
                 and (
                     request.metadata.get("blue_mode") == "pass_pipeline"
                     or "<obf_pipeline>" in prompt_text
@@ -261,14 +310,66 @@ class MockInferenceBackend(InferenceBackend):
             obfuscated = _obfuscate_c_safely(source_c, symbol=symbol, variant=sample_idx)
             return trace, f"```c\n{obfuscated}\n```"
 
-        # Agentic multi-turn Red mode: inspect_binary -> run_python_analysis (z3+capstone) -> submit_final_c
-        is_agentic_red = self.strategy == "agentic" and (
+        # Agentic multi-turn Red modes
+        is_agentic_red = self.strategy in {
+            "agentic",
+            "agentic_compact",
+            "agentic_draft_timeout",
+        } and (
             bool(request.metadata.get("agentic"))
             or "inspect_binary" in prompt_text
             or "submit_final_c" in prompt_text
         )
         if is_agentic_red:
-            turn_idx = _count_tool_responses(request.messages)
+            raw_turn = request.metadata.get("turn_index")
+            turn_idx = int(raw_turn) if raw_turn is not None else _count_tool_responses(request.messages)
+            candidate_c = self._resolve_candidate_c(request, blocks, symbol)
+
+            if self.auto_finalize_on_urgent and "URGENT:" in prompt_text:
+                call = {"name": "submit_final_c", "arguments": {"c_code": candidate_c}}
+                return trace, f"<tool_call>{json.dumps(call)}</tool_call>"
+
+            if self.strategy == "agentic_compact":
+                if turn_idx == 0:
+                    call = {
+                        "name": "inspect_binary",
+                        "arguments": {"mode": "disasm", "max_lines": 120},
+                    }
+                    return trace, f"<tool_call>{json.dumps(call)}</tool_call>"
+                if turn_idx == 1:
+                    call = {
+                        "name": "compact_context",
+                        "arguments": {
+                            "working_memory_summary": f"Disassembled {symbol}; ready to verify C draft.",
+                            "confirmed_facts": [f"symbol={symbol}", "disassembly inspected"],
+                            "next_hypothesis": "Compile and diff candidate C against libobf.so.",
+                        },
+                    }
+                    return trace, f"<tool_call>{json.dumps(call)}</tool_call>"
+                if turn_idx == 2:
+                    call = {
+                        "name": "compile_and_check_c",
+                        "arguments": {"c_code": candidate_c},
+                    }
+                    return trace, f"<tool_call>{json.dumps(call)}</tool_call>"
+                call = {"name": "submit_final_c", "arguments": {"c_code": candidate_c}}
+                return trace, f"<tool_call>{json.dumps(call)}</tool_call>"
+
+            if self.strategy == "agentic_draft_timeout":
+                if turn_idx == 0:
+                    call = {
+                        "name": "compile_and_check_c",
+                        "arguments": {"c_code": candidate_c},
+                    }
+                    return trace, f"<tool_call>{json.dumps(call)}</tool_call>"
+                # Keep probing without submitting so grace-period auto-submit fires on verified draft.
+                call = {
+                    "name": "inspect_binary",
+                    "arguments": {"mode": "summary"},
+                }
+                return trace, f"<tool_call>{json.dumps(call)}</tool_call>"
+
+            # Default "agentic": inspect_binary -> run_python_analysis -> submit_final_c (2 tool steps)
             if turn_idx == 0:
                 call = {
                     "name": "inspect_binary",
@@ -282,14 +383,9 @@ class MockInferenceBackend(InferenceBackend):
                 }
                 return trace, f"<tool_call>{json.dumps(call)}</tool_call>"
 
-            if request.task_id in self.reference_solutions:
-                final_c = self.reference_solutions[request.task_id].strip()
-            else:
-                abi_header = str(request.metadata.get("abi_header") or (blocks[0] if blocks else ""))
-                final_c = _synthesize_abi_stub(abi_header, symbol=symbol).strip()
             call = {
                 "name": "submit_final_c",
-                "arguments": {"c_code": final_c},
+                "arguments": {"c_code": candidate_c},
             }
             return trace, f"<tool_call>{json.dumps(call)}</tool_call>"
 
@@ -302,8 +398,10 @@ class MockInferenceBackend(InferenceBackend):
         stub_c = _synthesize_abi_stub(abi_header, symbol=symbol)
         return trace, f"```c\n{stub_c.strip()}\n```"
 
-    def generate(self, request: InferenceRequest) -> InferenceResponse:
-        self.recorded_requests.append(request)
+    def _build_response(self, request: InferenceRequest) -> InferenceResponse:
+        with self._lock:
+            self.recorded_requests.append(request)
+
         completions: list[str] = []
         traces: list[str | None] = []
         finish_reasons: list[str] = []
@@ -341,12 +439,37 @@ class MockInferenceBackend(InferenceBackend):
             metadata={"strategy": self.strategy},
         )
 
+    def generate(self, request: InferenceRequest) -> InferenceResponse:
+        return self._build_response(request)
+
+    async def agenerate(self, request: InferenceRequest) -> InferenceResponse:
+        """Async mock generation exercising true concurrent multi-instance scheduling."""
+        with self._lock:
+            self._in_flight += 1
+            if self._in_flight > self.concurrent_in_flight_peak:
+                self.concurrent_in_flight_peak = self._in_flight
+        try:
+            delay = self.per_task_delay_sec.get(request.task_id, self.per_turn_delay_sec)
+            if delay > 0.0:
+                await asyncio.sleep(delay)
+            else:
+                await asyncio.sleep(0)
+            return self._build_response(request)
+        finally:
+            with self._lock:
+                self._in_flight = max(0, self._in_flight - 1)
+
+    async def agenerate_batch(self, requests: Sequence[InferenceRequest]) -> list[InferenceResponse]:
+        """Run all mock requests concurrently via ``asyncio.gather``."""
+        return list(await asyncio.gather(*(self.agenerate(req) for req in requests)))
+
     def health_check(self) -> dict[str, Any]:
         return {
             "status": "ok",
             "backend": self.backend_kind,
             "strategy": self.strategy,
             "requests_served": len(self.recorded_requests),
+            "concurrent_in_flight_peak": self.concurrent_in_flight_peak,
         }
 
 

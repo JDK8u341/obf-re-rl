@@ -13,11 +13,11 @@ Strict separation of concerns:
 from __future__ import annotations
 
 import argparse
-import contextlib
 import json
 import logging
 import os
 import sys
+import threading
 import uuid
 from collections.abc import Sequence
 from pathlib import Path
@@ -29,6 +29,7 @@ from obf_re_rl.cloud import (
     InferenceBackend,
     RLTrainerBackend,
 )
+from obf_re_rl.orchestrator.agent_harness import AgentEpisodeSpec, AsyncREAgentRunner
 from obf_re_rl.orchestrator.config import (
     OrchestratorConfig,
     build_inference_backend_from_config,
@@ -40,9 +41,9 @@ from obf_re_rl.orchestrator.config import (
 )
 from obf_re_rl.orchestrator.prompts import get_prompt_strategy
 from obf_re_rl.protocol import (
-    DEFAULT_RED_SESSION_TTL_SEC,
     VERIFIER_ENDPOINTS,
     DeobfuscationSubmission,
+    DifficultyTier,
     EpisodeRecord,
     HealthResponse,
     InferenceRequest,
@@ -216,17 +217,6 @@ def _write_jsonl(path: Path, records: Sequence[EpisodeRecord]) -> None:
             fp.write(rec.model_dump_json() + "\n")
 
 
-def _build_turn_token_mask(turns: Sequence[dict[str, Any]]) -> list[int]:
-    """Build a word-granularity binary mask (1=assistant tokens, 0=prompt/tool tokens)."""
-    mask: list[int] = []
-    for turn in turns:
-        content = str(turn.get("content", ""))
-        tok_count = max(1, len(content.split()))
-        is_asst = bool(turn.get("is_assistant", str(turn.get("role", "")).lower() == "assistant"))
-        mask.extend([1 if is_asst else 0] * tok_count)
-    return mask
-
-
 def _summarize_probe_metrics(
     model_id: str,
     role: Role,
@@ -246,6 +236,9 @@ def _summarize_probe_metrics(
             "mean_compression_ratio": None,
             "mean_tool_steps": 0.0,
             "mean_tool_cost": 0.0,
+            "mean_elapsed_sec": 0.0,
+            "mean_compactions": 0.0,
+            "auto_submit_rate": 0.0,
             "mean_tokens_per_sec": 0.0,
             "peak_vram_gb": None,
             "estimated_cu_used": 0.0,
@@ -254,11 +247,14 @@ def _summarize_probe_metrics(
     compiled = 0
     func_ok = 0
     sla_ok = 0
+    auto_sub = 0
     rewards: list[float] = []
     size_ratios: list[float] = []
     comp_ratios: list[float] = []
     tool_steps_list: list[int] = []
     tool_costs: list[float] = []
+    elapsed_vals: list[float] = []
+    compaction_vals: list[int] = []
     tps_vals: list[float] = []
     vrams: list[float] = []
     cu_total = 0.0
@@ -282,6 +278,10 @@ def _summarize_probe_metrics(
 
         tool_steps_list.append(int(rec.tool_steps))
         tool_costs.append(float(rec.tool_cost))
+        elapsed_vals.append(float(rec.elapsed_sec))
+        compaction_vals.append(int(rec.compaction_count))
+        if rec.auto_submitted:
+            auto_sub += 1
 
         tel = rec.inference_telemetry
         if tel.get("tokens_per_sec"):
@@ -304,6 +304,9 @@ def _summarize_probe_metrics(
         else None,
         "mean_tool_steps": round(sum(tool_steps_list) / total, 3),
         "mean_tool_cost": round(sum(tool_costs) / total, 4),
+        "mean_elapsed_sec": round(sum(elapsed_vals) / total, 3),
+        "mean_compactions": round(sum(compaction_vals) / total, 3),
+        "auto_submit_rate": round(auto_sub / total, 4),
         "mean_tokens_per_sec": round(sum(tps_vals) / len(tps_vals), 2) if tps_vals else 0.0,
         "peak_vram_gb": round(max(vrams), 3) if vrams else None,
         "estimated_cu_used": round(cu_total, 5),
@@ -328,6 +331,7 @@ class EpisodeOrchestrator:
         self.red_backend = red_backend if red_backend is not None else blue_backend
         self.trainer = trainer
         self.cumulative_cu_used: float = 0.0
+        self._telemetry_lock = threading.Lock()
 
     def _sample_tasks(
         self,
@@ -515,7 +519,8 @@ class EpisodeOrchestrator:
         return RolloutBatch(**batch_kwargs)
 
     def _telemetry_from_response(self, resp: InferenceResponse) -> dict[str, Any]:
-        self.cumulative_cu_used = round(self.cumulative_cu_used + resp.estimated_cu_used, 6)
+        with self._telemetry_lock:
+            self.cumulative_cu_used = round(self.cumulative_cu_used + resp.estimated_cu_used, 6)
         return {
             "request_id": resp.request_id,
             "backend": resp.backend,
@@ -528,6 +533,20 @@ class EpisodeOrchestrator:
             "estimated_cu_used": resp.estimated_cu_used,
         }
 
+    def _make_agent_runner(
+        self,
+        *,
+        max_concurrent_episodes: int | None = None,
+    ) -> AsyncREAgentRunner:
+        """Instantiate an :class:`AsyncREAgentRunner` bound to this orchestrator's verifier & backend."""
+        return AsyncREAgentRunner(
+            self.config,
+            verifier=self.verifier,
+            red_backend=self.red_backend,
+            on_response_telemetry=self._telemetry_from_response,
+            max_concurrent_episodes=max_concurrent_episodes,
+        )
+
     def _run_agentic_red_episode(
         self,
         *,
@@ -539,300 +558,25 @@ class EpisodeOrchestrator:
         pass_pipeline: PassPipelineSpec | None = None,
         seed: int | None = None,
         session_ttl_sec: float | None = None,
+        time_budget_sec: float | None = None,
+        difficulty_tier: DifficultyTier | None = None,
+        max_context_tokens: int | None = None,
     ) -> dict[str, Any]:
-        """Run one multi-turn Red offline tool-sandbox episode via ``/v1/session/red/*``."""
-        ag_cfg = self.config.agentic
-        strategy = get_prompt_strategy(red_model)
-
-        effective_toolchain = (
-            (pass_pipeline.toolchain if pass_pipeline and pass_pipeline.toolchain else None)
-            or (
-                blue_submission.toolchain
-                if blue_submission is not None and blue_submission.pass_pipeline is not None
-                else None
-            )
-            or ("x86_64_clang18_obfpass" if pass_pipeline is not None else self.config.verifier.toolchain)
-        )
-        effective_ttl_sec = float(
-            session_ttl_sec
-            if session_ttl_sec is not None
-            else (
-                ag_cfg.session_ttl_sec
-                if ag_cfg.session_ttl_sec is not None
-                else DEFAULT_RED_SESSION_TTL_SEC
-            )
-        )
-
-        start_req = StartRedSessionRequest(
+        """Run one time-budgeted, context-compacting Red episode via :class:`AsyncREAgentRunner`."""
+        spec = AgentEpisodeSpec(
             task=task,
+            red_model=red_model,
+            episode_id=episode_id,
             blue_submission=blue_submission,
             blue_verification=blue_verification,
             pass_pipeline=pass_pipeline,
-            episode_id=episode_id,
-            model_id=red_model.model_id,
-            max_steps=ag_cfg.max_steps,
-            probe_budget=ag_cfg.probe_budget,
-            tool_timeout_sec=ag_cfg.tool_timeout_sec,
-            session_ttl_sec=effective_ttl_sec,
-            allowed_tools=list(ag_cfg.allowed_tools) if ag_cfg.allowed_tools is not None else None,
-            toolchain=effective_toolchain,
-            sandbox_backend=self.config.verifier.sandbox_backend,
-            enable_sanitizers=self.config.verifier.enable_sanitizers,
-            plugin_params=dict(self.config.verifier.plugin_params),
+            seed=seed,
+            time_budget_sec=time_budget_sec,
+            difficulty_tier=difficulty_tier,
+            session_ttl_sec=session_ttl_sec,
+            max_context_tokens=max_context_tokens,
         )
-        session_resp = self.verifier.start_red_session(start_req)
-
-        # Build initial multi-turn messages (strictly zero ground-truth C leakage).
-        messages = strategy.build_agentic_red_messages(task, session_resp, red_model)
-        turns: list[dict[str, Any]] = [
-            {
-                "role": m["role"],
-                "content": m["content"],
-                "is_assistant": False,
-                "turn_index": 0,
-            }
-            for m in messages
-        ]
-
-        tool_steps = 0
-        tool_cost = 0.0
-        tool_trace: list[dict[str, Any]] = []
-        last_completion = ""
-        last_trace: str | None = None
-        recovered_c = ""
-        total_prompt_tokens = 0
-        total_comp_tokens = 0
-        total_latency_ms = 0.0
-        total_cu = 0.0
-        peak_vrams: list[float] = []
-        tps_vals: list[float] = []
-        plugin_overrides = strategy.format_request_overrides(red_model)
-
-        submitted = False
-        try:
-            for turn_idx in range(ag_cfg.max_steps):
-                req = InferenceRequest(
-                    request_id=f"{episode_id}-t{turn_idx}",
-                    task_id=task.task_id,
-                    role="red",
-                    model=red_model,
-                    prompt_strategy=strategy.name,
-                    messages=list(messages),
-                    temperature=self.config.generation.temperature,
-                    top_p=self.config.generation.top_p,
-                    max_tokens=self.config.generation.max_tokens,
-                    n=1,
-                    seed=(seed + turn_idx) if seed is not None else self.config.generation.seed,
-                    stop=list(self.config.generation.stop),
-                    thinking_budget_tokens=red_model.thinking_budget_tokens,
-                    budget_forcing_tokens=(
-                        red_model.budget_forcing_tokens
-                        if red_model.budget_forcing_tokens is not None
-                        else self.config.generation.budget_forcing_tokens
-                    ),
-                    plugin_params=plugin_overrides,
-                    metadata={
-                        "exported_symbol": task.exported_symbol,
-                        "abi_header": session_resp.abi_header,
-                        "agentic": True,
-                        "session_id": session_resp.session_id,
-                        "turn_index": turn_idx,
-                    },
-                )
-                resp = self.red_backend.generate(req)
-                tel = self._telemetry_from_response(resp)
-                total_prompt_tokens += int(tel["prompt_tokens"])
-                total_comp_tokens += int(tel["completion_tokens"])
-                total_latency_ms += float(tel["latency_ms"])
-                total_cu += float(tel["estimated_cu_used"])
-                if tel["peak_vram_gb"] is not None:
-                    peak_vrams.append(float(tel["peak_vram_gb"]))
-                if tel["tokens_per_sec"]:
-                    tps_vals.append(float(tel["tokens_per_sec"]))
-
-                completion = resp.completions[0] if resp.completions else ""
-                last_completion = completion
-                trace_from_text, extracted_c = strategy.extract_code(completion)
-                last_trace = (
-                    resp.reasoning_traces[0]
-                    if resp.reasoning_traces and resp.reasoning_traces[0]
-                    else trace_from_text
-                )
-
-                turns.append(
-                    {
-                        "role": "assistant",
-                        "content": completion,
-                        "is_assistant": True,
-                        "turn_index": turn_idx + 1,
-                    }
-                )
-                # Keep prior context lean when prune_prior_thoughts=True.
-                asst_msg_content = completion
-                if ag_cfg.prune_prior_thoughts and last_trace and "<think>" in completion:
-                    asst_msg_content = completion.split("</think>", 1)[-1].strip() or completion
-                messages.append({"role": "assistant", "content": asst_msg_content})
-
-                tool_call = strategy.parse_tool_call(completion)
-                if tool_call is not None and tool_call.name == "submit_final_c":
-                    recovered_c = str(
-                        tool_call.arguments.get("c_code")
-                        or tool_call.arguments.get("recovered_c_code")
-                        or tool_call.arguments.get("code")
-                        or extracted_c
-                        or ""
-                    )
-                    tool_trace.append(
-                        {
-                            "step_index": turn_idx,
-                            "tool_name": "submit_final_c",
-                            "ok": True,
-                            "tool_cost": 0.0,
-                        }
-                    )
-                    break
-
-                if tool_call is not None:
-                    tool_resp = self.verifier.call_red_tool(
-                        RedToolCallRequest(
-                            session_id=session_resp.session_id,
-                            tool_name=tool_call.name,
-                            arguments=tool_call.arguments,
-                            timeout_sec=ag_cfg.tool_timeout_sec,
-                        )
-                    )
-                    tool_steps += 1
-                    tool_cost = round(tool_cost + float(tool_resp.tool_cost), 6)
-                    tool_trace.append(
-                        {
-                            "step_index": tool_resp.step_index or tool_steps,
-                            "tool_name": tool_call.name,
-                            "arguments": tool_call.arguments,
-                            "ok": tool_resp.ok,
-                            "elapsed_ms": tool_resp.elapsed_ms,
-                            "tool_cost": tool_resp.tool_cost,
-                            "remaining_steps": tool_resp.remaining_steps,
-                            "remaining_probes": tool_resp.remaining_probes,
-                            "truncated": tool_resp.truncated,
-                            "error": tool_resp.error,
-                        }
-                    )
-                    formatted_obs = strategy.format_tool_response(
-                        tool_call.name,
-                        tool_resp,
-                        max_output_chars=ag_cfg.max_tool_output_chars,
-                    )
-                    turns.append(
-                        {
-                            "role": "tool",
-                            "tool_name": tool_call.name,
-                            "content": formatted_obs,
-                            "is_assistant": False,
-                            "turn_index": turn_idx + 1,
-                        }
-                    )
-                    messages.append({"role": "user", "content": formatted_obs})
-                    if tool_resp.remaining_steps <= 0:
-                        break
-                    continue
-
-                # No tool call emitted: if model output a C function body directly, treat as
-                # fast zero-tool System-1 submission; otherwise prompt once more.
-                if "{" in extracted_c and "}" in extracted_c:
-                    recovered_c = extracted_c
-                    break
-                reminder = (
-                    "<tool_response name=\"orchestrator\">\n"
-                    "No valid `<tool_call>` or C function body detected. Either invoke a tool "
-                    "(`inspect_binary`, `run_python_analysis`, `probe_emulate`, `compile_and_check_c`) "
-                    "or call `submit_final_c` with clean C11 code.\n"
-                    "</tool_response>"
-                )
-                turns.append(
-                    {
-                        "role": "tool",
-                        "tool_name": "orchestrator",
-                        "content": reminder,
-                        "is_assistant": False,
-                        "turn_index": turn_idx + 1,
-                    }
-                )
-                messages.append({"role": "user", "content": reminder})
-
-            if not recovered_c and last_completion:
-                _, recovered_c = strategy.extract_code(last_completion)
-
-            submit_resp = self.verifier.submit_red_session(
-                SubmitRedSessionRequest(
-                    session_id=session_resp.session_id,
-                    recovered_c_code=recovered_c,
-                    episode_id=episode_id,
-                    model_id=red_model.model_id,
-                    raw_response=last_completion,
-                    reasoning_trace=last_trace,
-                    plugin_params=dict(self.config.verifier.plugin_params),
-                )
-            )
-            submitted = True
-        finally:
-            if not submitted:
-                # Best-effort cleanup so ephemeral Docker session temp dirs never leak on error.
-                with contextlib.suppress(Exception):
-                    self.verifier.submit_red_session(
-                        SubmitRedSessionRequest(
-                            session_id=session_resp.session_id,
-                            recovered_c_code=recovered_c,
-                            episode_id=episode_id,
-                            model_id=red_model.model_id,
-                        )
-                    )
-
-        obf_metrics = session_resp.obfuscated_metrics or (
-            blue_verification.candidate_metrics if blue_verification is not None else task.orig_metrics
-        )
-        red_sub = DeobfuscationSubmission(
-            task_id=task.task_id,
-            episode_id=episode_id,
-            model_id=red_model.model_id,
-            c_code=recovered_c,
-            obfuscated_disassembly_sha256=session_resp.obfuscated_disassembly_sha256
-            or (obf_metrics.sha256 if obf_metrics else ""),
-            obfuscated_metrics=obf_metrics,
-            raw_response=last_completion,
-            reasoning_trace=last_trace,
-            tool_steps=tool_steps,
-            tool_cost=tool_cost,
-            tool_trace=tool_trace,
-        )
-        assistant_mask = _build_turn_token_mask(turns)
-        agg_telemetry = {
-            "session_id": session_resp.session_id,
-            "backend": self.red_backend.backend_kind,
-            "prompt_tokens": total_prompt_tokens,
-            "completion_tokens": total_comp_tokens,
-            "latency_ms": round(total_latency_ms, 2),
-            "tokens_per_sec": round(sum(tps_vals) / len(tps_vals), 2) if tps_vals else 0.0,
-            "peak_vram_gb": round(max(peak_vrams), 3) if peak_vrams else None,
-            "estimated_cu_used": round(total_cu, 6),
-            "num_turns": sum(1 for t in turns if t.get("is_assistant")),
-            "tool_steps": tool_steps,
-            "tool_cost": tool_cost,
-        }
-        return {
-            "session_id": session_resp.session_id,
-            "red_messages": messages,
-            "red_turns": turns,
-            "assistant_token_mask": assistant_mask,
-            "red_completion": last_completion,
-            "red_submission": red_sub,
-            "red_verification": submit_resp.verification,
-            "red_reward": submit_resp.red_reward,
-            "blue_reward": submit_resp.blue_reward,
-            "tool_steps": tool_steps,
-            "tool_cost": tool_cost,
-            "tool_trace": tool_trace,
-            "red_telemetry": agg_telemetry,
-        }
+        return self._make_agent_runner(max_concurrent_episodes=1).run_one(spec)
 
     def run_workflow(self, workflow_name: str | None = None, **kwargs: Any) -> dict[str, Any]:
         """Dispatch an episode workflow by registered name in ``WORKFLOW_REGISTRY``."""
@@ -1049,9 +793,12 @@ class EpisodeOrchestrator:
         models: Sequence[ModelSpec] | None = None,
         num_tasks: int | None = None,
         pass_pipeline: PassPipelineSpec | None = None,
+        max_concurrent_episodes: int | None = None,
+        time_budget_sec: float | None = None,
+        difficulty_tier: DifficultyTier | None = None,
         output_dir: str | Path | None = None,
     ) -> dict[str, Any]:
-        """Multi-turn offline-tool RE probe (``agentic_re_probe``) via ``/v1/session/red/*``."""
+        """Async concurrent multi-turn offline RE probe (``agentic_re_probe``)."""
         probe_cfg = self.config.probe
         ag_cfg = self.config.agentic
         count = num_tasks if num_tasks is not None else probe_cfg.num_tasks
@@ -1069,6 +816,11 @@ class EpisodeOrchestrator:
             )
         )
         effective_pipeline = pass_pipeline or ag_cfg.default_pass_pipeline
+        eff_concurrency = (
+            max_concurrent_episodes
+            if max_concurrent_episodes is not None
+            else ag_cfg.max_concurrent_episodes
+        )
 
         tasks = self._sample_tasks(
             count=count,
@@ -1080,42 +832,57 @@ class EpisodeOrchestrator:
 
         leaderboard: list[dict[str, Any]] = []
         all_records: list[EpisodeRecord] = []
+        runner = self._make_agent_runner(max_concurrent_episodes=eff_concurrency)
 
         for raw_model in candidate_models:
             model = resolve_model_for_hardware(raw_model, self.config.hardware)
-            model_records: list[EpisodeRecord] = []
-
+            specs: list[AgentEpisodeSpec] = []
             for t_idx, task in enumerate(tasks):
                 for s_idx in range(probe_cfg.samples_per_task):
                     ep_id = f"ag-probe-{task.task_id}-s{s_idx}-{uuid.uuid4().hex[:6]}"
-                    ep = self._run_agentic_red_episode(
-                        task=task,
-                        red_model=model,
-                        episode_id=ep_id,
-                        pass_pipeline=effective_pipeline,
-                        seed=(
-                            self.config.generation.seed + t_idx * 100 + s_idx * 10
-                            if self.config.generation.seed is not None
-                            else None
-                        ),
+                    specs.append(
+                        AgentEpisodeSpec(
+                            task=task,
+                            red_model=model,
+                            episode_id=ep_id,
+                            pass_pipeline=effective_pipeline,
+                            seed=(
+                                self.config.generation.seed + t_idx * 100 + s_idx * 10
+                                if self.config.generation.seed is not None
+                                else None
+                            ),
+                            time_budget_sec=time_budget_sec,
+                            difficulty_tier=difficulty_tier,
+                        )
                     )
-                    rec = EpisodeRecord(
-                        episode_id=ep_id,
-                        mode="agentic_probe_red",
-                        workflow="agentic_re_probe",
-                        task_mode=task.task_mode,
-                        step=0,
-                        task=task,
-                        red_model=model,
-                        red_submission=ep["red_submission"],
-                        red_verification=ep["red_verification"],
-                        red_reward=ep["red_reward"],
-                        tool_steps=ep["tool_steps"],
-                        tool_cost=ep["tool_cost"],
-                        tool_trace=ep["tool_trace"],
-                        inference_telemetry=ep["red_telemetry"],
-                    )
-                    model_records.append(rec)
+
+            ep_results = runner.run_episodes(specs)
+            model_records: list[EpisodeRecord] = []
+            for spec, ep in zip(specs, ep_results, strict=True):
+                rec = EpisodeRecord(
+                    episode_id=spec.episode_id,
+                    mode="agentic_probe_red",
+                    workflow="agentic_re_probe",
+                    task_mode=spec.task.task_mode,
+                    step=0,
+                    task=spec.task,
+                    red_model=model,
+                    red_submission=ep["red_submission"],
+                    red_verification=ep["red_verification"],
+                    red_reward=ep["red_reward"],
+                    tool_steps=ep["tool_steps"],
+                    tool_cost=ep["tool_cost"],
+                    tool_trace=ep["tool_trace"],
+                    difficulty_tier=ep["difficulty_tier"],
+                    time_budget_sec=ep["time_budget_sec"],
+                    elapsed_sec=ep["elapsed_sec"],
+                    remaining_sec=ep["remaining_sec"],
+                    compaction_count=ep["compaction_count"],
+                    compaction_events=ep["compaction_events"],
+                    auto_submitted=ep["auto_submitted"],
+                    inference_telemetry=ep["red_telemetry"],
+                )
+                model_records.append(rec)
 
             _write_jsonl(episodes_path, model_records)
             all_records.extend(model_records)
@@ -1127,6 +894,7 @@ class EpisodeOrchestrator:
             "backend": self.config.backend,
             "gpu_tier": self.config.hardware.gpu_tier,
             "num_tasks": len(tasks),
+            "max_concurrent_episodes": eff_concurrency,
             "total_episodes": len(all_records),
             "cumulative_cu_used": round(self.cumulative_cu_used, 5),
             "leaderboard": leaderboard,
@@ -1455,15 +1223,22 @@ class EpisodeOrchestrator:
         tasks_per_step: int | None = None,
         group_size: int | None = None,
         blue_mode: str | None = None,
+        max_concurrent_episodes: int | None = None,
+        time_budget_sec: float | None = None,
         output_dir: str | Path | None = None,
     ) -> dict[str, Any]:
-        """Run Blue Level-2 LLVM Pass Pipeline <-> Red Multi-Turn Tool Sandbox self-play."""
+        """Run Blue Level-2 LLVM Pass Pipeline <-> Async Multi-Instance Red self-play."""
         sp_cfg = self.config.self_play
         ag_cfg = self.config.agentic
         steps = num_steps if num_steps is not None else sp_cfg.num_steps
         n_tasks = tasks_per_step if tasks_per_step is not None else sp_cfg.tasks_per_step
         g_size = group_size if group_size is not None else sp_cfg.group_size
         resolved_blue_mode = blue_mode or ag_cfg.blue_mode
+        eff_concurrency = (
+            max_concurrent_episodes
+            if max_concurrent_episodes is not None
+            else ag_cfg.max_concurrent_episodes
+        )
         out_dir = Path(output_dir if output_dir is not None else ag_cfg.output_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
         episodes_path = out_dir / "episodes.jsonl"
@@ -1471,6 +1246,7 @@ class EpisodeOrchestrator:
         blue_model = resolve_model_for_hardware(self.config.blue_model, self.config.hardware)
         red_model = resolve_model_for_hardware(self.config.effective_red_model, self.config.hardware)
         blue_strategy = get_prompt_strategy(blue_model)
+        runner = self._make_agent_runner(max_concurrent_episodes=eff_concurrency)
 
         step_summaries: list[dict[str, Any]] = []
         train_results: list[TrainStepResult] = []
@@ -1496,7 +1272,9 @@ class EpisodeOrchestrator:
             )
 
             # 1. Blue batch inference (Level-2 PassPipelineSpec or Level-1 C)
-            req_blue_mode = "pass_pipeline" if resolved_blue_mode in {"pass_pipeline", "hybrid"} else "c_source"
+            req_blue_mode = (
+                "pass_pipeline" if resolved_blue_mode in {"pass_pipeline", "hybrid"} else "c_source"
+            )
             blue_reqs = [
                 self._build_blue_request(
                     task,
@@ -1514,9 +1292,9 @@ class EpisodeOrchestrator:
             ]
             blue_resps = self.blue_backend.generate_batch(blue_reqs)
 
-            step_records: list[EpisodeRecord] = []
-            blue_samples: list[RolloutSample] = []
-            red_samples: list[RolloutSample] = []
+            step_outcomes: list[dict[str, Any]] = []
+            red_specs: list[AgentEpisodeSpec] = []
+            red_outcome_indices: list[int] = []
 
             for t_idx, (task, req, resp) in enumerate(zip(tasks, blue_reqs, blue_resps, strict=True)):
                 blue_tel = self._telemetry_from_response(resp)
@@ -1539,7 +1317,11 @@ class EpisodeOrchestrator:
                         else trace_code
                     )
                     effective_toolchain = (
-                        (pipeline.toolchain if pipeline and pipeline.toolchain else "x86_64_clang18_obfpass")
+                        (
+                            pipeline.toolchain
+                            if pipeline and pipeline.toolchain
+                            else "x86_64_clang18_obfpass"
+                        )
                         if pipeline is not None
                         else (self.config.verifier.toolchain or "x86_64_clang")
                     )
@@ -1572,93 +1354,169 @@ class EpisodeOrchestrator:
                     blue_ver = blue_ver_resp.verification
                     blue_rew = blue_ver_resp.reward
 
-                    red_sub: DeobfuscationSubmission | None = None
-                    red_ver: VerificationResult | None = None
-                    red_rew: RewardBreakdown | None = None
-                    red_tel: dict[str, Any] | None = None
-                    tool_steps = 0
-                    tool_cost = 0.0
-                    tool_trace: list[dict[str, Any]] = []
+                    outcome_idx = len(step_outcomes)
+                    step_outcomes.append(
+                        {
+                            "episode_id": ep_id,
+                            "task": task,
+                            "group_id": f"step{step}_{task.task_id}",
+                            "blue_messages": req.messages,
+                            "blue_completion": completion,
+                            "blue_submission": blue_sub,
+                            "blue_verification": blue_ver,
+                            "blue_reward": blue_rew,
+                            "blue_telemetry": blue_tel,
+                            "red_ep": None,
+                        }
+                    )
 
                     run_red = blue_ver.passed or sp_cfg.train_red_on_orig_if_blue_fails
                     if run_red:
-                        ep = self._run_agentic_red_episode(
-                            task=task,
-                            red_model=red_model,
-                            episode_id=ep_id,
-                            blue_submission=blue_sub if blue_ver.passed else None,
-                            blue_verification=blue_ver if blue_ver.passed else None,
-                            pass_pipeline=pipeline if blue_ver.passed else ag_cfg.default_pass_pipeline,
-                            seed=(
-                                self.config.generation.seed + step * 1000 + t_idx * 100 + g_idx * 10
-                                if self.config.generation.seed is not None
-                                else None
-                            ),
-                        )
-                        red_sub = ep["red_submission"]
-                        red_ver = ep["red_verification"]
-                        red_rew = ep["red_reward"]
-                        red_tel = ep["red_telemetry"]
-                        tool_steps = ep["tool_steps"]
-                        tool_cost = ep["tool_cost"]
-                        tool_trace = ep["tool_trace"]
-                        if ep["blue_reward"] is not None:
-                            blue_rew = ep["blue_reward"]
-
-                        if red_rew is not None:
-                            red_samples.append(
-                                RolloutSample(
-                                    sample_id=f"red-{ep_id}",
-                                    episode_id=ep_id,
-                                    task_id=task.task_id,
-                                    role="red",
-                                    group_id=f"step{step}_{task.task_id}",
-                                    messages=ep["red_messages"],
-                                    completion=ep["red_completion"],
-                                    turns=ep["red_turns"],
-                                    assistant_token_mask=ep["assistant_token_mask"],
-                                    tool_steps=tool_steps,
-                                    tool_cost=tool_cost,
-                                    reward=red_rew.total_reward,
-                                    reward_breakdown=red_rew,
-                                )
+                        red_specs.append(
+                            AgentEpisodeSpec(
+                                task=task,
+                                red_model=red_model,
+                                episode_id=ep_id,
+                                blue_submission=blue_sub if blue_ver.passed else None,
+                                blue_verification=blue_ver if blue_ver.passed else None,
+                                pass_pipeline=(
+                                    pipeline if blue_ver.passed else ag_cfg.default_pass_pipeline
+                                ),
+                                seed=(
+                                    self.config.generation.seed
+                                    + step * 1000
+                                    + t_idx * 100
+                                    + g_idx * 10
+                                    if self.config.generation.seed is not None
+                                    else None
+                                ),
+                                time_budget_sec=time_budget_sec,
                             )
-
-                    rec = EpisodeRecord(
-                        episode_id=ep_id,
-                        mode="agentic_self_play",
-                        workflow="agentic_self_play",
-                        task_mode=task.task_mode,
-                        step=step,
-                        task=task,
-                        blue_model=blue_model,
-                        red_model=red_model,
-                        blue_submission=blue_sub,
-                        blue_verification=blue_ver,
-                        blue_reward=blue_rew,
-                        red_submission=red_sub,
-                        red_verification=red_ver,
-                        red_reward=red_rew,
-                        tool_steps=tool_steps,
-                        tool_cost=tool_cost,
-                        tool_trace=tool_trace,
-                        inference_telemetry={"blue": blue_tel, "red": red_tel},
-                    )
-                    step_records.append(rec)
-
-                    blue_samples.append(
-                        RolloutSample(
-                            sample_id=f"blue-{ep_id}",
-                            episode_id=ep_id,
-                            task_id=task.task_id,
-                            role="blue",
-                            group_id=f"step{step}_{task.task_id}",
-                            messages=req.messages,
-                            completion=completion,
-                            reward=blue_rew.total_reward,
-                            reward_breakdown=blue_rew,
                         )
+                        red_outcome_indices.append(outcome_idx)
+
+            # 2. Execute ALL Red multi-turn agent episodes concurrently (zero lockstep stalls!)
+            red_results = runner.run_episodes(red_specs) if red_specs else []
+            for outcome_idx, ep in zip(red_outcome_indices, red_results, strict=True):
+                step_outcomes[outcome_idx]["red_ep"] = ep
+
+            # 3. Assemble step records & RL rollout batches
+            step_records: list[EpisodeRecord] = []
+            blue_samples: list[RolloutSample] = []
+            red_samples: list[RolloutSample] = []
+
+            for outcome in step_outcomes:
+                ep_id = outcome["episode_id"]
+                task = outcome["task"]
+                blue_sub = outcome["blue_submission"]
+                blue_ver = outcome["blue_verification"]
+                blue_rew = outcome["blue_reward"]
+                blue_tel = outcome["blue_telemetry"]
+                ep = outcome["red_ep"]
+
+                red_sub: DeobfuscationSubmission | None = None
+                red_ver: VerificationResult | None = None
+                red_rew: RewardBreakdown | None = None
+                red_tel: dict[str, Any] | None = None
+                tool_steps = 0
+                tool_cost = 0.0
+                tool_trace: list[dict[str, Any]] = []
+                difficulty_tier_out: DifficultyTier | None = None
+                time_budget_out: float | None = None
+                elapsed_out = 0.0
+                remaining_out: float | None = None
+                compaction_count_out = 0
+                compaction_events_out: list[dict[str, Any]] = []
+                auto_submitted_out = False
+
+                if ep is not None:
+                    red_sub = ep["red_submission"]
+                    red_ver = ep["red_verification"]
+                    red_rew = ep["red_reward"]
+                    red_tel = ep["red_telemetry"]
+                    tool_steps = ep["tool_steps"]
+                    tool_cost = ep["tool_cost"]
+                    tool_trace = ep["tool_trace"]
+                    difficulty_tier_out = ep["difficulty_tier"]
+                    time_budget_out = ep["time_budget_sec"]
+                    elapsed_out = ep["elapsed_sec"]
+                    remaining_out = ep["remaining_sec"]
+                    compaction_count_out = ep["compaction_count"]
+                    compaction_events_out = ep["compaction_events"]
+                    auto_submitted_out = ep["auto_submitted"]
+                    if ep["blue_reward"] is not None:
+                        blue_rew = ep["blue_reward"]
+
+                    if red_rew is not None:
+                        red_samples.append(
+                            RolloutSample(
+                                sample_id=f"red-{ep_id}",
+                                episode_id=ep_id,
+                                task_id=task.task_id,
+                                role="red",
+                                group_id=outcome["group_id"],
+                                messages=ep["red_messages"],
+                                completion=ep["red_completion"],
+                                turns=ep["red_turns"],
+                                assistant_token_mask=ep["assistant_token_mask"],
+                                tool_steps=tool_steps,
+                                tool_cost=tool_cost,
+                                difficulty_tier=difficulty_tier_out,
+                                time_budget_sec=time_budget_out,
+                                elapsed_sec=elapsed_out,
+                                compaction_count=compaction_count_out,
+                                reward=red_rew.total_reward,
+                                reward_breakdown=red_rew,
+                                metadata={
+                                    "compaction_events": compaction_events_out,
+                                    "trajectory_segments": ep["trajectory_segments"],
+                                    "auto_submitted": auto_submitted_out,
+                                },
+                            )
+                        )
+
+                rec = EpisodeRecord(
+                    episode_id=ep_id,
+                    mode="agentic_self_play",
+                    workflow="agentic_self_play",
+                    task_mode=task.task_mode,
+                    step=step,
+                    task=task,
+                    blue_model=blue_model,
+                    red_model=red_model,
+                    blue_submission=blue_sub,
+                    blue_verification=blue_ver,
+                    blue_reward=blue_rew,
+                    red_submission=red_sub,
+                    red_verification=red_ver,
+                    red_reward=red_rew,
+                    tool_steps=tool_steps,
+                    tool_cost=tool_cost,
+                    tool_trace=tool_trace,
+                    difficulty_tier=difficulty_tier_out,
+                    time_budget_sec=time_budget_out,
+                    elapsed_sec=elapsed_out,
+                    remaining_sec=remaining_out,
+                    compaction_count=compaction_count_out,
+                    compaction_events=compaction_events_out,
+                    auto_submitted=auto_submitted_out,
+                    inference_telemetry={"blue": blue_tel, "red": red_tel},
+                )
+                step_records.append(rec)
+
+                blue_samples.append(
+                    RolloutSample(
+                        sample_id=f"blue-{ep_id}",
+                        episode_id=ep_id,
+                        task_id=task.task_id,
+                        role="blue",
+                        group_id=outcome["group_id"],
+                        messages=outcome["blue_messages"],
+                        completion=outcome["blue_completion"],
+                        reward=blue_rew.total_reward,
+                        reward_breakdown=blue_rew,
                     )
+                )
 
             _write_jsonl(episodes_path, step_records)
             total_episodes += len(step_records)
@@ -1685,15 +1543,20 @@ class EpisodeOrchestrator:
                     )
                     t_res = self.trainer.train_step(batch)
                     train_results.append(t_res)
-                    self.cumulative_cu_used = round(
-                        self.cumulative_cu_used + t_res.estimated_cu_used, 6
-                    )
+                    with self._telemetry_lock:
+                        self.cumulative_cu_used = round(
+                            self.cumulative_cu_used + t_res.estimated_cu_used, 6
+                        )
                     if t_res.checkpoint_path and Path(t_res.checkpoint_path).is_dir():
                         active_model.lora_adapter_path = t_res.checkpoint_path
                     step_train_metrics[role_name] = t_res.model_dump(mode="json")
 
-            blue_pass = sum(1 for r in step_records if r.blue_verification and r.blue_verification.passed)
-            red_pass = sum(1 for r in step_records if r.red_verification and r.red_verification.passed)
+            blue_pass = sum(
+                1 for r in step_records if r.blue_verification and r.blue_verification.passed
+            )
+            red_pass = sum(
+                1 for r in step_records if r.red_verification and r.red_verification.passed
+            )
             mean_blue_rew = (
                 sum(r.blue_reward.total_reward for r in step_records if r.blue_reward)
                 / max(len(step_records), 1)
@@ -1701,16 +1564,28 @@ class EpisodeOrchestrator:
             red_rews = [r.red_reward.total_reward for r in step_records if r.red_reward]
             mean_red_rew = sum(red_rews) / len(red_rews) if red_rews else 0.0
             mean_tool_steps = sum(r.tool_steps for r in step_records) / max(len(step_records), 1)
+            mean_elapsed_sec = sum(r.elapsed_sec for r in step_records) / max(len(step_records), 1)
+            mean_compactions = sum(r.compaction_count for r in step_records) / max(
+                len(step_records), 1
+            )
+            auto_sub_rate = sum(1 for r in step_records if r.auto_submitted) / max(
+                len(step_records), 1
+            )
 
             step_summaries.append(
                 {
                     "step": step,
                     "episodes": len(step_records),
                     "blue_pass_rate": round(blue_pass / max(len(step_records), 1), 4),
-                    "red_pass_rate": round(red_pass / max(len(red_rews), 1), 4) if red_rews else 0.0,
+                    "red_pass_rate": round(red_pass / max(len(red_rews), 1), 4)
+                    if red_rews
+                    else 0.0,
                     "mean_blue_reward": round(mean_blue_rew, 4),
                     "mean_red_reward": round(mean_red_rew, 4),
                     "mean_tool_steps": round(mean_tool_steps, 3),
+                    "mean_elapsed_sec": round(mean_elapsed_sec, 3),
+                    "mean_compactions": round(mean_compactions, 3),
+                    "auto_submit_rate": round(auto_sub_rate, 4),
                     "train": step_train_metrics,
                 }
             )
@@ -1721,6 +1596,7 @@ class EpisodeOrchestrator:
             "backend": self.config.backend,
             "gpu_tier": self.config.hardware.gpu_tier,
             "blue_mode": resolved_blue_mode,
+            "max_concurrent_episodes": eff_concurrency,
             "steps_completed": len(step_summaries),
             "total_episodes": total_episodes,
             "train_steps_completed": len(train_results),
@@ -1785,7 +1661,15 @@ def build_cli_parser() -> argparse.ArgumentParser:
         p.add_argument(
             "--mock-strategy",
             default="smart_c",
-            choices=["smart_c", "passthrough", "cheat_asm", "syntax_error", "agentic"],
+            choices=[
+                "smart_c",
+                "passthrough",
+                "cheat_asm",
+                "syntax_error",
+                "agentic",
+                "agentic_compact",
+                "agentic_draft_timeout",
+            ],
             help="Strategy when --backend mock is used.",
         )
 
@@ -1807,11 +1691,23 @@ def build_cli_parser() -> argparse.ArgumentParser:
 
     p_ag_probe = sub.add_parser(
         "agentic-probe",
-        help="Multi-turn offline RE tool-sandbox probe (agentic_re_probe).",
+        help="Async multi-instance offline RE workstation probe (agentic_re_probe).",
     )
     _add_common(p_ag_probe)
     p_ag_probe.add_argument("--model", action="append", default=[], help="Candidate HF model ID or alias.")
     p_ag_probe.add_argument("--num-tasks", type=int, default=None, help="Number of corpus tasks to probe.")
+    p_ag_probe.add_argument(
+        "--max-concurrent",
+        type=int,
+        default=None,
+        help="Override agentic.max_concurrent_episodes.",
+    )
+    p_ag_probe.add_argument(
+        "--time-budget-sec",
+        type=float,
+        default=None,
+        help="Override per-episode wall-clock time budget in seconds.",
+    )
 
     p_sp = sub.add_parser("self-play", help="Run Blue<->Red self-play + optional cloud GRPO/GSPO.")
     _add_common(p_sp)
@@ -1829,7 +1725,7 @@ def build_cli_parser() -> argparse.ArgumentParser:
 
     p_ag_sp = sub.add_parser(
         "agentic-self-play",
-        help="Run Blue Level-2 LLVM passes <-> Red multi-turn tool-sandbox self-play.",
+        help="Run Blue Level-2 LLVM passes <-> Async Multi-Instance Red self-play.",
     )
     _add_common(p_ag_sp)
     p_ag_sp.add_argument("--blue-model", default=None, help="Override Blue HF model ID or preset alias.")
@@ -1838,6 +1734,18 @@ def build_cli_parser() -> argparse.ArgumentParser:
     p_ag_sp.add_argument("--steps", type=int, default=None, help="Number of self-play RL steps.")
     p_ag_sp.add_argument("--tasks-per-step", type=int, default=None, help="Tasks sampled per step.")
     p_ag_sp.add_argument("--group-size", type=int, default=None, help="GRPO/GSPO rollouts per task.")
+    p_ag_sp.add_argument(
+        "--max-concurrent",
+        type=int,
+        default=None,
+        help="Override agentic.max_concurrent_episodes.",
+    )
+    p_ag_sp.add_argument(
+        "--time-budget-sec",
+        type=float,
+        default=None,
+        help="Override per-episode wall-clock time budget in seconds.",
+    )
     p_ag_sp.add_argument(
         "--train",
         action=argparse.BooleanOptionalAction,
@@ -1892,6 +1800,7 @@ def main(argv: list[str] | None = None) -> int:
             "hardware": config.hardware.model_dump(mode="json"),
             "blue_model": resolved_blue.model_dump(mode="json"),
             "red_model": resolved_red.model_dump(mode="json"),
+            "agentic": config.agentic.model_dump(mode="json"),
             "grpo_enabled": config.grpo.enabled,
             "registered_plugins": describe_registries(),
         }
@@ -1945,6 +1854,8 @@ def main(argv: list[str] | None = None) -> int:
                 summary = orch.run_agentic_re_probe(
                     models=models,
                     num_tasks=args.num_tasks,
+                    max_concurrent_episodes=args.max_concurrent,
+                    time_budget_sec=args.time_budget_sec,
                     output_dir=args.output_dir,
                 )
             elif args.command == "agentic-self-play":
@@ -1953,6 +1864,8 @@ def main(argv: list[str] | None = None) -> int:
                     tasks_per_step=args.tasks_per_step,
                     group_size=args.group_size,
                     blue_mode=args.blue_mode,
+                    max_concurrent_episodes=args.max_concurrent,
+                    time_budget_sec=args.time_budget_sec,
                     output_dir=args.output_dir,
                 )
             else:

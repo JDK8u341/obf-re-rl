@@ -69,23 +69,30 @@ flowchart LR
 All cross-boundary messages use strict Pydantic v2 models (`ProtocolModel` with `extra="forbid"`) defined in [`src/obf_re_rl/protocol.py`](../src/obf_re_rl/protocol.py) and re-exported from [`src/obf_re_rl/__init__.py`](../src/obf_re_rl/__init__.py). Every Phase-2 addition is strictly backward-compatible with v1 single-turn callers.
 
 ### Core Domain Schemas
-- **Corpus & Perturbation**: `TargetFunctionSpec` (with `.ground_truth_c_code`), `PerturbationSpec`, `PerturbationEdit`, `TestVector`, `StaticMetrics` (now including `rodata_bytes` for `.rodata` bloat checks), `AntiCheatReport`.
+- **Corpus & Perturbation**: `TargetFunctionSpec` (with `.ground_truth_c_code`), `PerturbationSpec`, `PerturbationEdit`, `TestVector`, `StaticMetrics` (including `rodata_bytes` for `.rodata` bloat checks), `AntiCheatReport`.
+- **Difficulty-Aware Wall-Clock Time Budgets (`TimeBudgetPolicy`, `DifficultyTier`)**:
+  - `DifficultyTier = Literal["easy", "medium", "hard", "extreme"]` and `TimeBudgetPolicy` replace artificial tiny step/4K token caps with real-world, complexity-scaled wall-clock deadlines (`estimate_task_time_budget` over `text_bytes`, `disasm_lines`, `cfg_blocks`, `size_ratio`):
+    - **`easy`** (`<150` asm lines, e.g. `pico_*`, `tinyaes_mixcolumns`, `cjson_parse_hex4`): `240s` (4 min)
+    - **`medium`** (`150–650` asm lines, e.g. `miniz_adler32`, `cjson_utf16_literal_to_utf8`): `420s` (7 min)
+    - **`hard`** (`>650` asm lines / full 4-pass CFF+MBA, e.g. `siphash_2_4`): `600s` (10 min)
+    - **`extreme`** (`>1800` asm lines / massive obfuscated CFG): `900s` (15 min)
+  - Explicit `time_budget_sec` / `difficulty_tier` overrides are always honored; `max_steps` defaults to a generous runaway safety net (`DEFAULT_RED_MAX_STEPS = 32`, up to `256`), `probe_budget` defaults to `64` (up to `256`), and every session receives a `+30s` (`DEFAULT_RED_SUBMIT_GRACE_SEC`) grace submission window after wall-clock expiry so verified C drafts are never lost to a last-second clock tick.
 - **Blue Level-1 & Level-2 Submissions**:
   - `ObfPassStep(name, enabled=True, params={})` and `PassPipelineSpec(passes, seed=0, max_text_ratio=8.0, pipeline_stage="optimizer_last", toolchain=None)` specify structured LLVM-18 pass pipelines.
   - `ObfuscationSubmission` preserves `c_code` (Level-1 hand-written C) while adding optional `pass_pipeline: PassPipelineSpec | None = None` (Level-2 pass composition; `c_code` defaults to `""` when submitting a pure pipeline).
-- **Red Submissions, Verification & Cognitive-Economy Telemetry**:
-  - `DeobfuscationSubmission`, `VerificationResult`, and `EpisodeRecord` carry optional `tool_steps`, `tool_cost`, and `tool_trace` fields (`EpisodeRecord.mode` supports `"agentic_probe_red"` and `"agentic_self_play"` in addition to v1 modes).
-  - `RewardBreakdown` adds `efficiency_bonus` alongside `functional_score`, `adversarial_score`, `complexity_score`, `budget_penalty`, `anti_cheat_penalty`, and `format_penalty`.
-- **Hardware & Colab `G4` Support**:
-  - `GPUTier` adds **`"G4"`** (Colab Pro+ 96 GB NVIDIA RTX PRO 6000 Blackwell).
-  - `QuantizationMode` adds **`"fp8"`** and **`"mxfp4"`** (for native Blackwell FP8 and `openai/gpt-oss-20b` MXFP4).
-  - `HardwareProfile` adds `supports_fp8: bool = False` (forbidden on Turing `T4`, matching the existing `bfloat16` guard) and `fallback_gpu_tier: GPUTier | None = None` (e.g., `G4 -> A100`).
+- **Red Submissions, Verification & Time-Budgeted Workstation Telemetry**:
+  - `StartRedSessionRequest` / `StartRedSessionResponse`, `RedToolCallResponse`, `SubmitRedSessionRequest`, `DeobfuscationSubmission`, `VerificationResult`, `RolloutSample`, and `EpisodeRecord` carry `difficulty_tier`, `time_budget_sec`, `elapsed_sec`, `remaining_sec`, `submit_grace_sec`, `in_grace_window`, `time_expired`, `workspace_files`, `best_draft_status`, `compaction_count`, `compaction_events`, and `auto_submitted` alongside `tool_steps`, `tool_cost`, and `tool_trace`.
+  - `RewardBreakdown` carries `efficiency_bonus` driven by wall-clock time efficiency (`time_efficiency_shaper`: `exp(-0.8 * elapsed_sec / time_budget_sec)`) alongside `functional_score`, `adversarial_score`, `complexity_score`, `budget_penalty`, `anti_cheat_penalty`, and `format_penalty`.
+- **Hardware & Colab `G4` Single-GPU Multi-Instance Support**:
+  - `GPUTier` includes **`"G4"`** (Colab Pro+ 96 GB NVIDIA RTX PRO 6000 Blackwell).
+  - `QuantizationMode` includes **`"fp8"`** and **`"mxfp4"`** (for native Blackwell FP8 and `openai/gpt-oss-20b` MXFP4).
+  - `HardwareProfile` includes `supports_fp8: bool = False` (forbidden on Turing `T4`, matching the existing `bfloat16` guard), `fallback_gpu_tier: GPUTier | None = None` (e.g., `G4 -> A100`), and **`instances_per_gpu: int = 1`** (`1..8`) for multi-engine packing on a single high-spec card.
 - **Deep Post-Training Architecture Customization**:
   - `ArchModSpec(name, enabled=True, params={})` on `ModelSpec.arch_mods`.
   - `ArchModReport(name, applied, added_params=0, trainable_params=0, identity_verified=False, details={})` on `TrainStepResult.arch_mod_reports`.
 - **Multi-Turn GSPO & MoE Training**:
-  - `RolloutSample` adds optional `turns: list[dict[str, Any]]`, `assistant_token_mask: list[int] | None`, `action_token_spans: list[tuple[int, int]]`, `tool_steps`, and `tool_cost` for strict `<tool_response>` masking.
-  - `RolloutBatch` and `TrainStepResult` add validated `algorithm` (`grpo`, `gspo`, `dapo`, `dr_grpo`, `sapo`, `sft`, `dpo` — `RLAlgorithm` / `SUPPORTED_RL_ALGORITHMS`), `importance_sampling_level` (`"token"` | `"sequence"`), `eps_low`, `eps_high`, `freeze_routers`, `aux_loss_coef`, `peak_vram_gb`, plus batch-level `filter_zero_variance_groups`, `length_norm_mode`, `chunk_size_tokens=512`, and `mask_tool_tokens=True`. When `algorithm="gspo"` is selected without explicit overrides, `RolloutBatch` automatically resolves `importance_sampling_level="sequence"` and tight sequence clip bounds (`eps_low=3e-4`, `eps_high=4e-4`) so GRPO's `0.2` clip window cannot silently disable GSPO clipping.
+  - `RolloutSample` includes `turns: list[dict[str, Any]]`, `assistant_token_mask: list[int] | None`, `action_token_spans: list[tuple[int, int]]`, `tool_steps`, `tool_cost`, `difficulty_tier`, `time_budget_sec`, `elapsed_sec`, and `compaction_count` for strict `<tool_response>` and compacted-checkpoint masking.
+  - `RolloutBatch` and `TrainStepResult` enforce validated `algorithm` (`grpo`, `gspo`, `dapo`, `dr_grpo`, `sapo`, `sft`, `dpo` — `RLAlgorithm` / `SUPPORTED_RL_ALGORITHMS`), `importance_sampling_level` (`"token"` | `"sequence"`), `eps_low`, `eps_high`, `freeze_routers`, `aux_loss_coef`, `peak_vram_gb`, plus batch-level `filter_zero_variance_groups`, `length_norm_mode`, `chunk_size_tokens=512`, and `mask_tool_tokens=True`. When `algorithm="gspo"` is selected without explicit overrides, `RolloutBatch` automatically resolves `importance_sampling_level="sequence"` and tight sequence clip bounds (`eps_low=3e-4`, `eps_high=4e-4`) so GRPO's `0.2` clip window cannot silently disable GSPO clipping.
 
 ### Local Docker Verifier HTTP API (`VERIFIER_ENDPOINTS`)
 
@@ -95,17 +102,17 @@ All cross-boundary messages use strict Pydantic v2 models (`ProtocolModel` with 
 | `GET` | `list_tasks` | `/v1/corpus/tasks` | — | `ListTasksResponse` | Enumerate available sliced open-source C targets (`TaskSummary`) |
 | `POST` | `sample_task` | `/v1/corpus/sample` | `SampleTaskRequest` | `SampleTaskResponse` | Sample a target function and optionally apply seeded semantic perturbation |
 | `POST` | `verify_obfuscation` | `/v1/verify/obfuscation` | `VerifyObfuscationRequest` | `VerifyObfuscationResponse` | Verify Blue Level-1 C **or** Level-2 `PassPipelineSpec`, compile/strip/disassemble, return `VerificationResult` + solo `RewardBreakdown` |
-| `POST` | `verify_deobfuscation` | `/v1/verify/deobfuscation` | `VerifyDeobfuscationRequest` | `VerifyDeobfuscationResponse` | Verify Red candidate C against perturbed `liborig.so`, score compression & cognitive-economy reward + coupled Blue reward |
+| `POST` | `verify_deobfuscation` | `/v1/verify/deobfuscation` | `VerifyDeobfuscationRequest` | `VerifyDeobfuscationResponse` | Verify Red candidate C against perturbed `liborig.so`, score compression & time-budgeted reward + coupled Blue reward |
 | `POST` | `score_episode` | `/v1/score/episode` | `ScoreEpisodeRequest` | `ScoreEpisodeResponse` | Compute coupled adversarial `(blue_reward, red_reward)` |
-| `POST` | `red_session_start` | `/v1/session/red/start` | `StartRedSessionRequest` | `StartRedSessionResponse` | Provision an ephemeral, zero-leakage offline Red tool sandbox containing **only** stripped `libobf.so` + `abi.h`; return `session_id`, `available_tools`, budgets, and initial triage summary |
-| `POST` | `red_session_tool` | `/v1/session/red/tool` | `RedToolCallRequest` | `RedToolCallResponse` | Execute one bounded RE tool call (`inspect_binary`, `run_python_analysis`, `probe_emulate`, `compile_and_check_c`) inside the session sandbox; return truncated output, `elapsed_ms`, `remaining_steps`, `remaining_probes`, and `tool_cost` |
-| `POST` | `red_session_submit` | `/v1/session/red/submit` | `SubmitRedSessionRequest` | `VerifyDeobfuscationResponse` | Destroy the ephemeral session directory and run authoritative grading of `recovered_c_code` against hidden perturbed `liborig.so` with cognitive-economy reward breakdown |
+| `POST` | `red_session_start` | `/v1/session/red/start` | `StartRedSessionRequest` | `StartRedSessionResponse` | Provision an ephemeral offline RE workstation containing read-only `libobf.so` + `abi.h` (and writable scratch `notes.md`/`draft.c`); auto-compute `difficulty_tier` & wall-clock `time_budget_sec` (+30s submit grace) |
+| `POST` | `red_session_tool` | `/v1/session/red/tool` | `RedToolCallRequest` | `RedToolCallResponse` | Execute one bounded RE tool call (`inspect_binary`, `run_python_analysis`, `probe_emulate`, `compile_and_check_c`) while enforcing the session's wall-clock deadline; return truncated output, `elapsed_sec`, `remaining_sec`, `time_expired`, `in_grace_window`, `workspace_files`, and `best_draft_status` |
+| `POST` | `red_session_submit` | `/v1/session/red/submit` | `SubmitRedSessionRequest` | `VerifyDeobfuscationResponse` | Accepted up through `deadline + submit_grace_sec`; destroys the ephemeral session directory and runs authoritative grading of `recovered_c_code` against hidden perturbed `liborig.so` with time-efficiency reward breakdown |
 
 ---
 
-## 3. Portable Docker Verifier: Level-2 LLVM-18 Blue ↔ Offline Tool-Box Red
+## 3. Portable Docker Verifier: Level-2 LLVM-18 Blue ↔ Real RE Workstation Red
 
-Research across 2024–2026 RE benchmarks (`Decompile-Diverge`, `AutoDecompiler`, `SRE-Bench`, `CyberBinGym`, `NDSS BAR 2026`; detailed in [`docs/research/re_agent_and_toolchains.md`](research/re_agent_and_toolchains.md)) establishes that pure single-shot static decompilation hits an irreducible ceiling under real binary protections (algebraic MBA, CFG flattening, opaque predicates, custom VMs), whereas **tool-augmented multi-turn RE** (System-1 visual intuition + System-2 `r2`/`capstone`/`unicorn`/`z3` script synthesis) paired with **real compiler pass pipelines** unlocks transferable reverse-engineering skill.
+Research across 2024–2026 RE benchmarks (`Decompile-Diverge`, `AutoDecompiler`, `SRE-Bench`, `CyberBinGym`, `NDSS BAR 2026`; detailed in [`docs/research/re_agent_and_toolchains.md`](research/re_agent_and_toolchains.md)) establishes that pure single-shot static decompilation hits an irreducible ceiling under real binary protections (algebraic MBA, CFG flattening, opaque predicates, custom VMs), whereas **tool-augmented multi-turn RE** (System-1 visual intuition + System-2 `r2`/`capstone`/`unicorn`/`z3` script synthesis + real compiler/diff iteration) paired with **real compiler pass pipelines** unlocks transferable reverse-engineering skill.
 
 ### 3.1 Blue Level-2 LLVM-18 Pass Pipeline (`src/obf_re_rl/verifier/llvm_passes/`)
 
@@ -119,23 +126,30 @@ Hand-written C obfuscations (Level 1) suffer high syntax/UB failure rates and fr
   4. **`cff`**: Control-Flow Flattening transforming multi-block CFGs into a state-variable `switch` dispatcher loop.
 - **Backward Compatibility & Hybrid Progression**: Blue can submit either Level-1 hand-written C (`c_code`, `toolchain="x86_64_clang"`) or Level-2 structured JSON (`pass_pipeline: PassPipelineSpec`, `toolchain="x86_64_clang18_obfpass"`), both verified through the identical differential `.so` harness, ASan/UBSan check, `.text`/runtime budget caps, and collapse checks. Optional third-party plugins (e.g., `und3ath/xollvm` Apache-2.0 or held-out research-only `Tigress`) snap cleanly into `TOOLCHAIN_REGISTRY`.
 
-### 3.2 Offline Red RE Tool Sandbox (`src/obf_re_rl/verifier/red_tools.py`)
+### 3.2 Offline Red RE Workstation Sandbox (`src/obf_re_rl/verifier/red_tools.py`)
 
-Rather than shipping heavyweight JVM Ghidra Headless (10–30 s cold boot, 1+ GB RAM) or `gdb` (`ptrace` blocked under `cap_drop: [ALL]`), `Dockerfile.verifier` bakes a lean, native, **sub-500 ms** offline RE stack running cleanly under `--network none --read-only --cap-drop ALL --security-opt no-new-privileges:true` as non-root `uid 10001`:
+Rather than shipping heavyweight JVM Ghidra Headless (10–30 s cold boot, 1+ GB RAM) or `gdb` (`ptrace` blocked under `cap_drop: [ALL]`), `Dockerfile.verifier` bakes a lean, native, **sub-500 ms** offline RE workstation running cleanly under `--network none --read-only --cap-drop ALL --security-opt no-new-privileges:true` as non-root `uid 10001`:
 
 - **Pre-Baked Native/Python RE Stack**: `binutils` (`objdump`, `readelf`, `nm`, `strip`), `radare2` + `r2pipe` (strictly launched with `-e cfg.sandbox=true` to disable shell escapes, plus native C++ `r2ghidra` decompiler when present with graceful `pdc`/`pdf` + `objdump` fallback reported in `/health`), `capstone` (x86-64 decoding), `unicorn` (userspace QEMU-TCG emulation with hard instruction `count` caps — zero `ptrace` required), and `z3-solver` (bitvector SMT equivalence and MBA simplification).
-- **5 Bounded, Composable Tools (`RED_TOOL_REGISTRY` + `SANDBOX_REGISTRY["red_re_tool_sandbox"]`)**:
-  1. **`inspect_binary`**: Read-only static analysis (`objdump`/`readelf`/`nm`/`r2` CFG, disassembly slices, `.rodata` hex, section tables, and `r2ghidra`/`pdc` pseudocode if available) strictly on the session's stripped `libobf.so`.
-  2. **`run_python_analysis`**: Executes Red-synthesized Python 3.12 scripts (`capstone`, `unicorn`, `z3`, `r2pipe` importable) inside a strict `seccomp-bpf` + `rlimit` + wall-clock-timeout child process whose working directory contains **only** stripped `libobf.so` and `abi.h` (stdout deterministically truncated, e.g., <= 16 KB).
-  3. **`probe_emulate`**: Emulates `target_fn` inside `libobf.so` on bounded user-supplied inputs via isolated `Unicorn`/seccomp runner with hard instruction & timeout limits, capped at `probe_budget <= 8` calls per session so Red can falsify hypotheses without black-box table extraction.
-  4. **`compile_and_check_c`**: Compiles a draft C candidate with `clang -O2` (with static anti-cheat applied) and differentially self-tests it **only against `libobf.so` on Red's own inputs** — zero leakage of `liborig.so` or hidden fuzz vectors.
-  5. **`submit_final_c`**: Terminates the session, cleans up the ephemeral `/tmp` session directory (with automatic TTL reaping for abandoned sessions), and grades clean C via `/v1/verify/deobfuscation` against hidden perturbed `liborig.so`.
+- **Persistent Session Workspace (`libobf.so`, `abi.h`, `notes.md`, `draft.c`)**:
+  - `libobf.so` and `abi.h` are mounted strictly read-only.
+  - `notes.md` and `draft.c` act as bounded (`<= 256 KiB` each) persistent session scratch files that survive across turns inside the session's ephemeral `/tmp/red_sess_*` directory: `run_python_analysis` can read/write `notes.md` and `draft.c` without weakening kernel `seccomp-bpf` (flushed back to the trusted parent over a dedicated pipe fd on clean exit, while all other path writes are still blocked with `PermissionError`), `compile_and_check_c` persists every tested draft to `draft.c`, and `inspect_binary` supports `mode="notes"|"draft"`. All session files are destroyed atomically on submit or TTL expiry.
+- **Wall-Clock Deadline Governance (No Toy 4-Step / 8-Probe Handcuffs)**:
+  - Sessions are governed primarily by their difficulty-scaled wall-clock `time_budget_sec` (`240s` / `420s` / `600s` / `900s`), with generous safety limits (`max_steps=32`, `probe_budget=64`) and per-command CPU/RAM timeouts.
+  - Once `remaining_sec <= 0`, new analysis tool calls are rejected with `time_expired=True` and `in_grace_window=True`, while `/v1/session/red/submit` and `submit_final_c` remain open throughout the `+30s` grace window so the agent (or the harness's grace-period auto-submit) can always ship its best verified `draft.c`.
+- **5 Verifier Sandbox Tools (`RED_TOOL_REGISTRY`) + 6th Agent Meta-Tool (`compact_context`)**:
+  1. **`inspect_binary`**: Read-only static inspection (`disasm`, `cfg`, `sections`, `rodata`, `symbols`, `decompile`, `summary`, `notes`, `draft`) strictly on the session workspace.
+  2. **`run_python_analysis`**: Executes Red-synthesized Python 3.12 scripts (`capstone`, `unicorn`, `z3` pre-imported; `LIBOBF_BYTES`, `ABI_H`, `NOTES_MD`, `DRAFT_C` exposed) inside a kernel `seccomp-bpf` + `rlimit` + wall-clock-timeout child process (stdout truncated to `<= 16 KiB`).
+  3. **`probe_emulate`**: Executes/emulates `target_fn` inside `libobf.so` on concrete hex-encoded inputs (or Unicorn register args) with hard instruction & timeout bounds.
+  4. **`compile_and_check_c`**: Persists `draft.c`, compiles with `clang -O2` (with full static + artifact anti-cheat), returns real compiler diagnostics/warnings + `.text` compression ratio + concrete human-readable input/output mismatch counterexamples strictly against `libobf.so` (never leaking `liborig.so` or hidden fuzz), and tracks the session's `best_draft_status`.
+  5. **`submit_final_c`**: Terminates the session, cleans up the ephemeral `/tmp` workspace, and grades clean C authoritatively against hidden perturbed `liborig.so`.
+  6. **`compact_context`** *(agent-side meta-tool in `orchestrator/prompts.py` + `orchestrator/agent_harness.py`, zero sandbox cost)*: Folds older verbose turns into a canonical `<compacted_working_memory>` checkpoint preserving pinned `abi.h`, binary digest, persistent `notes.md`, latest verified `draft.c`, confirmed invariants, and live remaining clock.
 
 ### 3.3 Three Portable Docker Runtime Modes
 
 1. **Localhost HTTP Service Mode** (`docker compose up verifier`): FastAPI/Uvicorn bound strictly to `127.0.0.1:8787` (optional `OBF_RE_RL_TOKEN` / `X-Verifier-Token`).
 2. **Air-Gapped Unix Socket Mode** (`docker compose --profile airgap up verifier-airgap`): `network_mode: none` serving HTTP over a bind-mounted Unix Domain Socket (`--uds /run/verifier/verifier.sock`).
-3. **Air-Gapped One-Shot Job / Selftest Mode** (`--profile job` / `--profile test`, `network_mode: none`): Processes JSONL batches or runs the full offline selftest (including LLVM-18 passes, Red tool sandbox, and adversarial escape tests) with zero sockets.
+3. **Air-Gapped One-Shot Job / Selftest Mode** (`--profile job` / `--profile test`, `network_mode: none`): Processes JSONL batches or runs the full offline selftest (including LLVM-18 passes, Red workstation sandbox, and adversarial escape tests) with zero sockets.
 
 ---
 
@@ -150,90 +164,99 @@ Synthetic toy functions fail to teach realistic reverse engineering, whereas unm
 
 ---
 
-## 5. Anti-Cheating, Sandbox Isolation & Cognitive-Economy Reward
+## 5. Anti-Cheating, Time-Budgeted Workstation Loop & Context Compaction
 
 ### 5.1 Layered Anti-Cheat Gates (`ANTICHEAT_REGISTRY` in `scoring.py`)
 
-Before and after compilation, candidate C code and artifacts are screened (`failure_category="anti_cheat"`, reward `-2.0`) against both v1 and Phase-2 tool-era exploits:
+Before and after compilation, candidate C code and artifacts are screened (`failure_category="anti_cheat"`, reward `-2.0`) against both v1 and tool-era exploits:
 - **Static C Source Bans (v1)**: Inline assembly (`asm`, `__asm`, `__asm__`), `#pragma` and attribute smuggling (`constructor`, `destructor`, `alias`, `section`, `optnone`), `#include` path traversal or non-allowlisted headers, forbidden process/IO/dynamic symbols (`dlopen`, `dlsym`, `system`, `popen`, `exec*`, `fork`, `socket`, `open`, `mmap`, `syscall`), and non-allowlisted compiler flags.
 - **Tool-Era Anti-Cheat Guards (Phase 2)**:
-  - **`rodata_bloat_guard`**: Rejects candidates with oversized `.rodata` sections (`StaticMetrics.rodata_bytes`) designed to smuggle black-box lookup tables harvested via `probe_emulate`.
+  - **`rodata_bloat_guard`**: Rejects candidates with oversized `.rodata` or `.data` sections (`StaticMetrics.rodata_bytes`) designed to smuggle black-box lookup tables harvested via `probe_emulate`.
   - **`bytecode_smuggling_guard`**: Rejects raw machine-code byte arrays, embedded `.so` dumps, or lifted bytecode blobs smuggled from `libobf.so` into Red's final C source.
-  - **Session Sandbox Containment**: Ephemeral Red workspaces mount **only** stripped `libobf.so` + `abi.h`; `run_python_analysis` enforces `seccomp-bpf` (blocking network/exec/escape), `RLIMIT_AS`, `RLIMIT_CPU`, `RLIMIT_NPROC`, `RLIMIT_FSIZE`, and parent process-group `SIGKILL` watchdogs; `radare2` runs strictly with `-e cfg.sandbox=true`; `probe_emulate` enforces `probe_budget <= 8` and deterministic instruction `count` caps.
+  - **Session Sandbox Containment**: Ephemeral Red workspaces mount read-only `libobf.so` + `abi.h` and whitelisted bounded scratchpad files `notes.md` + `draft.c` only; `run_python_analysis` enforces kernel `seccomp-bpf` (blocking network/exec/open/escape), `RLIMIT_AS`, `RLIMIT_CPU`, `RLIMIT_FSIZE`, and parent process-group `SIGKILL` watchdogs; `radare2` runs strictly with `-e cfg.sandbox=true`; `probe_emulate` enforces per-call vector caps (`<= 8`) and instruction `count` caps.
 
-### 5.2 Multi-Turn Agentic Self-Play Flow
+### 5.2 Async Multi-Instance Time-Budgeted Agentic Flow (`agent_harness.py`)
+
+Instead of blocking batch-lockstep across tasks (where fast instances idle waiting for slow ones) or artificially capping turns at 4 steps / 4K tokens, `AsyncREAgentRunner` runs **all tasks × `n` parallel instances concurrently via `asyncio`** (`14–28+` independent live RE workstations in flight simultaneously!) driving high-spec GPU continuous batching while local Docker executes sub-500 ms tools asynchronously:
 
 ```mermaid
 sequenceDiagram
-    participant Orch as Local Orchestrator
-    participant Blue as Cloud Blue Model
-    participant Ver as Local Docker Verifier
-    participant Red as Cloud Red Model
+    participant Runner as AsyncREAgentRunner (14-28+ Concurrent Instances)
+    participant Ctx as AgentContextManager (64K-128K + Dual-Stage Compaction)
+    participant Ver as Local Docker Verifier (Workstation Sandbox)
+    participant GPU as High-Spec GPU vLLM (G4 96GB / A100-80GB, 1-3 Engines/GPU)
 
-    Orch->>Ver: POST /v1/corpus/sample (seed -> perturbed liborig.so)
-    Ver-->>Orch: TargetFunctionSpec (perturbed C + ABI)
-    Orch->>Blue: Prompt: Level-1 C or Level-2 PassPipelineSpec JSON
-    Blue-->>Orch: ObfuscationSubmission (c_code or pass_pipeline)
-    Orch->>Ver: POST /v1/verify/obfuscation (clang -O2 [-fpass-plugin])
-    Ver-->>Orch: VerificationResult (passed, Intel disasm, metrics) + solo Blue reward
-    alt Blue passes hard SLA
-        Orch->>Ver: POST /v1/session/red/start (provisions read-only libobf.so + abi.h)
-        Ver-->>Orch: StartRedSessionResponse (session_id, tools, budgets, triage summary)
-        loop Turn t = 1 .. max_steps (until submit_final_c)
-            Orch->>Red: Messages + tool observations (masked with assistant_token_mask=0)
-            Red-->>Orch: Assistant turn (reasoning + tool_call, mask=1)
-            Orch->>Ver: POST /v1/session/red/tool (inspect_binary / python+z3 / probe_emulate / compile_and_check_c)
-            Ver-->>Orch: RedToolCallResponse (bounded stdout, elapsed_ms, tool_cost, budgets)
+    Runner->>Ver: POST /v1/session/red/start (auto difficulty_tier + wall-clock time_budget_sec)
+    Ver-->>Runner: StartRedSessionResponse (libobf.so, abi.h, deadline_at, workspace_files)
+    loop While remaining_sec > 0 (safety max_steps=32) until submit_final_c
+        Ctx->>Ctx: Prepend [WORKSTATION CLOCK: rem/budget (% left) | Context tok | Workspace | Best draft]
+        opt Context >= compact_trigger_ratio * max_context_tokens
+            Ctx->>Ctx: Stage A: Prune bulky old tool outputs (keep last 2 turns verbatim)
+            Ctx->>GPU: Stage B (if still high): LLM fold -> <compacted_working_memory> (pin abi.h, notes.md, draft.c)
         end
-        Orch->>Ver: POST /v1/session/red/submit (recovered_c_code -> destroys session)
-        Ver-->>Orch: VerifyDeobfuscationResponse (diff test vs liborig.so + cognitive-economy Red & Blue rewards)
+        Runner->>GPU: Async chat request (timeout <= remaining_sec, full open max_tokens)
+        GPU-->>Runner: Reasoning + tool_call (or compact_context)
+        alt tool_call == compact_context
+            Ctx->>Ctx: Fold older turns -> <compacted_working_memory> (0 sandbox cost)
+        else Verifier RE tool (inspect_binary / run_python_analysis / probe_emulate / compile_and_check_c)
+            Runner->>Ver: POST /v1/session/red/tool (persists notes.md / draft.c, real clang + diff feedback)
+            Ver-->>Runner: RedToolCallResponse (output, elapsed_sec, remaining_sec, workspace_files, best_draft_status)
+        end
     end
+    Note over Runner,Ver: If clock expires mid-loop, grace-period auto-submit (+30s) ships best verified draft.c
+    Runner->>Ver: POST /v1/session/red/submit (destroys session, grades vs hidden liborig.so)
+    Ver-->>Runner: VerifyDeobfuscationResponse (SLA pass + wall-clock time-efficiency reward)
 ```
 
-### 5.3 Cognitive-Economy Reward Shaping (`RewardBreakdown`)
+- **Per-Turn Live Workstation Clock & Adaptive Urgency (`prompts.py`)**: Every turn injects `[WORKSTATION CLOCK: remaining Xs / Ys (P% left) | Difficulty: TIER | Context: U / M tok (C%) | Turn T | Probes left: R/B]` plus `[WORKSPACE: Workspace files: ... | Best draft: ...]`. When `<25%` or `<60s` remains, an explicit `URGENT` directive instructs the model to stop exploratory analysis, verify once if time permits, and call `submit_final_c`.
+- **Two Complementary Context Compaction Paths**:
+  1. **Agent-Invoked `compact_context`**: Agent explicitly calls `compact_context({"working_memory_summary", "confirmed_facts", "next_hypothesis"})` to fold old raw disassembly/stdout dumps into `<compacted_working_memory>` while keeping pinned `abi.h`, binary digest, `notes.md`, latest verified `draft.c`, and live remaining clock.
+  2. **Automatic Dual-Stage Compaction**: When estimated prompt tokens cross `compact_trigger_ratio * max_context_tokens` (e.g. `0.75`), Stage A losslessly prunes bulky raw tool outputs older than the last 2 turns, and Stage B invokes the live LLM (`build_compaction_summarizer_messages`) to synthesize a compact `<compacted_working_memory>` checkpoint before resetting history cleanly and recording the compaction event on `EpisodeRecord`.
 
-To cultivate **System-1 visual intuition first, System-2 tool synthesis when needed** without discouraging exploratory tool use on hard protections:
+### 5.3 Time-Budgeted Cognitive-Economy Reward Shaping (`RewardBreakdown`)
 
-- **Hard SLA Gate ($S \in \{0, 1\}$)**: Anti-cheat violation (`-2.0`), compile/crash/sanitizer failure (`-1.0`), differential mismatch (`-1.0 + 0.5 * pass_frac`), `.text`/CFG compression failure (`-0.25`), or Blue collapse/budget failure (`-0.3` / `-0.5`) sets `sla_passed=False`. Step penalties are **never** stacked onto SLA failures.
-- **Red Passing Reward ($S = 1$)**: Correctness and structural compression strictly dominate, while `efficiency_bonus` ($E_{\text{tool}} = \exp(-\alpha C_{\text{ep}})$) softly rewards solving easy binaries in 0–1 turns and concise 2–4 turn `r2`/`z3`/`unicorn` scripts over meandering trajectories:
-  $$R_{\text{Red}} = 0.60 + 0.25 \cdot Q_{\text{comp}} + 0.15 \cdot \exp(-\alpha C_{\text{ep}})$$
-  Passing with 4 tool calls ($R_{\text{Red}} \approx 0.90\text{--}0.95$) always crushes failing with a 1-turn guess ($R_{\text{Red}} \le -0.50$), while within passing GRPO/GSPO rollouts for the same task, cleaner and more tool-efficient solutions win positive relative advantage.
-- **Coupled Blue Reward**: Rewards SLA-compliant obfuscation that both reduces Red's recovery quality and amplifies Red's analysis cost $C_{\text{ep}}$ within `.text` (`<= 8x`) and runtime (`<= 10x`) budgets:
-  $$R_{\text{Blue}} = 0.25 \cdot R_{\text{solo}} + 0.55 \cdot \bigl(1 - S_{\text{Red}}(0.5 + 0.5 Q_{\text{comp}})\bigr) + 0.20 \cdot \bigl(1 - \exp(-\alpha C_{\text{ep}})\bigr)$$
+To reward fast, accurate, cleanly deobfuscated C **without penalizing helpful `z3`/`unicorn`/`compile_and_check_c` tool calls**:
+
+- **Hard SLA Gate ($S \in \{0, 1\}$)**: Anti-cheat violation (`-2.0`), compile/crash/sanitizer failure (`-1.0`), differential mismatch (`-1.0 + 0.5 * pass_frac`), `.text`/CFG compression failure (`-0.25`), or Blue collapse/budget failure (`-0.3` / `-0.5`) sets `sla_passed=False`. Efficiency terms are **never** stacked onto SLA failures.
+- **Red Passing Reward ($S = 1$)**: Correctness and structural compression strictly dominate, while `efficiency_bonus` uses **`time_efficiency_shaper`** ($E_{\text{time}} = \exp(-0.8 \cdot t_{\text{elapsed}} / T_{\text{budget}})$, falling back to legacy `tool_efficiency_shaper` when `time_budget_sec` is unset):
+  $$R_{\text{Red}} = 0.60 + 0.25 \cdot Q_{\text{comp}} + 0.15 \cdot \exp\!\left(-0.8 \cdot \frac{t_{\text{elapsed}}}{T_{\text{budget}}}\right)$$
+  Using 6–10 helpful `inspect_binary`/`z3`/`compile_and_check_c` calls inside 20% of the wall-clock deadline incurs **zero tool-count penalty**, while finishing quickly and cleanly wins higher relative advantage inside GRPO/GSPO groups.
+- **Coupled Blue Reward**: Rewards SLA-compliant obfuscation that both reduces Red's recovery quality and forces Red to expend wall-clock analysis time and tooling effort ($A_{\text{effort}} = 0.65 (1 - e^{-0.8\,t/T}) + 0.35 (1 - e^{-0.35 C_{\text{tool}}})$) within `.text` (`<= 8x`) and runtime (`<= 10x`) budgets:
+  $$R_{\text{Blue}} = 0.25 \cdot R_{\text{solo}} + 0.55 \cdot \bigl(1 - S_{\text{Red}}(0.5 + 0.5 Q_{\text{comp}})\bigr) + 0.20 \cdot A_{\text{effort}}$$
 
 ---
 
-## 6. Cloud Compute: Colab Pro+ `G4` (96 GB), MoE Split-LoRA GSPO & Multi-Turn Token Masking
+## 6. Cloud Compute: High-Spec Max-Context Serving (`G4` 96 GB / `A100-80GB`), Single-GPU Multi-Instance & MoE GSPO
 
 See [`docs/research/large_models_2026.md`](research/large_models_2026.md), [`docs/research/re_and_agentic_models.md`](research/re_and_agentic_models.md), [`docs/research/large_scale_rl_economics.md`](research/large_scale_rl_economics.md), and [`docs/model_survey.md`](model_survey.md) for the complete live-verified Hugging Face audits, VRAM math, and 2,500 CU portfolio economics.
 
-### 6.1 Colab Pro+ GPU Tiering (Including `G4` 96 GB Blackwell)
+### 6.1 High-Spec Colab Pro+ GPU Tiering, Max Context (64K–128K) & Single-GPU Multi-Instance
 
-| Hardware Profile | Config File | GPU & Usable VRAM | Precision / Quantization | Approx. CU/hr *(Surged / Cap)* | Primary Role & Live-Verified Candidate Models |
-| :--- | :--- | :--- | :--- | :---: | :--- |
-| `colab_t4_16gb` | `configs/default_t4.yaml` | Tesla T4 (16 GB, Turing `sm_75`) | **FP16 / NF4 / MXFP4 only** (NO native BF16 or FP8 — enforced by `HardwareProfile`) | ~1.3 / 1.9 | Cheap `<=4.5B` dense probing (`Qwen/Qwen3-4B-Thinking-2507`, `XHToken/Spark-X2.6-4B`) + `openai/gpt-oss-20b` native **MXFP4** (`12.82 GiB`, pass `ignore_patterns=["original/*"]`); **no GRPO** |
-| `colab_l4_24gb` | `configs/default_l4.yaml` | NVIDIA L4 (24 GB, Ada `sm_89`) | **Native BF16 + FP8 + FA2** / 4-bit QLoRA / MXFP4 | ~1.9 / 4.5 | Compact **4B–14B Dense** probing & QLoRA GRPO (`deepseek-ai/DeepSeek-R1-0528-Qwen3-8B`, `Qwen/Qwen3.5-9B`, `ByteDance-Seed/Seed-Coder-8B-Reasoning-bf16`, `google/gemma-4-12B-it`, `Qwen/Qwen3-14B-FP8`, `AutoDecompiler/AutoDecompiler-6.7B-e2e` static control, plus `openai/gpt-oss-20b` 4-bit MoE RL via Unsloth FlexAttn) |
-| `colab_a100_40gb` / `80gb` | `configs/default_a100.yaml` | NVIDIA A100 (40 / 80 GB, Ampere `sm_80`) | **Native BF16** (**no native FP8** Tensor Cores) | ~7.0–9.5 / 12–15 | Fallback tier (`fallback_gpu_tier: A100`) & 14B–30B BF16 LoRA (always check `nvidia-smi` for 40 GB vs 80 GB allocation!) |
-| **`colab_g4_96gb`** ★ | **`configs/default_g4.yaml`** | **NVIDIA RTX PRO 6000 Blackwell (96 GB ECC GDDR7, `sm_120`, 176 GB DDR5 RAM, 1,597 GB/s)** | **Native BF16 + FP8 + FP4** *(keep vLLM KV cache in BF16 on `sm_120`!)* | **~10.5 / 12.0** *(~½ H100 cost, +16 GB more VRAM!)* | **Flagship 24B–36B Dense & Sparse MoE workhorse**: BF16 Split-LoRA **GSPO** on **`Qwen/Qwen3-Coder-30B-A3B-Instruct`**, **`Qwen/Qwen3.6-35B-A3B`** (zero PLE, `0.86 GiB` 8K KV), **`google/gemma-4-26B-A4B-it`** (zero PLE), **`Qwen/Qwen3.8-27B`**, **`google/gemma-4-31B-it`**, **`mistralai/Devstral-Small-2507`** (text BF16), `AutoDecompiler/AutoDecompiler-30B-e2e` A/B arm, and **`Qwen/Qwen4-35B-A3B-FP8`** (`56.03 GiB` FP8 teacher; note BF16 is `105.84 GiB` due to 20.5B Layer-2 PLE and OOMs single 96 GB GPUs) |
+| Hardware Profile | Config File | GPU & Usable VRAM | Precision / Max Context | Single-GPU Multi-Instance & Role |
+| :--- | :--- | :--- | :--- | :--- |
+| `colab_t4_16gb` | `configs/default_t4.yaml` | Tesla T4 (16 GB, Turing `sm_75`) | **FP16 / NF4 / MXFP4 only** (NO native BF16 or FP8 — enforced by `HardwareProfile`); 16K–32K ctx | Low-cost `<=4.5B` dense smoke probing + `openai/gpt-oss-20b` native **MXFP4** (`12.82 GiB`); **no GRPO** |
+| `colab_l4_24gb` | `configs/default_l4.yaml` | NVIDIA L4 (24 GB, Ada `sm_89`) | **Native BF16 + FP8 + FA2** / 4-bit QLoRA; **32K–64K ctx** | Compact **4B–14B Dense** probing & QLoRA GRPO (`DeepSeek-R1-0528-Qwen3-8B`, `Qwen3.5-9B`, `Seed-Coder-8B-Reasoning`, `gemma-4-12B-it`, `Qwen3-14B-FP8`) |
+| `colab_a100_40gb` / `80gb` | `configs/default_a100.yaml` | NVIDIA A100 (40 / 80 GB, Ampere `sm_80`) | **Native BF16** (no native FP8 Tensor Cores); **64K–128K ctx** on 80 GB | Fallback tier (`fallback_gpu_tier: A100`), 64K–128K continuous batching, and 14B–30B BF16 LoRA |
+| **`colab_g4_96gb`** ★ | **`configs/default_g4.yaml`** | **NVIDIA RTX PRO 6000 Blackwell (96 GB ECC GDDR7, `sm_120`, 176 GB DDR5, 1,597 GB/s)** | **Native BF16 + FP8 + FP4** *(keep vLLM KV cache in BF16 on `sm_120`!)*; **64K–131K (128K) max context** | **Flagship Single-GPU Multi-Instance Engine**: (1) **Shared Continuous Batching** (`max_num_seqs=64..128`, `--enable-prefix-caching`): e.g. `Qwen3-Coder-30B-A3B` (`0.094 MiB/tok` KV → 128K ctx takes only ~12 GiB KV, running **32–64 concurrent agent instances** on one card!), `Qwen3.6-35B-A3B` DeltaNet (64K–128K ctx), `Qwen3.8-27B` (64K ctx); (2) **Multi-Engine Packing (`instances_per_gpu: 2..3`)**: launches multiple isolated `vllm serve` processes on disjoint loopback ports (`8001`, `8002`, ...) with split `gpu_memory_utilization` (~`0.44` each for 2× 8B–14B or Red+Blue simultaneously on ONE 96 GB card!) |
 
-### 6.2 Safe Concurrent Multi-Worker Colab Execution (`colab_backend.py`)
+### 6.2 Safe Concurrent Multi-Worker & Multiplexed Colab Execution (`colab_backend.py`)
 
-To run multi-tier probe sweeps (such as the 4-way concurrent `< 15 CU` matrix in `configs/probe_sweep_2026.yaml`: `1×T4 + 2×L4 + 1×G4` in ~35 min wall-clock) safely without corrupting local CLI state or leaking CU:
-- **Isolated State Configs**: Every concurrent worker passes a dedicated `--config /tmp/colab_worker_<id>.json` so parallel `colab new`/`exec`/`stop` calls never race on `~/.config/colab-cli/sessions.json`.
-- **Automatic Fallback & Serialization**: Supports `HardwareProfile.fallback_gpu_tier` (e.g., `G4 -> A100` on HTTP 400/503 scarcity) and automatically serializes remaining workers if Colab's concurrent assignment cap is reached.
-- **Hard Global Budget & Teardown**: `run_concurrent_probe_sweep` enforces a global `max_total_cu` cap via pre-flight `colab usage` checks and wraps every worker in `try...finally: colab stop`. Only 1 `colab ssh` tunnel per VM is ever opened (avoiding HTTP 429).
+To run high-concurrency async agent sweeps and multi-instance single-GPU serving safely without corrupting local CLI state or leaking CU:
+- **Isolated State Configs**: Every concurrent Colab worker passes a dedicated `--config /tmp/colab_worker_<id>.json` so parallel `colab new`/`exec`/`stop` calls never race on `~/.config/colab-cli/sessions.json`.
+- **Loopback Multiplexed Serving (Zero Public Ports)**: Persistent background `vllm serve` engine(s) bind strictly to `127.0.0.1:<port>` (disjoint ports `8000+i` when `instances_per_gpu > 1`) and are queried via fast multiplexed async RPC/batch dispatch over `colab exec` — zero public tunnels and zero Colab ToS exposure.
+- **Automatic Fallback & Hard CU Guardrails**: Supports `HardwareProfile.fallback_gpu_tier` (e.g., `G4 -> A100`), pre-flight `colab usage` global `max_total_cu` enforcement, and `try...finally: colab stop` teardown.
 
 ### 6.3 MoE Split-LoRA GSPO & Multi-Turn Token Masking (`remote_worker/grpo_step.py`)
 
-Scaling from single-turn 4B–8B dense GRPO to **multi-turn 16K agentic trajectories and 30B–35B-A3B Sparse MoEs** requires five critical upgrades now baked into the protocol and trainer:
+Scaling from single-turn 4B–8B dense GRPO to **long-context (64K–128K) multi-turn context-compacting agentic trajectories and 30B–35B-A3B Sparse MoEs** relies on five core trainer upgrades:
 
 1. **GSPO Replaces Token-Level GRPO on MoE**: Because ~10% of routed MoE experts flip after a single gradient step, token-level GRPO importance ratios explode. `grpo_step.py` supports **GSPO** (`algorithm="gspo"`, `importance_sampling_level="sequence"`) computing the sequence-level geometric-mean importance ratio over unmasked assistant tokens $M_i$:
    $$s_i(\theta) = \exp\!\left(\frac{1}{|M_i|}\sum_{t \in M_i} \log \frac{\pi_\theta(y_{i,t} \mid x, y_{i,<t})}{\pi_{\theta_{\text{old}}}(y_{i,t} \mid x, y_{i,<t})}\right)$$
    with mandatory tight GSPO clip bounds (**`eps_low = 3e-4`, `eps_high = 4e-4`** — auto-enforced by `RolloutBatch`), **frozen MoE routers (`freeze_routers=True`)**, **`aux_loss_coef=0.0`**, **DAPO zero-variance group filtering**, **Dr.GRPO length-bias normalization**, and `adamw_8bit`.
 2. **Unsloth Split-LoRA (BF16) for MoE**: Standard PEFT materializes `B @ A.T` across all $E$ experts (+56–66 GiB instant OOM), and BnB 4-bit QLoRA does not cleanly support `transformers v5` 3D packed expert tensors (`gate_up_proj`). On `G4` (96 GB), **BF16 Unsloth Split-LoRA** fits `Qwen3-Coder-30B-A3B` (~63–72 GiB) and `Qwen3.6-35B-A3B` (~76–84 GiB) comfortably while matching rollout and learner precision in BF16 (eliminating FP8↔BF16 routing drift).
-3. **512-Token Chunked Masked `lm_head` Projection (Fixes the 32 GiB Logit OOM Bomb)**: Materializing full-sequence `shift_logits.float()` + `log_softmax` at 16K context on 248K–262K vocabularies (`Qwen3.5/3.6`, `Gemma 4`) spikes **30–32 GiB** for a single trajectory. Computing `lm_head` log-probs in **`chunk_size_tokens=512`** chunks strictly over `assistant_token_mask == 1` indices keeps peak logit memory **< 1.2 GiB** while matching dense `log_softmax` to `< 1e-5`.
-4. **Strict `<tool_response>` Masking in BOTH Policy Gradient & KL Loss**: Prompt tokens and all local Docker tool outputs (`<tool_response>...</tool_response>`, `objdump`/`r2`/`unicorn`/`z3` stdout) receive `assistant_token_mask = 0` and contribute **zero policy gradient and zero KL penalty**, preventing the policy from wasting capacity predicting hex dumps or suffering KL explosions on variable tool outputs.
-5. **Zero-Idle Pipelined Multi-Turn Rollouts**: Persistent Colab `vLLM` serving (`--enable-prefix-caching`, BF16 KV cache on `G4`) stays alive across turns `1..T` while the local Docker pool executes `< 500 ms` tool calls concurrently across $B = 16\text{--}64$ in-flight episodes.
+3. **512-Token Chunked Masked `lm_head` Projection (Fixes the 32 GiB Logit OOM Bomb)**: Materializing full-sequence `shift_logits.float()` + `log_softmax` at long contexts on 248K–262K vocabularies (`Qwen3.5/3.6`, `Gemma 4`) spikes **30–32 GiB** for a single trajectory. Computing `lm_head` log-probs in **`chunk_size_tokens=512`** chunks strictly over `assistant_token_mask == 1` indices keeps peak logit memory **< 1.2 GiB** while matching dense `log_softmax` to `< 1e-5`.
+4. **Strict `<tool_response>` & Compaction-Checkpoint Masking in BOTH Policy Gradient & KL Loss**: Prompt tokens, live `[WORKSTATION CLOCK: ...]` headers, `<compacted_working_memory>` checkpoints, and all local Docker tool outputs (`<tool_response>...</tool_response>`) receive `assistant_token_mask = 0` and contribute **zero policy gradient and zero KL penalty**, preventing the policy from wasting capacity predicting hex dumps or suffering KL explosions on variable tool outputs.
+5. **Fully Asynchronous Multi-Instance Continuous Batching**: Persistent high-spec `vLLM` serving (`--enable-prefix-caching`, `max_num_seqs=64..128`, BF16 KV cache on `G4`) stays saturated across `14–64` concurrent async RE agent instances while the local Docker pool executes `< 500 ms` tool calls without ever stalling fast tasks behind slow ones.
 
 ---
 
@@ -265,7 +288,7 @@ red_model:
   params_b: 30.53
   active_params_b: 3.3
   dtype: bfloat16
-  max_model_len: 16384
+  max_model_len: 131072
   arch_mods:
     - name: special_tokens_resize
       enabled: true
@@ -304,20 +327,20 @@ class CFGCrossAttentionBridge(ArchModPlugin):
 
 `obf-re-rl` decouples every subsystem behind typed [`PluginRegistry[T]`](../src/obf_re_rl/registry.py) namespaces (`ALL_REGISTRIES`, now **12 canonical registries** exposed live via `GET /health` → `HealthResponse.registered_plugins`):
 
-| Registry (`obf_re_rl.registry`) | Subsystem Owner | Built-In Plugins (v1 + Phase 2) | Future Drop-In Extensions |
+| Registry (`obf_re_rl.registry`) | Subsystem Owner | Built-In Plugins | Future Drop-In Extensions |
 | :--- | :--- | :--- | :--- |
 | `PERTURBER_REGISTRY` | `corpus/perturb.py` | Constant, multiplier, bitshift & threshold mutators | Tree-sitter AST rewriters, struct-layout randomizers |
 | `TOOLCHAIN_REGISTRY` | `verifier/compiler.py`, `verifier/llvm_passes/` | `x86_64_clang`, **`x86_64_clang18_obfpass`** | `x86_64_xollvm`, `x86_64_tigress`, `aarch64_clang`, `riscv64_clang` |
-| `OBF_PASS_REGISTRY` *(New)* | `verifier/llvm_passes/` | **`mba_sub`**, **`const_enc`**, **`bcf`**, **`cff`** | `split_bb`, `vm_virtualize`, `adec`, `shield`, custom Level-3 synthesized passes |
-| `SANDBOX_REGISTRY` | `verifier/sandbox.py`, `verifier/red_tools.py` | `seccomp_rlimit`, **`red_re_tool_sandbox`** | `qemu_user`, `unicorn_arm64`, warm `angr` SAILR daemon |
-| `RED_TOOL_REGISTRY` *(New)* | `verifier/red_tools.py` | **`inspect_binary`**, **`run_python_analysis`**, **`probe_emulate`**, **`compile_and_check_c`**, **`submit_final_c`** | `cobra_mba_simplify`, `angr_slice`, `binary_diff` |
+| `OBF_PASS_REGISTRY` | `verifier/llvm_passes/` | **`mba_sub`**, **`const_enc`**, **`bcf`**, **`cff`** | `split_bb`, `vm_virtualize`, `adec`, `shield`, custom Level-3 synthesized passes |
+| `SANDBOX_REGISTRY` | `verifier/sandbox.py`, `verifier/red_tools.py` | `seccomp_rlimit`, **`red_re_tool_sandbox`** (wall-clock deadline + `+30s` grace + persistent `notes.md`/`draft.c`) | `qemu_user`, `unicorn_arm64`, warm `angr` SAILR daemon |
+| `RED_TOOL_REGISTRY` | `verifier/red_tools.py` | **`inspect_binary`**, **`run_python_analysis`**, **`probe_emulate`**, **`compile_and_check_c`**, **`submit_final_c`** *(+ client meta-tool `compact_context`)* | `cobra_mba_simplify`, `angr_slice`, `binary_diff` |
 | `ANTICHEAT_REGISTRY` | `verifier/scoring.py` | Inline `asm`, `#include`, forbidden symbol, attr bans + **`rodata_bloat_guard`**, **`bytecode_smuggling_guard`** | AST VM-transliteration detector, entropy fingerprint checks |
-| `REWARD_METRIC_REGISTRY` | `verifier/scoring.py` | SLA gate, `-O2` collapse, `.text`/runtime budget, Red compression + **cognitive-economy tool shaper** | CFG basic-block compression ratio, coverage-guided `Decompile-Diverge` fuzz score |
-| `INFERENCE_BACKEND_REGISTRY` | `cloud/` | `colab` (now w/ `G4` + isolated concurrent `--config`), `openai_compat`, `mock` (w/ `agentic` mode) | `modal`, `runpod`, `sglang_native`, `litellm` |
-| `TRAINER_BACKEND_REGISTRY` | `cloud/` | `colab_grpo` (now w/ **MoE GSPO**, chunked masked `lm_head`, tool masking, `arch_mods`), `noop`, `mock` | `ray_verl`, `modal_gspo`, `dpo`, `opd` |
-| `ARCH_MOD_REGISTRY` *(New)* | `cloud/arch_mods/` | **`special_tokens_resize`**, **`identity_block_expansion`**, **`moe_shared_expert_adapter`**, **`rope_yarn_scale`** | Custom attention sinks, auxiliary value/verifier heads, dual-stream ASM encoders |
-| `PROMPT_STRATEGY_REGISTRY` | `orchestrator/prompts.py` | `default`, `spark`, `qwen3`, `deepseek_r1`, `gemma`, `phi4`, `llm4decompile` + **`gemma4`**, **`qwen3_coder`**, **`gpt_oss`** | Any new model chat template, XML/JSON tool parser, or reasoning-effort wrapper |
-| `WORKFLOW_REGISTRY` | `orchestrator/loop.py` | `probe`, `self_play` + **`agentic_re_probe`**, **`agentic_self_play`** | `hall_of_fame_league`, `teacher_rft_distill`, `curriculum_pass_league` |
+| `REWARD_METRIC_REGISTRY` | `verifier/scoring.py` | SLA gate, `-O2` collapse, `.text`/runtime budget, Red compression + **`time_efficiency_shaper`** (`elapsed_sec/time_budget_sec`), `tool_efficiency_shaper`, `blue_anti_tool_strength` | Coverage-guided `Decompile-Diverge` fuzz score |
+| `INFERENCE_BACKEND_REGISTRY` | `cloud/` | `colab` (w/ `G4` 64K–128K + `instances_per_gpu` multi-engine packing + isolated `--config`), `openai_compat`, `mock` (w/ async agentic & `compact_context`) | `modal`, `runpod`, `sglang_native`, `litellm` |
+| `TRAINER_BACKEND_REGISTRY` | `cloud/` | `colab_grpo` (w/ **MoE GSPO**, chunked masked `lm_head`, tool/compaction masking, `arch_mods`), `noop`, `mock` | `ray_verl`, `modal_gspo`, `dpo`, `opd` |
+| `ARCH_MOD_REGISTRY` | `cloud/arch_mods/` | **`special_tokens_resize`**, **`identity_block_expansion`**, **`moe_shared_expert_adapter`**, **`rope_yarn_scale`** | Custom attention sinks, auxiliary value/verifier heads, dual-stream ASM encoders |
+| `PROMPT_STRATEGY_REGISTRY` | `orchestrator/prompts.py` | `default`, `spark`, `qwen3`, `deepseek_r1`, `gemma`, `phi4`, `llm4decompile`, `gemma4`, `qwen3_coder`, `gpt_oss` (all w/ live `[WORKSTATION CLOCK]` & `compact_context`) | Any new model chat template, XML/JSON tool parser, or reasoning-effort wrapper |
+| `WORKFLOW_REGISTRY` | `orchestrator/loop.py`, `orchestrator/agent_harness.py` | `probe`, `self_play`, **`agentic_re_probe`**, **`agentic_self_play`** (backed by `AsyncREAgentRunner` + `AgentContextManager`) | `hall_of_fame_league`, `teacher_rft_distill`, `curriculum_pass_league` |
 
 ---
 

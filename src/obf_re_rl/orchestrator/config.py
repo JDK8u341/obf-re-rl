@@ -24,7 +24,11 @@ from obf_re_rl.cloud import (
     create_trainer_backend,
 )
 from obf_re_rl.protocol import (
+    DEFAULT_RED_MAX_STEPS,
+    DEFAULT_RED_PROBE_BUDGET,
     DEFAULT_RED_SESSION_TTL_SEC,
+    DEFAULT_RED_SUBMIT_GRACE_SEC,
+    DifficultyTier,
     GPUTier,
     HardwareProfile,
     ImportanceSamplingLevel,
@@ -32,6 +36,7 @@ from obf_re_rl.protocol import (
     PassPipelineSpec,
     PerturbationSpec,
     Role,
+    TimeBudgetPolicy,
 )
 
 logger = logging.getLogger(__name__)
@@ -76,7 +81,12 @@ class ColabBackendConfig(ConfigModel):
     min_balance_cu: float = Field(default=5.0, ge=0.0)
     max_active_assignments: int | None = Field(default=None, ge=1)
     timeout_sec: float = Field(default=900.0, gt=0.0)
-    gpu_memory_utilization: float = Field(default=0.88, gt=0.1, le=0.98)
+    gpu_memory_utilization: float = Field(default=0.90, gt=0.1, le=0.98)
+    instances_per_gpu: int = Field(default=1, ge=1, le=4)
+    vllm_base_port: int = Field(default=8000, ge=1024, le=65000)
+    use_persistent_vllm_server: bool = False
+    max_num_seqs: int | None = Field(default=None, ge=1)
+    enable_prefix_caching: bool = True
     install_packages: list[str] = Field(default_factory=list)
     session_prefix: str = "obf-re-rl"
     remote_work_dir: str = "/content/obf_re_rl"
@@ -88,20 +98,20 @@ class OpenAICompatConfig(ConfigModel):
     base_url: str = "http://127.0.0.1:8000/v1"
     api_key: str | None = None
     api_key_env: str = "OPENAI_API_KEY"
-    timeout_sec: float = Field(default=120.0, gt=0.0)
+    timeout_sec: float = Field(default=300.0, gt=0.0)
     max_retries: int = Field(default=3, ge=0)
     retry_backoff_sec: float = Field(default=1.0, ge=0.0)
-    max_concurrency: int = Field(default=4, ge=1)
+    max_concurrency: int = Field(default=32, ge=1)
     extra_headers: dict[str, str] = Field(default_factory=dict)
     default_extra_body: dict[str, Any] = Field(default_factory=dict)
 
 
 class GenerationConfig(ConfigModel):
-    """Default decoding hyperparameters for Blue and Red rollouts."""
+    """Default decoding hyperparameters for Blue and Red rollouts (open context, no 4K cap)."""
 
     temperature: float = Field(default=0.7, ge=0.0, le=2.0)
     top_p: float = Field(default=0.95, gt=0.0, le=1.0)
-    max_tokens: int = Field(default=2048, ge=1)
+    max_tokens: int = Field(default=16384, ge=1)
     budget_forcing_tokens: int | None = Field(default=None, ge=0)
     stop: list[str] = Field(default_factory=list)
     seed: int | None = 42
@@ -137,7 +147,7 @@ class ProbeConfig(ConfigModel):
     """Settings for CU-efficient model probing workflow (``probe`` / ``agentic_re_probe``)."""
 
     roles: list[Role] = Field(default_factory=_default_probe_roles)
-    num_tasks: int = Field(default=5, ge=1)
+    num_tasks: int = Field(default=7, ge=1)
     project: str | None = None
     task_ids: list[str] = Field(default_factory=list)
     candidates: list[ModelSpec] = Field(default_factory=list)
@@ -162,16 +172,30 @@ class SelfPlayConfig(ConfigModel):
 
 
 class AgenticConfig(ConfigModel):
-    """Settings for multi-turn Red tool-sandbox & Blue Level-2 LLVM pass pipelines."""
+    """Settings for wall-clock time-budgeted, context-compacting async RE agent episodes."""
 
-    max_steps: int = Field(default=6, ge=1, le=32)
-    probe_budget: int = Field(default=8, ge=0, le=64)
-    tool_timeout_sec: float = Field(default=5.0, gt=0.0, le=60.0)
-    session_ttl_sec: float = Field(default=DEFAULT_RED_SESSION_TTL_SEC, gt=0.0, le=3600.0)
+    max_steps: int = Field(default=DEFAULT_RED_MAX_STEPS, ge=1, le=256)
+    probe_budget: int = Field(default=DEFAULT_RED_PROBE_BUDGET, ge=0, le=256)
+    tool_timeout_sec: float = Field(default=10.0, gt=0.0, le=60.0)
+    session_ttl_sec: float = Field(default=DEFAULT_RED_SESSION_TTL_SEC, gt=0.0, le=7200.0)
+    time_budget_sec: float | None = Field(default=None, gt=0.0, le=7200.0)
+    difficulty_tier: DifficultyTier | None = None
+    time_budget_policy: TimeBudgetPolicy = Field(default_factory=TimeBudgetPolicy)
+    submit_grace_sec: float = Field(default=DEFAULT_RED_SUBMIT_GRACE_SEC, ge=0.0, le=300.0)
+    grace_period_finalize_sec: float = Field(default=45.0, ge=0.0, le=300.0)
+    urgent_warning_sec: float = Field(default=60.0, ge=0.0, le=600.0)
+    urgent_warning_pct: float = Field(default=0.25, gt=0.0, lt=1.0)
+    enable_context_compaction: bool = True
+    compact_trigger_ratio: float = Field(default=0.75, gt=0.2, lt=1.0)
+    compact_stage_b_ratio: float = Field(default=0.65, gt=0.1, lt=1.0)
+    compact_keep_recent_turns: int = Field(default=2, ge=1, le=16)
+    max_concurrent_episodes: int = Field(default=28, ge=1, le=128)
+    context_safety_margin_tokens: int = Field(default=1024, ge=64)
+    min_turn_max_tokens: int = Field(default=512, ge=64)
     blue_mode: Literal["c_source", "pass_pipeline", "hybrid"] = "pass_pipeline"
     default_pass_pipeline: PassPipelineSpec | None = None
-    prune_prior_thoughts: bool = True
-    max_tool_output_chars: int = Field(default=4096, ge=256)
+    prune_prior_thoughts: bool = False
+    max_tool_output_chars: int = Field(default=16384, ge=256)
     allowed_tools: list[str] | None = None
     output_dir: str = "artifacts/agentic"
 
@@ -241,11 +265,11 @@ MODEL_PRESETS: dict[str, ModelSpec] = {
         params_b=4.02,
         architecture="dense",
         dtype="auto",
-        max_model_len=8192,
+        max_model_len=32768,
         supports_thinking=True,
-        thinking_mode="low",
-        thinking_budget_tokens=1024,
+        thinking_mode="medium",
         prompt_strategy="qwen3",
+        extra_engine_args={"enable_prefix_caching": True},
     ),
     "qwen3-4b": ModelSpec(
         model_id="Qwen/Qwen3-4B",
@@ -254,11 +278,11 @@ MODEL_PRESETS: dict[str, ModelSpec] = {
         params_b=4.02,
         architecture="dense",
         dtype="auto",
-        max_model_len=8192,
+        max_model_len=32768,
         supports_thinking=True,
-        thinking_mode="low",
-        thinking_budget_tokens=1024,
+        thinking_mode="medium",
         prompt_strategy="qwen3",
+        extra_engine_args={"enable_prefix_caching": True},
     ),
     "spark-x2.6-4b": ModelSpec(
         model_id="XHToken/Spark-X2.6-4B",
@@ -267,12 +291,12 @@ MODEL_PRESETS: dict[str, ModelSpec] = {
         params_b=4.11,
         architecture="hybrid",
         dtype="auto",
-        max_model_len=8192,
+        max_model_len=32768,
         supports_thinking=True,
         thinking_mode="low",
-        thinking_budget_tokens=1024,
         prompt_strategy="spark",
         trust_remote_code=True,
+        extra_engine_args={"enable_prefix_caching": True, "max_num_seqs": 32},
     ),
     "phi4-mini-reasoning": ModelSpec(
         model_id="microsoft/Phi-4-mini-reasoning",
@@ -281,11 +305,11 @@ MODEL_PRESETS: dict[str, ModelSpec] = {
         params_b=3.84,
         architecture="dense",
         dtype="auto",
-        max_model_len=8192,
+        max_model_len=32768,
         supports_thinking=True,
         thinking_mode="medium",
-        thinking_budget_tokens=1024,
         prompt_strategy="phi4",
+        extra_engine_args={"enable_prefix_caching": True},
     ),
     "qwen3.5-4b": ModelSpec(
         model_id="Qwen/Qwen3.5-4B",
@@ -294,11 +318,11 @@ MODEL_PRESETS: dict[str, ModelSpec] = {
         params_b=4.66,
         architecture="hybrid",
         dtype="auto",
-        max_model_len=8192,
+        max_model_len=32768,
         supports_thinking=True,
-        thinking_mode="low",
-        thinking_budget_tokens=1024,
+        thinking_mode="medium",
         prompt_strategy="qwen3",
+        extra_engine_args={"language_model_only": True, "enable_prefix_caching": True, "max_num_seqs": 32},
     ),
     "qwen3.5-9b": ModelSpec(
         model_id="Qwen/Qwen3.5-9B",
@@ -307,11 +331,11 @@ MODEL_PRESETS: dict[str, ModelSpec] = {
         params_b=9.65,
         architecture="hybrid",
         dtype="auto",
-        max_model_len=8192,
+        max_model_len=32768,
         supports_thinking=True,
         thinking_mode="medium",
-        thinking_budget_tokens=1536,
         prompt_strategy="qwen3",
+        extra_engine_args={"language_model_only": True, "enable_prefix_caching": True, "max_num_seqs": 32},
     ),
     "qwen3-14b": ModelSpec(
         model_id="Qwen/Qwen3-14B",
@@ -320,11 +344,11 @@ MODEL_PRESETS: dict[str, ModelSpec] = {
         params_b=14.77,
         architecture="dense",
         dtype="auto",
-        max_model_len=16384,
+        max_model_len=65536,
         supports_thinking=True,
         thinking_mode="medium",
-        thinking_budget_tokens=1536,
         prompt_strategy="qwen3",
+        extra_engine_args={"enable_prefix_caching": True, "max_num_seqs": 64},
     ),
     "qwen3.8-27b": ModelSpec(
         model_id="Qwen/Qwen3.8-27B",
@@ -333,12 +357,11 @@ MODEL_PRESETS: dict[str, ModelSpec] = {
         params_b=27.78,
         architecture="hybrid",
         dtype="bfloat16",
-        max_model_len=16384,
+        max_model_len=65536,
         supports_thinking=True,
         thinking_mode="medium",
-        thinking_budget_tokens=4096,
         prompt_strategy="qwen3_coder",
-        extra_engine_args={"language_model_only": True, "enable_prefix_caching": True},
+        extra_engine_args={"language_model_only": True, "enable_prefix_caching": True, "max_num_seqs": 32},
     ),
     "qwen3.6-35b-a3b": ModelSpec(
         model_id="Qwen/Qwen3.6-35B-A3B",
@@ -348,12 +371,11 @@ MODEL_PRESETS: dict[str, ModelSpec] = {
         active_params_b=3.0,
         architecture="moe",
         dtype="bfloat16",
-        max_model_len=16384,
+        max_model_len=131072,
         supports_thinking=True,
         thinking_mode="medium",
-        thinking_budget_tokens=4096,
         prompt_strategy="qwen3_coder",
-        extra_engine_args={"language_model_only": True, "enable_prefix_caching": True},
+        extra_engine_args={"language_model_only": True, "enable_prefix_caching": True, "max_num_seqs": 32},
     ),
     "qwen3-coder-30b-a3b": ModelSpec(
         model_id="Qwen/Qwen3-Coder-30B-A3B-Instruct",
@@ -363,10 +385,10 @@ MODEL_PRESETS: dict[str, ModelSpec] = {
         active_params_b=3.3,
         architecture="moe",
         dtype="bfloat16",
-        max_model_len=16384,
+        max_model_len=131072,
         supports_thinking=False,
         prompt_strategy="qwen3_coder",
-        extra_engine_args={"enable_prefix_caching": True},
+        extra_engine_args={"enable_prefix_caching": True, "max_num_seqs": 64},
     ),
     "autodecompiler-30b-e2e": ModelSpec(
         model_id="AutoDecompiler/AutoDecompiler-30B-e2e",
@@ -376,10 +398,10 @@ MODEL_PRESETS: dict[str, ModelSpec] = {
         active_params_b=3.3,
         architecture="moe",
         dtype="bfloat16",
-        max_model_len=16384,
+        max_model_len=65536,
         supports_thinking=False,
         prompt_strategy="qwen3_coder",
-        extra_engine_args={"enable_prefix_caching": True},
+        extra_engine_args={"enable_prefix_caching": True, "max_num_seqs": 64},
     ),
     "gemma4-26b-a4b": ModelSpec(
         model_id="google/gemma-4-26B-A4B-it",
@@ -389,12 +411,11 @@ MODEL_PRESETS: dict[str, ModelSpec] = {
         active_params_b=3.8,
         architecture="moe",
         dtype="bfloat16",
-        max_model_len=16384,
+        max_model_len=65536,
         supports_thinking=True,
         thinking_mode="high",
-        thinking_budget_tokens=4096,
         prompt_strategy="gemma4",
-        extra_engine_args={"enable_prefix_caching": True},
+        extra_engine_args={"enable_prefix_caching": True, "max_num_seqs": 64},
     ),
     "gemma4-31b": ModelSpec(
         model_id="google/gemma-4-31B-it",
@@ -403,12 +424,11 @@ MODEL_PRESETS: dict[str, ModelSpec] = {
         params_b=31.27,
         architecture="dense",
         dtype="bfloat16",
-        max_model_len=16384,
+        max_model_len=65536,
         supports_thinking=True,
         thinking_mode="high",
-        thinking_budget_tokens=4096,
         prompt_strategy="gemma4",
-        extra_engine_args={"enable_prefix_caching": True},
+        extra_engine_args={"enable_prefix_caching": True, "max_num_seqs": 32},
     ),
     "gpt-oss-20b": ModelSpec(
         model_id="openai/gpt-oss-20b",
@@ -419,11 +439,11 @@ MODEL_PRESETS: dict[str, ModelSpec] = {
         architecture="moe",
         dtype="auto",
         quantization="mxfp4",
-        max_model_len=16384,
+        max_model_len=65536,
         supports_thinking=True,
         thinking_mode="medium",
-        thinking_budget_tokens=2048,
         prompt_strategy="gpt_oss",
+        extra_engine_args={"enable_prefix_caching": True, "max_num_seqs": 64},
     ),
     "devstral-small-2507": ModelSpec(
         model_id="mistralai/Devstral-Small-2507",
@@ -432,10 +452,10 @@ MODEL_PRESETS: dict[str, ModelSpec] = {
         params_b=23.57,
         architecture="dense",
         dtype="bfloat16",
-        max_model_len=16384,
+        max_model_len=65536,
         supports_thinking=False,
         prompt_strategy="default",
-        extra_engine_args={"enable_prefix_caching": True},
+        extra_engine_args={"enable_prefix_caching": True, "max_num_seqs": 64},
     ),
     "glm-4.7-flash": ModelSpec(
         model_id="zai-org/GLM-4.7-Flash",
@@ -445,12 +465,11 @@ MODEL_PRESETS: dict[str, ModelSpec] = {
         active_params_b=3.6,
         architecture="moe",
         dtype="bfloat16",
-        max_model_len=16384,
+        max_model_len=65536,
         supports_thinking=True,
         thinking_mode="high",
-        thinking_budget_tokens=4096,
         prompt_strategy="qwen3_coder",
-        extra_engine_args={"enable_prefix_caching": True},
+        extra_engine_args={"enable_prefix_caching": True, "max_num_seqs": 64},
     ),
     "qwen2.5-coder-7b": ModelSpec(
         model_id="Qwen/Qwen2.5-Coder-7B-Instruct",
@@ -459,9 +478,10 @@ MODEL_PRESETS: dict[str, ModelSpec] = {
         params_b=7.62,
         architecture="dense",
         dtype="auto",
-        max_model_len=8192,
+        max_model_len=32768,
         supports_thinking=False,
         prompt_strategy="default",
+        extra_engine_args={"enable_prefix_caching": True},
     ),
     "deepseek-r1-qwen3-8b": ModelSpec(
         model_id="deepseek-ai/DeepSeek-R1-0528-Qwen3-8B",
@@ -470,11 +490,11 @@ MODEL_PRESETS: dict[str, ModelSpec] = {
         params_b=8.19,
         architecture="dense",
         dtype="auto",
-        max_model_len=8192,
+        max_model_len=131072,
         supports_thinking=True,
         thinking_mode="medium",
-        thinking_budget_tokens=1536,
         prompt_strategy="deepseek_r1",
+        extra_engine_args={"enable_prefix_caching": True, "max_num_seqs": 64},
     ),
     "deepseek-r1-7b": ModelSpec(
         model_id="deepseek-ai/DeepSeek-R1-Distill-Qwen-7B",
@@ -483,11 +503,11 @@ MODEL_PRESETS: dict[str, ModelSpec] = {
         params_b=7.62,
         architecture="dense",
         dtype="auto",
-        max_model_len=8192,
+        max_model_len=32768,
         supports_thinking=True,
         thinking_mode="medium",
-        thinking_budget_tokens=1536,
         prompt_strategy="deepseek_r1",
+        extra_engine_args={"enable_prefix_caching": True},
     ),
     "seed-coder-8b-reasoning": ModelSpec(
         model_id="ByteDance-Seed/Seed-Coder-8B-Reasoning-bf16",
@@ -496,11 +516,11 @@ MODEL_PRESETS: dict[str, ModelSpec] = {
         params_b=8.25,
         architecture="dense",
         dtype="auto",
-        max_model_len=8192,
+        max_model_len=32768,
         supports_thinking=True,
         thinking_mode="medium",
-        thinking_budget_tokens=1536,
         prompt_strategy="deepseek_r1",
+        extra_engine_args={"enable_prefix_caching": True},
     ),
     "gemma4-e4b": ModelSpec(
         model_id="google/gemma-4-E4B-it",
@@ -510,11 +530,11 @@ MODEL_PRESETS: dict[str, ModelSpec] = {
         active_params_b=4.5,
         architecture="hybrid",
         dtype="auto",
-        max_model_len=8192,
+        max_model_len=32768,
         supports_thinking=True,
         thinking_mode="low",
-        thinking_budget_tokens=1024,
         prompt_strategy="gemma4",
+        extra_engine_args={"enable_prefix_caching": True, "max_num_seqs": 32},
     ),
     "gemma4-12b": ModelSpec(
         model_id="google/gemma-4-12B-it",
@@ -523,11 +543,11 @@ MODEL_PRESETS: dict[str, ModelSpec] = {
         params_b=11.96,
         architecture="dense",
         dtype="auto",
-        max_model_len=16384,
+        max_model_len=65536,
         supports_thinking=True,
         thinking_mode="medium",
-        thinking_budget_tokens=1536,
         prompt_strategy="gemma4",
+        extra_engine_args={"enable_prefix_caching": True},
     ),
     "llm4decompile-6.7b": ModelSpec(
         model_id="LLM4Binary/llm4decompile-6.7b-v1.6",
@@ -713,6 +733,13 @@ def build_inference_backend_from_config(
             "max_active_assignments": config.colab.max_active_assignments,
             "timeout_sec": config.colab.timeout_sec,
             "gpu_memory_utilization": config.colab.gpu_memory_utilization,
+            "instances_per_gpu": max(
+                config.colab.instances_per_gpu, config.hardware.instances_per_gpu
+            ),
+            "vllm_base_port": config.colab.vllm_base_port,
+            "use_persistent_vllm_server": config.colab.use_persistent_vllm_server,
+            "max_num_seqs": config.colab.max_num_seqs,
+            "enable_prefix_caching": config.colab.enable_prefix_caching,
             "install_packages": config.colab.install_packages,
             "session_prefix": config.colab.session_prefix,
             "remote_work_dir": config.colab.remote_work_dir,

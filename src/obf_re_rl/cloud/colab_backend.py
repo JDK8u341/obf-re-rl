@@ -18,6 +18,7 @@ Wraps the authenticated ``/home/antigravity/.local/bin/colab`` CLI with:
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import gzip
 import json
@@ -42,8 +43,9 @@ from obf_re_rl.cloud.base import (
     InferenceBackend,
     RLTrainerBackend,
 )
-from obf_re_rl.cloud.remote_worker import GRPO_STEP_SCRIPT, PROBE_MODEL_SCRIPT
+from obf_re_rl.cloud.remote_worker import GRPO_STEP_SCRIPT, PROBE_MODEL_SCRIPT, SERVE_VLLM_SCRIPT
 from obf_re_rl.cloud.remote_worker.probe_model import JSONL_BEGIN_MARKER, JSONL_END_MARKER
+from obf_re_rl.cloud.remote_worker.serve_vllm import plan_single_gpu_instances
 from obf_re_rl.protocol import (
     GPUTier,
     HardwareProfile,
@@ -646,7 +648,12 @@ class ColabInferenceBackend(InferenceBackend):
         max_cu_budget: float | None = None,
         max_active_assignments: int | None = None,
         timeout_sec: float = 900.0,
-        gpu_memory_utilization: float = 0.88,
+        gpu_memory_utilization: float = 0.90,
+        instances_per_gpu: int = 1,
+        vllm_base_port: int = 8000,
+        use_persistent_vllm_server: bool = False,
+        max_num_seqs: int | None = None,
+        enable_prefix_caching: bool = True,
         install_packages: Sequence[str] = (),
         session_prefix: str = "obf-re-rl",
         remote_work_dir: str = "/content/obf_re_rl",
@@ -669,6 +676,11 @@ class ColabInferenceBackend(InferenceBackend):
         self.engine = engine
         self.timeout_sec = float(timeout_sec)
         self.gpu_memory_utilization = float(gpu_memory_utilization)
+        self.instances_per_gpu = max(1, int(instances_per_gpu))
+        self.vllm_base_port = int(vllm_base_port)
+        self.use_persistent_vllm_server = bool(use_persistent_vllm_server)
+        self.max_num_seqs = int(max_num_seqs) if max_num_seqs is not None else None
+        self.enable_prefix_caching = bool(enable_prefix_caching)
         self.install_packages = list(install_packages)
         self.session_prefix = session_prefix
         self.remote_work_dir = remote_work_dir.rstrip("/")
@@ -694,6 +706,98 @@ class ColabInferenceBackend(InferenceBackend):
             max_active_assignments=max_active_assignments,
         )
         self._persistent_session: ColabSession | None = None
+        self._persistent_vllm_urls: list[str] = []
+        self._persistent_vllm_models: tuple[str, ...] = ()
+        self._session_lock = threading.Lock()
+
+    def plan_single_gpu_vllm_instances(
+        self,
+        models: Sequence[ModelSpec],
+        *,
+        instances_per_gpu: int | None = None,
+        base_port: int | None = None,
+        memory_weights: Sequence[float] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Build a disjoint-port, split-VRAM plan for 1..N vLLM servers on ONE high-spec GPU."""
+        if not models:
+            raise ValueError("plan_single_gpu_vllm_instances requires at least one ModelSpec.")
+        n_inst = max(
+            1,
+            int(instances_per_gpu if instances_per_gpu is not None else self.instances_per_gpu),
+            len(models),
+        )
+        expanded = [models[i % len(models)] for i in range(n_inst)]
+        quants = [
+            (
+                m.quantization
+                if (m.quantization != "none" or "quantization" in m.model_fields_set)
+                else self.hardware.default_quantization
+            )
+            for m in expanded
+        ]
+        max_lens = [min(m.max_model_len, self.hardware.max_context_tokens) for m in expanded]
+        seq_caps = [
+            int(
+                m.extra_engine_args.get("max_num_seqs")
+                or self.max_num_seqs
+                or 0
+            )
+            for m in expanded
+        ]
+        return plan_single_gpu_instances(
+            [m.model_id for m in expanded],
+            instances_per_gpu=n_inst,
+            base_port=base_port if base_port is not None else self.vllm_base_port,
+            total_gpu_memory_utilization=self.gpu_memory_utilization,
+            gpu_tier=self.hardware.gpu_tier,
+            vram_gb=self.hardware.vram_gb,
+            supports_bf16=self.hardware.supports_bf16,
+            dtype=resolve_safe_dtype(expanded[0].dtype, self.hardware),
+            quantizations=quants,
+            max_model_lens=max_lens,
+            max_num_seqs_list=seq_caps if any(s > 0 for s in seq_caps) else None,
+            memory_weights=memory_weights,
+            enable_prefix_caching=self.enable_prefix_caching,
+            trust_remote_code=any(m.trust_remote_code for m in expanded),
+        )
+
+    def ensure_persistent_vllm_instances(
+        self,
+        session: ColabSession,
+        models: Sequence[ModelSpec],
+    ) -> list[str]:
+        """Start 1..N background ``vllm serve`` daemons on ``127.0.0.1:8000..`` inside ``session``."""
+        unique_models: list[ModelSpec] = []
+        seen_ids: set[str] = set()
+        for m in models:
+            if m.model_id not in seen_ids:
+                seen_ids.add(m.model_id)
+                unique_models.append(m)
+        model_key = tuple(m.model_id for m in unique_models)
+        if self._persistent_vllm_urls and self._persistent_vllm_models == model_key:
+            return list(self._persistent_vllm_urls)
+
+        plans = self.plan_single_gpu_vllm_instances(unique_models)
+        first = plans[0]
+        serve_env = {
+            "OBF_RE_RL_MODEL_ID": str(first["model_id"]),
+            "OBF_RE_RL_INSTANCE_MODELS": ",".join(str(p["model_id"]) for p in plans),
+            "OBF_RE_RL_INSTANCE_QUANTIZATIONS": ",".join(str(p["quantization"]) for p in plans),
+            "OBF_RE_RL_PORT": str(self.vllm_base_port),
+            "OBF_RE_RL_INSTANCES_PER_GPU": str(len(plans)),
+            "OBF_RE_RL_GPU_MEM_UTIL": str(self.gpu_memory_utilization),
+            "OBF_RE_RL_MAX_MODEL_LEN": str(first["max_model_len"]),
+            "OBF_RE_RL_MAX_NUM_SEQS": str(first["max_num_seqs"]),
+            "OBF_RE_RL_GPU_TIER": session.effective_gpu_tier,
+            "OBF_RE_RL_DTYPE": resolve_safe_dtype(unique_models[0].dtype, self.hardware),
+            "OBF_RE_RL_QUANTIZATION": str(first["quantization"]),
+            "OBF_RE_RL_PREFIX_CACHING": "1" if self.enable_prefix_caching else "0",
+            "OBF_RE_RL_DAEMON": "1",
+        }
+        session.exec_file(SERVE_VLLM_SCRIPT, env=serve_env, timeout=max(360.0, self.timeout_sec))
+        self._persistent_vllm_urls = [str(p["endpoint"]) for p in plans]
+        self._persistent_vllm_models = model_key
+        return list(self._persistent_vllm_urls)
 
     def _make_session_name(self, suffix: str = "infer") -> str:
         prefix = f"{self.session_prefix}-{self.worker_id}" if self.worker_id else self.session_prefix
@@ -755,6 +859,9 @@ class ColabInferenceBackend(InferenceBackend):
             "OBF_RE_RL_BATCH_SIZE": str(self.hardware.max_batch_size),
             "OBF_RE_RL_GPU_TIER": self.hardware.gpu_tier,
         }
+        req_max_seqs = first_model.extra_engine_args.get("max_num_seqs") or self.max_num_seqs
+        if req_max_seqs is not None and int(req_max_seqs) > 0:
+            env["OBF_RE_RL_MAX_NUM_SEQS"] = str(int(req_max_seqs))
         if first_model.trust_remote_code:
             env["OBF_RE_RL_TRUST_REMOTE_CODE"] = "1"
         return env
@@ -800,14 +907,20 @@ class ColabInferenceBackend(InferenceBackend):
             local_in.write_text(jsonl_payload, encoding="utf-8")
 
             if self.keep_session_alive:
-                if self._persistent_session is None or not self._persistent_session.active:
-                    self._persistent_session = self.open_session(
-                        self._make_session_name("persist"),
-                        estimated_minutes=max(2.0, len(requests) * 0.25),
-                    ).start()
-                sess = self._persistent_session
-                effective_tier = sess.effective_gpu_tier
-                worker_env["OBF_RE_RL_GPU_TIER"] = effective_tier
+                with self._session_lock:
+                    if self._persistent_session is None or not self._persistent_session.active:
+                        self._persistent_session = self.open_session(
+                            self._make_session_name("persist"),
+                            estimated_minutes=max(2.0, len(requests) * 0.25),
+                        ).start()
+                    sess = self._persistent_session
+                    effective_tier = sess.effective_gpu_tier
+                    worker_env["OBF_RE_RL_GPU_TIER"] = effective_tier
+                    if self.use_persistent_vllm_server:
+                        proxy_urls = self.ensure_persistent_vllm_instances(
+                            sess, [r.model for r in requests]
+                        )
+                        worker_env["OBF_RE_RL_PROXY_VLLM_URLS"] = ",".join(proxy_urls)
                 sess.upload(local_in, remote_in)
                 sess.exec_file(PROBE_MODEL_SCRIPT, env=worker_env, timeout=self.timeout_sec)
                 sess.download(remote_out, local_out)
@@ -933,6 +1046,14 @@ class ColabInferenceBackend(InferenceBackend):
             raise ColabCLIError(f"Colab worker returned no response for request {request.request_id}.")
         return responses[0]
 
+    async def agenerate_batch(self, requests: Sequence[InferenceRequest]) -> list[InferenceResponse]:
+        """Async non-blocking wrapper over ``generate_batch`` for concurrent agent loops."""
+        return await asyncio.to_thread(self.generate_batch, list(requests))
+
+    async def agenerate(self, request: InferenceRequest) -> InferenceResponse:
+        """Async non-blocking wrapper over ``generate``."""
+        return await asyncio.to_thread(self.generate, request)
+
     def health_check(self) -> dict[str, Any]:
         try:
             usage = self.cli.usage()
@@ -941,6 +1062,8 @@ class ColabInferenceBackend(InferenceBackend):
                 "backend": self.backend_kind,
                 "gpu_tier": self.hardware.gpu_tier,
                 "fallback_gpu_tier": self.fallback_gpu_tier,
+                "instances_per_gpu": self.instances_per_gpu,
+                "use_persistent_vllm_server": self.use_persistent_vllm_server,
                 "config_path": self.cli.config_path,
                 "current_balance_cu": usage.current_balance,
                 "usage_rate_per_hour": usage.usage_rate_per_hour,
@@ -959,6 +1082,8 @@ class ColabInferenceBackend(InferenceBackend):
         if self._persistent_session is not None:
             self._persistent_session.stop(suppress_errors=True)
             self._persistent_session = None
+            self._persistent_vllm_urls = []
+            self._persistent_vllm_models = ()
 
 
 @TRAINER_BACKEND_REGISTRY.register("colab_grpo")

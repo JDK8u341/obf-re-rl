@@ -489,6 +489,8 @@ class MetricContext:
     runtime_ratio: float | None = None
     tool_steps: int = 0
     tool_cost: float = 0.0
+    elapsed_sec: float = 0.0
+    time_budget_sec: float | None = None
 
 
 def _log_growth(r: float, full: float = 4.0) -> float:
@@ -547,14 +549,33 @@ def metric_cfg_compression(c: MetricContext) -> float:
 
 @REWARD_METRIC_REGISTRY.register("tool_efficiency_shaper", overwrite=True)
 def metric_tool_efficiency(c: MetricContext) -> float:
-    """Cognitive-economy efficiency factor ``exp(-0.35 * tool_cost)`` in (0, 1]."""
+    """Legacy cognitive-economy factor ``exp(-0.35 * tool_cost)`` in (0, 1]."""
     return math.exp(-0.35 * max(0.0, c.tool_cost))
+
+
+@REWARD_METRIC_REGISTRY.register("time_efficiency_shaper", overwrite=True)
+def metric_time_efficiency(c: MetricContext) -> float:
+    """Wall-clock efficiency factor ``exp(-0.8 * elapsed_sec / time_budget_sec)`` in (0, 1].
+
+    Rewards finishing well within the difficulty-aware wall-clock deadline without
+    penalizing helpful ``z3``/``unicorn``/``compile_and_check_c`` tool calls. Falls back
+    to :func:`metric_tool_efficiency` when ``time_budget_sec`` is unset.
+    """
+    if c.time_budget_sec is not None and c.time_budget_sec > 0.0:
+        frac = _clip(max(0.0, c.elapsed_sec) / c.time_budget_sec, 0.0, 2.0)
+        return math.exp(-0.8 * frac)
+    return float(metric_tool_efficiency(c))
 
 
 @REWARD_METRIC_REGISTRY.register("blue_anti_tool_strength", overwrite=True)
 def metric_blue_anti_tool_strength(c: MetricContext) -> float:
-    """Dense Blue resistance bonus ``1 - exp(-0.35 * red_tool_cost)`` in [0, 1)."""
-    return 1.0 - math.exp(-0.35 * max(0.0, c.tool_cost))
+    """Dense Blue resistance bonus based on Red wall-clock effort & tool cost in [0, 1)."""
+    tool_effort = 1.0 - math.exp(-0.35 * max(0.0, c.tool_cost))
+    if c.time_budget_sec is not None and c.time_budget_sec > 0.0:
+        frac = _clip(max(0.0, c.elapsed_sec) / c.time_budget_sec, 0.0, 2.0)
+        time_effort = 1.0 - math.exp(-0.8 * frac)
+        return 0.65 * time_effort + 0.35 * tool_effort
+    return tool_effort
 
 
 DEFAULT_WEIGHTS = {
@@ -580,7 +601,7 @@ FAIL_REWARD = {
 
 
 def _is_cognitive_economy_active(v: VerificationResult, plugin_params: dict | None = None) -> bool:
-    if v.tool_steps > 0 or v.tool_cost > 0.0:
+    if v.tool_steps > 0 or v.tool_cost > 0.0 or v.time_budget_sec is not None:
         return True
     if isinstance(v.metadata, dict) and v.metadata.get("agentic_session"):
         return True
@@ -626,8 +647,13 @@ def red_solo_reward(v: VerificationResult, plugin_params: dict | None = None) ->
                                            "tool_steps": float(v.tool_steps), "tool_cost": float(v.tool_cost)})
     assert v.orig_metrics and v.candidate_metrics
     mc = MetricContext(
-        v.orig_metrics, v.candidate_metrics, v.obf_baseline_metrics,
-        tool_steps=v.tool_steps, tool_cost=v.tool_cost,
+        v.orig_metrics,
+        v.candidate_metrics,
+        v.obf_baseline_metrics,
+        tool_steps=v.tool_steps,
+        tool_cost=v.tool_cost,
+        elapsed_sec=v.elapsed_sec,
+        time_budget_sec=v.time_budget_sec,
     )
     rec, comps = weighted_metric("red", mc, plugin_params)
     comps.update({"recovery": rec, "compression_ratio": v.compression_ratio or 0.0})
@@ -635,18 +661,33 @@ def red_solo_reward(v: VerificationResult, plugin_params: dict | None = None) ->
     if _is_cognitive_economy_active(v, plugin_params):
         cfg_rec = metric_cfg_compression(mc)
         q_comp = 0.65 * rec + 0.35 * cfg_rec
+        e_time = metric_time_efficiency(mc)
         e_tool = metric_tool_efficiency(mc)
-        eff_bonus = 0.15 * e_tool
-        # Correctness (0.60) + compression (0.25) strictly dominate tool efficiency (0.15)
+        eff_bonus = 0.15 * e_time
+        time_frac = (
+            _clip(max(0.0, v.elapsed_sec) / v.time_budget_sec, 0.0, 2.0)
+            if (v.time_budget_sec is not None and v.time_budget_sec > 0.0)
+            else 0.0
+        )
+        # Correctness (0.60) + compression (0.25) strictly dominate time efficiency (0.15)
         total = 0.60 + 0.25 * q_comp + eff_bonus
         comps.update({
             "cfg_compression_ratio": cfg_rec,
             "q_comp": q_comp,
+            "time_efficiency": e_time,
+            "time_budget_fraction": time_frac,
+            "elapsed_sec": float(v.elapsed_sec),
+            "time_budget_sec": float(v.time_budget_sec or 0.0),
             "tool_efficiency": e_tool,
             "efficiency_bonus": eff_bonus,
             "tool_steps": float(v.tool_steps),
             "tool_cost": float(v.tool_cost),
         })
+        time_note = (
+            f"elapsed={v.elapsed_sec:.1f}s/{v.time_budget_sec:.0f}s ({time_frac * 100:.0f}%)"
+            if (v.time_budget_sec is not None and v.time_budget_sec > 0.0)
+            else f"tool_cost={v.tool_cost:.2f}"
+        )
         return RewardBreakdown(
             role="red",
             total_reward=total,
@@ -656,7 +697,7 @@ def red_solo_reward(v: VerificationResult, plugin_params: dict | None = None) ->
             efficiency_bonus=eff_bonus,
             notes=[
                 f"recovery {q_comp:.2f}, compression {v.compression_ratio or 0:.2f}x, "
-                f"tool_steps={v.tool_steps}, tool_cost={v.tool_cost:.2f}, eff_bonus=+{eff_bonus:.3f}"
+                f"tool_steps={v.tool_steps}, {time_note}, eff_bonus=+{eff_bonus:.3f}"
             ],
             components=comps,
         )
@@ -678,7 +719,15 @@ def couple_episode(blue_v: VerificationResult, red_v: VerificationResult | None,
 
     if _is_cognitive_economy_active(red_v, plugin_params):
         eff_cost = max(0.0, float(red_v.tool_cost))
-        anti_tool = 1.0 - math.exp(-0.35 * eff_cost)
+        tool_effort = 1.0 - math.exp(-0.35 * eff_cost)
+        if red_v.time_budget_sec is not None and red_v.time_budget_sec > 0.0:
+            time_frac = _clip(max(0.0, float(red_v.elapsed_sec)) / float(red_v.time_budget_sec), 0.0, 2.0)
+            time_effort = 1.0 - math.exp(-0.8 * time_frac)
+            anti_tool = 0.65 * time_effort + 0.35 * tool_effort
+        else:
+            time_frac = 0.0
+            time_effort = 0.0
+            anti_tool = tool_effort
         # If Red passes SLA, adversarial score scales inversely with Red's recovery quality;
         # if Red fails SLA, Blue gets full 1.0 adversarial score.
         adversarial = (1.0 - (0.5 + 0.5 * recovery)) if red.sla_passed else 1.0
@@ -693,12 +742,14 @@ def couple_episode(blue_v: VerificationResult, red_v: VerificationResult | None,
                 "solo_reward": blue.total_reward,
                 "red_recovery": recovery,
                 "anti_tool_strength": anti_tool,
+                "red_time_effort": time_effort,
+                "red_time_fraction": time_frac,
                 "red_tool_steps": float(red_v.tool_steps),
                 "red_tool_cost": eff_cost,
             },
             "notes": blue.notes + [
                 f"red recovery {recovery:.2f} (red sla={red.sla_passed}), "
-                f"anti_tool={anti_tool:.2f} (steps={red_v.tool_steps}, cost={eff_cost:.2f})"
+                f"anti_tool={anti_tool:.2f} (elapsed={red_v.elapsed_sec:.1f}s, steps={red_v.tool_steps}, cost={eff_cost:.2f})"
             ],
         })
         red = red.model_copy(update={"adversarial_score": recovery})
@@ -934,8 +985,17 @@ class Verifier:
         res.tool_steps = sub.tool_steps
         res.tool_cost = sub.tool_cost
         res.tool_trace = list(sub.tool_trace)
+        res.difficulty_tier = sub.difficulty_tier
+        res.time_budget_sec = sub.time_budget_sec
+        res.elapsed_sec = sub.elapsed_sec
+        res.compaction_count = sub.compaction_count
+        if sub.time_budget_sec is not None:
+            res.remaining_sec = max(0.0, round(sub.time_budget_sec - sub.elapsed_sec, 4))
         if sub.metadata.get("agentic_session"):
             res.metadata["agentic_session"] = True
+        for meta_key in ("in_grace_window", "auto_submitted", "session_id"):
+            if meta_key in sub.metadata:
+                res.metadata[meta_key] = sub.metadata[meta_key]
 
         obf = sub.obfuscated_metrics or (req.blue_verification.candidate_metrics if req.blue_verification else None)
         res.obf_baseline_metrics = obf
@@ -996,5 +1056,5 @@ def get_verifier() -> Verifier:
 __all__ = [
     "Verifier", "get_verifier", "static_anticheat", "blue_solo_reward", "red_solo_reward", "couple_episode",
     "MIN_COMPRESSION_RATIO", "check_rodata_bloat", "check_bytecode_smuggling",
-    "metric_cfg_compression", "metric_tool_efficiency", "metric_blue_anti_tool_strength",
+    "metric_cfg_compression", "metric_tool_efficiency", "metric_time_efficiency", "metric_blue_anti_tool_strength",
 ]

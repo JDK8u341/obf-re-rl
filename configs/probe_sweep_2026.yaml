@@ -1,18 +1,18 @@
 # 2026 4-Way Concurrent Colab Pro+ Dual-Track Probe Matrix (Strict < 15.0 CU Cap).
 #
-# Encodes the exact 4-worker schedule from docs/research/large_scale_rl_economics.md:
-#   - Worker 1 (T4, 30 min, 0.95 CU cap):   Qwen3-4B-Thinking, Spark-X2.6-4B, openai/gpt-oss-20b (MXFP4)
-#   - Worker 2 (L4, 32 min, 2.40 CU cap):   DeepSeek-R1-0528-Qwen3-8B, Qwen3.5-9B, AutoDecompiler-6.7B + 8B QLoRA smoke
-#   - Worker 3 (L4, 32 min, 2.40 CU cap):   Seed-Coder-8B-Reasoning, gemma-4-12B-it, Qwen3-14B + 14B QLoRA smoke
-#   - Worker 4 (G4, 35 min, 7.00 CU cap):   Qwen3-Coder-30B-A3B, AutoDecompiler-30B-e2e, Qwen3.6-35B-A3B,
-#                                           gemma-4-26B-A4B-it, Qwen3.8-27B + BF16 Split-LoRA GSPO smoke
-#   Total Conservative Budget: 0.95 + 2.40 + 2.40 + 7.00 = 12.75 CU (strictly <= 15.0 CU cap!)
+# Live-verified CU rates & Real-World Time-Budgeted, Max-Context (64K-128K on G4 / 24K-32K on L4) Agentic RE:
+#   - Worker 1 (T4, 30 min, 1.32 CU/hr -> 0.66 CU):  Qwen3-4B-Thinking, Spark-X2.6-4B, openai/gpt-oss-20b (MXFP4)
+#   - Worker 2 (L4, 32 min, 2.73 CU/hr -> 1.46 CU):  DeepSeek-R1-0528-Qwen3-8B, Qwen3.5-9B, AutoDecompiler-6.7B + 8B QLoRA smoke
+#   - Worker 3 (L4, 32 min, 2.73 CU/hr -> 1.46 CU):  Seed-Coder-8B-Reasoning, gemma-4-12B-it, Qwen3-14B FP8 + 14B QLoRA smoke
+#   - Worker 4 (G4, 35 min, 12.35 CU/hr -> 7.20 CU): Qwen3-Coder-30B-A3B (128K), AutoDecompiler-30B-e2e (64K),
+#                                                    Qwen3.6-35B-A3B (64K), gemma-4-26B-A4B-it (64K), Qwen3.8-27B (64K) + GSPO smoke
+#   Total Conservative Budget: 0.66 + 1.46 + 1.46 + 7.20 = 10.78 CU (strictly <= 15.0 CU cap!)
 #
 # Isolation & Fault Tolerance:
 #   - Each worker binds an isolated `--config /tmp/colab_worker_<id>.json` so parallel
 #     Colab sessions NEVER corrupt `~/.config/colab-cli/sessions.json`.
-#   - Worker 4 falls back `G4 -> A100` if G4 hits HTTP 400/412/503 scarcity.
-#   - If Colab rejects >N concurrent assignments, remaining workers automatically serialize cleanly.
+#   - Worker 4 falls back `G4 -> A100_80GB` if G4 hits HTTP 400/412/503 scarcity.
+#   - If Colab rejects >3 concurrent assignments, remaining workers automatically serialize cleanly.
 
 profile_name: probe_sweep_2026
 workflow: agentic_re_probe
@@ -28,11 +28,12 @@ hardware:
   preferred_dtype: bfloat16
   default_quantization: none
   high_mem: true
-  fallback_gpu_tier: A100
-  estimated_cu_per_hour: 12.0
+  fallback_gpu_tier: A100_80GB
+  estimated_cu_per_hour: 12.35
   max_cu_budget: 15.0
-  max_batch_size: 8
-  max_context_tokens: 16384
+  max_batch_size: 32
+  max_context_tokens: 131072
+  instances_per_gpu: 1
   recommended_param_range_b: [4.0, 36.0]
 
 blue_model:
@@ -44,9 +45,10 @@ blue_model:
   architecture: moe
   dtype: bfloat16
   quantization: none
-  max_model_len: 16384
+  max_model_len: 131072
   supports_thinking: false
   prompt_strategy: qwen3_coder
+  extra_engine_args: {enable_prefix_caching: true, kv_cache_dtype: auto, max_num_seqs: 64}
 
 red_model:
   model_id: Qwen/Qwen3.8-27B
@@ -56,11 +58,11 @@ red_model:
   architecture: hybrid
   dtype: bfloat16
   quantization: none
-  max_model_len: 16384
+  max_model_len: 65536
   supports_thinking: true
   thinking_mode: medium
-  thinking_budget_tokens: 3072
   prompt_strategy: qwen3_coder
+  extra_engine_args: {language_model_only: true, enable_prefix_caching: true, kv_cache_dtype: auto, max_num_seqs: 32}
 
 verifier:
   base_url: http://127.0.0.1:8787
@@ -72,21 +74,26 @@ verifier:
 
 colab:
   colab_bin: /home/antigravity/.local/bin/colab
-  fallback_gpu_tier: A100
+  fallback_gpu_tier: A100_80GB
   execution_mode: managed
   keep_session_alive: true
-  engine: auto
+  engine: vllm
   trainer_engine: unsloth
   min_balance_cu: 20.0
   timeout_sec: 1800.0
-  gpu_memory_utilization: 0.88
+  gpu_memory_utilization: 0.90
+  instances_per_gpu: 1
+  vllm_base_port: 8000
+  use_persistent_vllm_server: true
+  max_num_seqs: 64
+  enable_prefix_caching: true
   session_prefix: obf-sweep26
   remote_work_dir: /content/obf_re_rl_sweep
 
 generation:
   temperature: 0.6
   top_p: 0.95
-  max_tokens: 3072
+  max_tokens: 32768
   seed: 2026
 
 perturbation:
@@ -117,13 +124,30 @@ grpo:
   hall_of_fame_dir: artifacts/probe_sweep_2026/hof
 
 agentic:
-  max_steps: 5
-  probe_budget: 8
-  tool_timeout_sec: 5.0
-  session_ttl_sec: 300.0
+  max_steps: 32
+  probe_budget: 64
+  tool_timeout_sec: 15.0
+  session_ttl_sec: 1800.0
+  submit_grace_sec: 30.0
+  grace_period_finalize_sec: 45.0
+  urgent_warning_sec: 60.0
+  urgent_warning_pct: 0.25
+  time_budget_policy:
+    easy_sec: 240.0
+    medium_sec: 420.0
+    hard_sec: 600.0
+    extreme_sec: 900.0
+    submit_grace_sec: 30.0
+  enable_context_compaction: true
+  compact_trigger_ratio: 0.75
+  compact_stage_b_ratio: 0.65
+  compact_keep_recent_turns: 2
+  max_concurrent_episodes: 28
+  context_safety_margin_tokens: 1024
+  min_turn_max_tokens: 512
   blue_mode: pass_pipeline
-  prune_prior_thoughts: true
-  max_tool_output_chars: 4096
+  prune_prior_thoughts: false
+  max_tool_output_chars: 16384
   output_dir: artifacts/probe_sweep_2026
   default_pass_pipeline:
     toolchain: x86_64_clang18_obfpass
@@ -146,7 +170,7 @@ agentic:
 
 probe:
   roles: [red]
-  num_tasks: 6
+  num_tasks: 7
   samples_per_task: 2
   fuzz_count: 32
   output_dir: artifacts/probe_sweep_2026
@@ -157,15 +181,15 @@ concurrent_probe:
   max_workers: 4
   config_dir: /tmp
   serialize_on_limit: true
-  static_tasks: 8
-  agentic_tasks: 6
+  static_tasks: 7
+  agentic_tasks: 7
   samples_per_task: 2
   workers:
     - worker_id: w1_t4
       config_path: /tmp/colab_worker_w1_t4.json
       estimated_minutes: 30.0
       run_rl_smoke: false
-      notes: "Ultra-cheap 4B dense + 20B native MXFP4 MoE floor (~0.95 CU cap)."
+      notes: "Ultra-cheap 4B dense + 20B native MXFP4 MoE floor (~0.66 CU @ 1.32 CU/hr)."
       hardware:
         name: sweep_w1_t4
         gpu_tier: T4
@@ -175,10 +199,11 @@ concurrent_probe:
         preferred_dtype: float16
         default_quantization: nf4
         high_mem: false
-        estimated_cu_per_hour: 1.9
+        estimated_cu_per_hour: 1.32
         max_cu_budget: 2.0
         max_batch_size: 4
-        max_context_tokens: 4096
+        max_context_tokens: 8192
+        instances_per_gpu: 1
         recommended_param_range_b: [1.5, 21.0]
       models:
         - model_id: Qwen/Qwen3-4B-Thinking-2507
@@ -187,10 +212,9 @@ concurrent_probe:
           architecture: dense
           dtype: float16
           quantization: nf4
-          max_model_len: 4096
+          max_model_len: 8192
           supports_thinking: true
           thinking_mode: low
-          thinking_budget_tokens: 768
           prompt_strategy: qwen3
         - model_id: XHToken/Spark-X2.6-4B
           family: spark
@@ -198,10 +222,9 @@ concurrent_probe:
           architecture: hybrid
           dtype: float16
           quantization: nf4
-          max_model_len: 4096
+          max_model_len: 8192
           supports_thinking: true
           thinking_mode: low
-          thinking_budget_tokens: 768
           prompt_strategy: spark
           trust_remote_code: true
         - model_id: openai/gpt-oss-20b
@@ -214,7 +237,6 @@ concurrent_probe:
           max_model_len: 8192
           supports_thinking: true
           thinking_mode: medium
-          thinking_budget_tokens: 1536
           prompt_strategy: gpt_oss
 
     - worker_id: w2_l4
@@ -222,7 +244,7 @@ concurrent_probe:
       estimated_minutes: 32.0
       run_rl_smoke: true
       rl_smoke_algorithm: grpo
-      notes: "Primary 8B-9B compact Red Student finalists + AutoDecompiler baseline + 8B QLoRA smoke (~2.40 CU cap)."
+      notes: "Primary 8B-9B compact Red Student finalists @ 24K-32K open ctx (~1.46 CU @ 2.73 CU/hr)."
       hardware:
         name: sweep_w2_l4
         gpu_tier: L4
@@ -232,10 +254,11 @@ concurrent_probe:
         preferred_dtype: bfloat16
         default_quantization: none
         high_mem: false
-        estimated_cu_per_hour: 4.5
+        estimated_cu_per_hour: 2.73
         max_cu_budget: 3.5
-        max_batch_size: 8
-        max_context_tokens: 8192
+        max_batch_size: 16
+        max_context_tokens: 32768
+        instances_per_gpu: 1
         recommended_param_range_b: [6.0, 10.0]
       models:
         - model_id: deepseek-ai/DeepSeek-R1-0528-Qwen3-8B
@@ -244,24 +267,22 @@ concurrent_probe:
           architecture: dense
           dtype: bfloat16
           quantization: none
-          max_model_len: 8192
+          max_model_len: 32768
           supports_thinking: true
           thinking_mode: medium
-          thinking_budget_tokens: 1536
           prompt_strategy: deepseek_r1
-          extra_engine_args: {enable_prefix_caching: true}
+          extra_engine_args: {enable_prefix_caching: true, max_num_seqs: 32}
         - model_id: Qwen/Qwen3.5-9B
           family: qwen3
           params_b: 9.65
           architecture: hybrid
           dtype: bfloat16
           quantization: none
-          max_model_len: 8192
+          max_model_len: 24576
           supports_thinking: true
           thinking_mode: medium
-          thinking_budget_tokens: 1536
           prompt_strategy: qwen3
-          extra_engine_args: {enable_prefix_caching: true}
+          extra_engine_args: {language_model_only: true, enable_prefix_caching: true, max_num_seqs: 32}
         - model_id: AutoDecompiler/AutoDecompiler-6.7B-e2e
           family: llm4decompile
           params_b: 6.74
@@ -277,7 +298,7 @@ concurrent_probe:
       estimated_minutes: 32.0
       run_rl_smoke: true
       rl_smoke_algorithm: grpo
-      notes: "8B Code-RL dark horse + 12B-14B Medium Dense stretch tier + 14B QLoRA smoke (~2.40 CU cap)."
+      notes: "8B Code-RL + 12B-14B Medium Dense tier @ 24K-32K open ctx (~1.46 CU @ 2.73 CU/hr)."
       hardware:
         name: sweep_w3_l4
         gpu_tier: L4
@@ -287,10 +308,11 @@ concurrent_probe:
         preferred_dtype: bfloat16
         default_quantization: none
         high_mem: false
-        estimated_cu_per_hour: 4.5
+        estimated_cu_per_hour: 2.73
         max_cu_budget: 3.5
-        max_batch_size: 8
-        max_context_tokens: 8192
+        max_batch_size: 16
+        max_context_tokens: 32768
+        instances_per_gpu: 1
         recommended_param_range_b: [8.0, 15.0]
       models:
         - model_id: ByteDance-Seed/Seed-Coder-8B-Reasoning-bf16
@@ -299,21 +321,20 @@ concurrent_probe:
           architecture: dense
           dtype: bfloat16
           quantization: none
-          max_model_len: 8192
+          max_model_len: 32768
           supports_thinking: true
           thinking_mode: medium
-          thinking_budget_tokens: 1536
           prompt_strategy: deepseek_r1
+          extra_engine_args: {enable_prefix_caching: true, max_num_seqs: 32}
         - model_id: google/gemma-4-12B-it
           family: gemma4
           params_b: 11.96
           architecture: dense
           dtype: bfloat16
           quantization: nf4
-          max_model_len: 8192
+          max_model_len: 24576
           supports_thinking: true
           thinking_mode: medium
-          thinking_budget_tokens: 1536
           prompt_strategy: gemma4
         - model_id: Qwen/Qwen3-14B
           family: qwen3
@@ -321,19 +342,19 @@ concurrent_probe:
           architecture: dense
           dtype: bfloat16
           quantization: fp8
-          max_model_len: 8192
+          max_model_len: 24576
           supports_thinking: true
           thinking_mode: medium
-          thinking_budget_tokens: 1536
           prompt_strategy: qwen3
+          extra_engine_args: {enable_prefix_caching: true, max_num_seqs: 24}
 
     - worker_id: w4_g4
       config_path: /tmp/colab_worker_w4_g4.json
-      fallback_gpu_tier: A100
+      fallback_gpu_tier: A100_80GB
       estimated_minutes: 35.0
       run_rl_smoke: true
       rl_smoke_algorithm: gspo
-      notes: "Flagship 26B-35B-A3B MoE & 27B Dense head-to-head + BF16 Split-LoRA GSPO smoke (~7.00 CU cap)."
+      notes: "Flagship 26B-35B-A3B MoE & 27B Dense head-to-head @ 64K-128K full open ctx (~7.20 CU @ 12.35 CU/hr)."
       hardware:
         name: sweep_w4_g4
         gpu_tier: G4
@@ -343,11 +364,12 @@ concurrent_probe:
         preferred_dtype: bfloat16
         default_quantization: none
         high_mem: true
-        fallback_gpu_tier: A100
-        estimated_cu_per_hour: 12.0
+        fallback_gpu_tier: A100_80GB
+        estimated_cu_per_hour: 12.35
         max_cu_budget: 8.0
-        max_batch_size: 16
-        max_context_tokens: 16384
+        max_batch_size: 32
+        max_context_tokens: 131072
+        instances_per_gpu: 1
         recommended_param_range_b: [20.0, 36.0]
       models:
         - model_id: Qwen/Qwen3-Coder-30B-A3B-Instruct
@@ -357,10 +379,10 @@ concurrent_probe:
           architecture: moe
           dtype: bfloat16
           quantization: none
-          max_model_len: 16384
+          max_model_len: 131072
           supports_thinking: false
           prompt_strategy: qwen3_coder
-          extra_engine_args: {enable_prefix_caching: true, kv_cache_dtype: auto}
+          extra_engine_args: {enable_prefix_caching: true, kv_cache_dtype: auto, max_num_seqs: 64}
         - model_id: AutoDecompiler/AutoDecompiler-30B-e2e
           family: autodecompiler_moe
           params_b: 30.53
@@ -368,10 +390,10 @@ concurrent_probe:
           architecture: moe
           dtype: bfloat16
           quantization: none
-          max_model_len: 16384
+          max_model_len: 65536
           supports_thinking: false
           prompt_strategy: qwen3_coder
-          extra_engine_args: {enable_prefix_caching: true, kv_cache_dtype: auto}
+          extra_engine_args: {enable_prefix_caching: true, kv_cache_dtype: auto, max_num_seqs: 64}
         - model_id: Qwen/Qwen3.6-35B-A3B
           family: qwen3_6_moe
           params_b: 35.95
@@ -379,12 +401,11 @@ concurrent_probe:
           architecture: moe
           dtype: bfloat16
           quantization: none
-          max_model_len: 16384
+          max_model_len: 65536
           supports_thinking: true
           thinking_mode: medium
-          thinking_budget_tokens: 3072
           prompt_strategy: qwen3_coder
-          extra_engine_args: {language_model_only: true, enable_prefix_caching: true, kv_cache_dtype: auto}
+          extra_engine_args: {language_model_only: true, enable_prefix_caching: true, kv_cache_dtype: auto, max_num_seqs: 32}
         - model_id: google/gemma-4-26B-A4B-it
           family: gemma4_moe
           params_b: 25.81
@@ -392,21 +413,19 @@ concurrent_probe:
           architecture: moe
           dtype: bfloat16
           quantization: none
-          max_model_len: 16384
+          max_model_len: 65536
           supports_thinking: true
           thinking_mode: high
-          thinking_budget_tokens: 3072
           prompt_strategy: gemma4
-          extra_engine_args: {enable_prefix_caching: true, kv_cache_dtype: auto}
+          extra_engine_args: {enable_prefix_caching: true, kv_cache_dtype: auto, max_num_seqs: 64}
         - model_id: Qwen/Qwen3.8-27B
           family: qwen3_8
           params_b: 27.78
           architecture: hybrid
           dtype: bfloat16
           quantization: none
-          max_model_len: 16384
+          max_model_len: 65536
           supports_thinking: true
           thinking_mode: medium
-          thinking_budget_tokens: 3072
           prompt_strategy: qwen3_coder
-          extra_engine_args: {language_model_only: true, enable_prefix_caching: true, kv_cache_dtype: auto}
+          extra_engine_args: {language_model_only: true, enable_prefix_caching: true, kv_cache_dtype: auto, max_num_seqs: 32}

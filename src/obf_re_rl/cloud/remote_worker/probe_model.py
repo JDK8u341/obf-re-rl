@@ -34,12 +34,16 @@ import gzip
 import inspect
 import json
 import os
+import queue
 import re
 import sys
 import threading
 import time
+import urllib.error
+import urllib.request
 from collections import defaultdict
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -48,6 +52,7 @@ JSONL_BEGIN_MARKER = "<<<OBF_RE_RL_JSONL_BEGIN>>>"
 JSONL_END_MARKER = "<<<OBF_RE_RL_JSONL_END>>>"
 
 HYBRID_MAMBA_MAX_NUM_SEQS: int = 32
+HIGH_SPEC_DEFAULT_MAX_NUM_SEQS: int = 64
 DEFAULT_BUDGET_FORCING_ANSWER_TOKENS: int = 1024
 
 _HYBRID_MAMBA_MODEL_TOKENS: tuple[str, ...] = (
@@ -111,6 +116,37 @@ def is_hybrid_mamba_model(model_id: str, architecture: str = "") -> bool:
         return True
     lower = model_id.lower()
     return any(tok in lower for tok in _HYBRID_MAMBA_MODEL_TOKENS)
+
+
+_LONG_CTX_128K_TOKENS: tuple[str, ...] = (
+    "qwen3-coder-30b",
+    "qwen3_coder_30b",
+    "deepseek-r1-0528-qwen3-8b",
+    "qwen3-14b",
+    "qwen3-4b",
+    "qwen3.5-4b",
+    "gpt-oss-20b",
+    "gemma-4-26b",
+)
+
+
+def resolve_default_max_model_len(
+    gpu_info: dict[str, Any],
+    *,
+    gpu_tier: str = "",
+    model_id: str = "",
+) -> int:
+    """Return an open, hardware-matched default ``max_model_len`` (64K-128K on 80-96GB GPUs)."""
+    tier = (gpu_tier or str(gpu_info.get("inferred_tier", ""))).strip().upper()
+    vram_gb = float(gpu_info.get("vram_gb") or 0.0)
+    lower = model_id.lower()
+    if tier in {"G4", "A100_80GB", "H100"} or vram_gb >= 70.0:
+        if any(tok in lower for tok in _LONG_CTX_128K_TOKENS):
+            return 131072
+        return 65536
+    if tier in {"L4", "A100"} or vram_gb >= 22.0:
+        return 32768
+    return 8192
 
 
 def sanitize_vllm_kwargs(
@@ -471,25 +507,53 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--gpu-memory-utilization",
         type=float,
-        default=float(os.environ.get("OBF_RE_RL_GPU_MEM_UTIL", "0.88")),
+        default=float(os.environ.get("OBF_RE_RL_GPU_MEM_UTIL", "0.90")),
         help="Fraction of GPU VRAM reserved by vLLM.",
+    )
+    parser.add_argument(
+        "--max-num-seqs",
+        type=int,
+        default=int(os.environ.get("OBF_RE_RL_MAX_NUM_SEQS", "0")),
+        help="Max concurrent sequences for vLLM (0 = auto 64 on high-spec GPUs, capped <=32 for hybrid Mamba).",
     )
     parser.add_argument(
         "--batch-size",
         type=int,
-        default=int(os.environ.get("OBF_RE_RL_BATCH_SIZE", "4")),
+        default=int(os.environ.get("OBF_RE_RL_BATCH_SIZE", "16")),
         help="Micro-batch size for transformers generation.",
     )
     parser.add_argument(
         "--gpu-tier",
         default=os.environ.get("OBF_RE_RL_GPU_TIER", ""),
-        help="GPU tier label to tag in responses (e.g. T4, L4, G4, A100).",
+        help="GPU tier label to tag in responses (e.g. T4, L4, G4, A100, A100_80GB, H100).",
     )
     parser.add_argument(
         "--budget-forcing-tokens",
         type=int,
         default=int(os.environ.get("OBF_RE_RL_BUDGET_FORCING_TOKENS", "0")),
         help="Optional two-stage <think> budget forcing cap in tokens (0 = disabled unless set in request/model).",
+    )
+    parser.add_argument(
+        "--proxy-vllm-urls",
+        default=os.environ.get("OBF_RE_RL_PROXY_VLLM_URLS", ""),
+        help="Comma-separated local vLLM OpenAI-compatible /v1 URLs for zero-reload multiplexed Colab exec RPC.",
+    )
+    parser.add_argument(
+        "--proxy-api-key",
+        default=os.environ.get("OBF_RE_RL_PROXY_API_KEY", "EMPTY"),
+        help="Bearer API key for --proxy-vllm-urls.",
+    )
+    parser.add_argument(
+        "--coalesce-ms",
+        type=float,
+        default=float(os.environ.get("OBF_RE_RL_COALESCE_MS", "20.0")),
+        help="Micro-batch coalescing window in ms for --serve-http-port continuous batching.",
+    )
+    parser.add_argument(
+        "--max-coalesce-batch",
+        type=int,
+        default=int(os.environ.get("OBF_RE_RL_MAX_COALESCE_BATCH", "64")),
+        help="Maximum concurrent requests coalesced into a single GPU batch in --serve-http-port.",
     )
     parser.add_argument(
         "--trust-remote-code",
@@ -715,6 +779,7 @@ class LoadedModelSession:
         self.model: Any = None
         self.tokenizer: Any = None
         self.lora_req: Any = None
+        self.max_model_len: int = 8192
         self.local_model_ref = _maybe_prefetch_with_ignore_patterns(model_id)
         self._load()
 
@@ -726,7 +791,17 @@ class LoadedModelSession:
             supports_bf16=self.gpu_info["supports_bf16"],
             cuda_available=self.gpu_info["cuda_available"],
         )
-        max_len = self.args.max_model_len or int(self.model_cfg.get("max_model_len", 8192))
+        default_ctx = resolve_default_max_model_len(
+            self.gpu_info,
+            gpu_tier=self.args.gpu_tier,
+            model_id=self.model_id,
+        )
+        max_len = (
+            int(self.args.max_model_len)
+            if int(self.args.max_model_len or 0) > 0
+            else int(self.model_cfg.get("max_model_len") or default_ctx)
+        )
+        self.max_model_len = max_len
         trust_remote = bool(
             self.args.trust_remote_code or self.model_cfg.get("trust_remote_code", False)
         )
@@ -744,7 +819,17 @@ class LoadedModelSession:
                 "max_model_len": max_len,
                 "gpu_memory_utilization": self.args.gpu_memory_utilization,
                 "trust_remote_code": trust_remote,
+                "enable_prefix_caching": True,
             }
+            if int(getattr(self.args, "max_num_seqs", 0) or 0) > 0:
+                llm_kwargs["max_num_seqs"] = int(self.args.max_num_seqs)
+            elif (
+                (self.args.gpu_tier or str(self.gpu_info.get("inferred_tier", ""))).upper()
+                in {"G4", "A100_80GB", "H100"}
+                or float(self.gpu_info.get("vram_gb") or 0.0) >= 70.0
+            ):
+                llm_kwargs["max_num_seqs"] = HIGH_SPEC_DEFAULT_MAX_NUM_SEQS
+
             if self.quant in {"awq", "gptq", "fp8", "mxfp4"}:
                 if self.quant != "mxfp4":
                     llm_kwargs["quantization"] = self.quant
@@ -756,7 +841,7 @@ class LoadedModelSession:
 
             extra = self.model_cfg.get("extra_engine_args") or {}
             for k, v in extra.items():
-                if k not in llm_kwargs:
+                if k not in llm_kwargs or k in {"enable_prefix_caching", "max_num_seqs"}:
                     llm_kwargs[k] = v
 
             llm_kwargs = sanitize_vllm_kwargs(
@@ -782,8 +867,10 @@ class LoadedModelSession:
                 self.lora_req = LoRARequest("obf_re_rl_adapter", 1, self.lora_path)
             print(
                 f"[probe_model] vLLM loaded {self.model_id} in {time.perf_counter() - t0:.1f}s "
-                f"(dtype={dtype}, kv_cache={llm_kwargs.get('kv_cache_dtype', 'auto')}, "
-                f"max_num_seqs={llm_kwargs.get('max_num_seqs', 'default')})",
+                f"(dtype={dtype}, max_model_len={max_len}, "
+                f"kv_cache={llm_kwargs.get('kv_cache_dtype', 'auto')}, "
+                f"max_num_seqs={llm_kwargs.get('max_num_seqs', 'default')}, "
+                f"prefix_caching={llm_kwargs.get('enable_prefix_caching', False)})",
                 file=sys.stderr,
             )
             return
@@ -844,9 +931,20 @@ class LoadedModelSession:
         self.model.eval()
         print(
             f"[probe_model] transformers loaded {self.model_id} in {time.perf_counter() - t0:.1f}s "
-            f"(dtype={dtype}, quant={self.quant})",
+            f"(dtype={dtype}, max_model_len={max_len}, quant={self.quant})",
             file=sys.stderr,
         )
+
+    def _fit_max_tokens(self, prompt_text: str, requested_max: int) -> int:
+        """Clamp ``requested_max`` safely inside ``self.max_model_len`` without truncating unnecessarily."""
+        if self.max_model_len <= 0 or self.tokenizer is None:
+            return max(1, requested_max)
+        try:
+            prompt_toks = len(self.tokenizer.encode(prompt_text, add_special_tokens=False))
+        except Exception:
+            prompt_toks = max(1, len(prompt_text) // 4)
+        available = max(64, self.max_model_len - prompt_toks - 16)
+        return max(1, min(requested_max, available))
 
     def generate_batch(self, group_reqs: list[dict[str, Any]]) -> list[dict[str, Any]]:
         import torch  # type: ignore[import-not-found]
@@ -867,9 +965,16 @@ class LoadedModelSession:
                 for req in group_reqs
             ]
             sampling_params = []
-            for req, (bf_tokens, _ans_tokens) in zip(group_reqs, bf_configs, strict=True):
-                req_max = int(req.get("max_tokens", 2048))
-                stage1_max = min(req_max, bf_tokens) if (bf_tokens is not None and bf_tokens > 0) else req_max
+            for prompt_text, req, (bf_tokens, _ans_tokens) in zip(
+                prompts, group_reqs, bf_configs, strict=True
+            ):
+                req_max = int(req.get("max_tokens", 16384))
+                fitted_req_max = self._fit_max_tokens(prompt_text, req_max)
+                stage1_max = (
+                    min(fitted_req_max, bf_tokens)
+                    if (bf_tokens is not None and bf_tokens > 0)
+                    else fitted_req_max
+                )
                 sampling_params.append(
                     SamplingParams(
                         temperature=float(req.get("temperature", 0.7)),
@@ -1295,11 +1400,246 @@ def serve_interactive_jsonl(args: argparse.Namespace) -> int:
     return 0
 
 
+class MicroBatchCoalescer:
+    """Coalesces concurrent HTTP ``/generate`` requests into continuous GPU batches.
+
+    When multiple async RE agent instances fire turn requests concurrently, instead of
+    serializing 1-by-1 behind a lock, requests arriving within ``coalesce_window_ms``
+    (up to ``max_batch_size``) are executed together in a single GPU ``generate_batch``
+    call while returning each caller its exact ordered slice.
+    """
+
+    def __init__(
+        self,
+        batch_fn: Callable[[list[dict[str, Any]]], list[dict[str, Any]]],
+        *,
+        coalesce_window_ms: float = 20.0,
+        max_batch_size: int = 64,
+    ) -> None:
+        self._batch_fn = batch_fn
+        self._window_sec = max(0.0, float(coalesce_window_ms) / 1000.0)
+        self._max_batch = max(1, int(max_batch_size))
+        self._queue: queue.Queue[
+            tuple[list[dict[str, Any]], threading.Event, list[Any]] | None
+        ] = queue.Queue()
+        self._stopped = False
+        self._worker = threading.Thread(target=self._run_loop, daemon=True)
+        self._worker.start()
+
+    def submit(self, reqs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if not reqs:
+            return []
+        ev = threading.Event()
+        box: list[Any] = []
+        self._queue.put((reqs, ev, box))
+        ev.wait()
+        if len(box) == 2 and box[0] == "error":
+            raise box[1]
+        return list(box[0])
+
+    def close(self) -> None:
+        if not self._stopped:
+            self._stopped = True
+            self._queue.put(None)
+            self._worker.join(timeout=5.0)
+
+    def _run_loop(self) -> None:
+        while True:
+            first = self._queue.get()
+            if first is None:
+                return
+            items = [first]
+            total_reqs = len(first[0])
+            deadline = time.monotonic() + self._window_sec
+            while total_reqs < self._max_batch:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    break
+                try:
+                    nxt = self._queue.get(timeout=remaining)
+                except queue.Empty:
+                    break
+                if nxt is None:
+                    self._dispatch(items)
+                    return
+                items.append(nxt)
+                total_reqs += len(nxt[0])
+            self._dispatch(items)
+
+    def _dispatch(
+        self,
+        items: list[tuple[list[dict[str, Any]], threading.Event, list[Any]]],
+    ) -> None:
+        merged: list[dict[str, Any]] = []
+        slices: list[tuple[int, int]] = []
+        for reqs, _ev, _box in items:
+            start = len(merged)
+            merged.extend(reqs)
+            slices.append((start, len(merged)))
+        try:
+            resps = self._batch_fn(merged)
+            for (_reqs, ev, box), (s, e) in zip(items, slices, strict=True):
+                box.append(resps[s:e])
+                ev.set()
+        except Exception as exc:
+            for _reqs, ev, box in items:
+                box.extend(["error", exc])
+                ev.set()
+
+
+def _discover_vllm_url_models(urls: list[str], api_key: str) -> dict[str, list[str]]:
+    """Query ``/models`` on local vLLM instances so multi-model requests route cleanly."""
+    model_to_urls: dict[str, list[str]] = defaultdict(list)
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    for base in urls:
+        norm = base.rstrip("/")
+        if not norm.endswith("/v1"):
+            norm = f"{norm}/v1"
+        try:
+            req = urllib.request.Request(f"{norm}/models", headers=headers)
+            with urllib.request.urlopen(req, timeout=5.0) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            for item in data.get("data", []):
+                mid = str(item.get("id", ""))
+                if mid:
+                    model_to_urls[mid].append(norm)
+        except Exception:
+            continue
+    return model_to_urls
+
+
+def run_proxy_vllm_batch(
+    requests: list[dict[str, Any]],
+    proxy_urls: list[str],
+    *,
+    api_key: str = "EMPTY",
+    gpu_tier: str = "",
+    timeout_sec: float = 600.0,
+) -> list[dict[str, Any]]:
+    """Dispatch a concurrent batch of ``InferenceRequest`` dicts to local hot vLLM server(s).
+
+    Enables zero-reload, zero-public-port continuous batching inside a persistent Colab
+    session running 1..N ``serve_vllm.py --daemon`` instances on ``127.0.0.1:8000..``.
+    Routes heterogeneous models to their matching port and round-robins identical replicas.
+    """
+    norm_urls = [
+        (u.rstrip("/") if u.rstrip("/").endswith("/v1") else f"{u.rstrip('/')}/v1")
+        for u in proxy_urls
+        if u.strip()
+    ]
+    if not norm_urls:
+        raise ValueError("run_proxy_vllm_batch requires at least one vLLM endpoint URL.")
+
+    model_map = _discover_vllm_url_models(norm_urls, api_key)
+    rr_counters: dict[str, int] = defaultdict(int)
+    rr_lock = threading.Lock()
+
+    def _pick_url(model_id: str) -> str:
+        candidates = model_map.get(model_id) or norm_urls
+        with rr_lock:
+            idx = rr_counters[model_id] % len(candidates)
+            rr_counters[model_id] += 1
+        return candidates[idx]
+
+    def _call_one(req: dict[str, Any]) -> dict[str, Any]:
+        mcfg = req.get("model") or {}
+        mid = str(mcfg.get("model_id", ""))
+        base = _pick_url(mid)
+        use_chat = bool(req.get("messages"))
+        endpoint = f"{base}/chat/completions" if use_chat else f"{base}/completions"
+        payload: dict[str, Any] = {
+            "model": mid,
+            "temperature": float(req.get("temperature", 0.7)),
+            "top_p": float(req.get("top_p", 0.95)),
+            "max_tokens": int(req.get("max_tokens", 16384)),
+            "n": int(req.get("n", 1)),
+        }
+        if use_chat:
+            payload["messages"] = list(req["messages"])
+        else:
+            payload["prompt"] = str(req.get("prompt") or "")
+        if req.get("seed") is not None:
+            payload["seed"] = int(req["seed"])
+        if req.get("stop"):
+            payload["stop"] = list(req["stop"])
+        plugin_params = req.get("plugin_params") or {}
+        if isinstance(plugin_params, dict):
+            payload.update(plugin_params)
+
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {api_key or 'EMPTY'}",
+        }
+        req_timeout = float((req.get("metadata") or {}).get("timeout_sec") or timeout_sec)
+        http_req = urllib.request.Request(
+            endpoint,
+            data=json.dumps(payload).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        t0 = time.perf_counter()
+        with urllib.request.urlopen(http_req, timeout=max(1.0, req_timeout)) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+        completions: list[str] = []
+        traces: list[str | None] = []
+        reasons: list[str] = []
+        for choice in data.get("choices") or []:
+            reasons.append(str(choice.get("finish_reason") or "stop"))
+            if isinstance(choice.get("message"), dict):
+                msg = choice["message"]
+                raw_content = str(msg.get("content") or "")
+                native_reasoning = msg.get("reasoning_content") or msg.get("reasoning")
+                parsed_trace, cleaned = split_thinking(raw_content)
+                traces.append(str(native_reasoning).strip() if native_reasoning else parsed_trace)
+                completions.append(cleaned)
+            else:
+                parsed_trace, cleaned = split_thinking(str(choice.get("text") or ""))
+                traces.append(parsed_trace)
+                completions.append(cleaned)
+
+        usage = data.get("usage") or {}
+        prompt_toks = int(usage.get("prompt_tokens") or 0)
+        comp_toks = int(usage.get("completion_tokens") or 0)
+        tps = (comp_toks / (elapsed_ms / 1000.0)) if elapsed_ms > 0 else 0.0
+        return {
+            "request_id": req["request_id"],
+            "task_id": req.get("task_id", ""),
+            "model_id": str(data.get("model") or mid),
+            "completions": completions,
+            "reasoning_traces": traces,
+            "finish_reasons": reasons,
+            "prompt_tokens": prompt_toks,
+            "completion_tokens": comp_toks,
+            "latency_ms": round(elapsed_ms, 2),
+            "tokens_per_sec": round(tps, 2),
+            "peak_vram_gb": None,
+            "backend": "colab",
+            "gpu_tier": gpu_tier or "G4",
+            "estimated_cu_used": 0.0,
+            "error": None,
+            "metadata": {"proxy_endpoint": base},
+        }
+
+    max_workers = max(1, min(64, len(requests)))
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        return list(pool.map(_call_one, requests))
+
+
 def serve_persistent_http(args: argparse.Namespace) -> int:
-    """Lightweight persistent HTTP inference server keeping model resident across turns."""
-    gpu_info = {"cuda_available": False, "inferred_tier": args.gpu_tier or "LOCAL_CPU"} if args.dry_run else detect_gpu_info()
+    """Persistent continuous-batching HTTP server keeping model resident across turns."""
+    gpu_info = (
+        {"cuda_available": False, "inferred_tier": args.gpu_tier or "LOCAL_CPU"}
+        if args.dry_run
+        else detect_gpu_info()
+    )
     cache: dict[tuple[str, str | None], LoadedModelSession] = {}
-    lock = threading.Lock()
+    coalescer = MicroBatchCoalescer(
+        lambda batch_reqs: _handle_persistent_requests(batch_reqs, args, gpu_info, cache),
+        coalesce_window_ms=float(getattr(args, "coalesce_ms", 20.0)),
+        max_batch_size=int(getattr(args, "max_coalesce_batch", 64)),
+    )
     server_ref: list[ThreadingHTTPServer] = []
 
     class _Handler(BaseHTTPRequestHandler):
@@ -1339,11 +1679,12 @@ def serve_persistent_http(args: argparse.Namespace) -> int:
                 return
 
             if self.path == "/generate":
-                reqs = list(payload["requests"]) if isinstance(payload, dict) and "requests" in payload else (
-                    payload if isinstance(payload, list) else [payload]
+                reqs = (
+                    list(payload["requests"])
+                    if isinstance(payload, dict) and "requests" in payload
+                    else (payload if isinstance(payload, list) else [payload])
                 )
-                with lock:
-                    resps = _handle_persistent_requests(reqs, args, gpu_info, cache)
+                resps = coalescer.submit(reqs)
                 self._send_json(200, {"responses": resps})
                 return
 
@@ -1365,6 +1706,7 @@ def serve_persistent_http(args: argparse.Namespace) -> int:
     try:
         server.serve_forever()
     finally:
+        coalescer.close()
         server.server_close()
         for sess in cache.values():
             sess.close()
@@ -1392,6 +1734,15 @@ def main(argv: list[str] | None = None) -> int:
             "inferred_tier": args.gpu_tier or "LOCAL_CPU",
         }
         ordered_responses = run_dry(requests, args)
+    elif getattr(args, "proxy_vllm_urls", ""):
+        gpu_info = detect_gpu_info()
+        urls = [u.strip() for u in str(args.proxy_vllm_urls).split(",") if u.strip()]
+        ordered_responses = run_proxy_vllm_batch(
+            requests,
+            urls,
+            api_key=str(getattr(args, "proxy_api_key", "EMPTY") or "EMPTY"),
+            gpu_tier=args.gpu_tier or str(gpu_info.get("inferred_tier", "G4")),
+        )
     else:
         gpu_info = detect_gpu_info()
         print(f"[probe_model] GPU info: {json.dumps(gpu_info)}", file=sys.stderr)

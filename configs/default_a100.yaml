@@ -1,32 +1,34 @@
-# High-throughput NVIDIA A100 (40GB/80GB VRAM, Ampere sm_80, ~13.5 CU/hr) profile.
+# High-spec NVIDIA A100 (80GB High-Mem, Ampere sm_80, 13.10 CU/hr live-verified) profile.
 #
-# Reserved for:
-#   - Full-BF16 9B-14B models (Qwen3.5-9B, Gemma-4-12B-it, Qwen3-14B) with 16K context.
-#   - High-throughput parallel GRPO rollout groups (group_size >= 8) after T4/L4 probing
-#     selects the winning base checkpoint.
-#   - Set `hardware.gpu_tier: A100_80GB` (and `vram_gb: 80.0`) when 80GB is needed.
+# Real-World Time-Budgeted, Max-Context (64K-128K), Context-Compacting, Multi-Instance Packing Profile:
+#   - Uses `gpu_tier: A100` + `high_mem: true` (80GB VRAM) as automatic fallback for G4 96GB.
+#   - Supports Single-GPU Multi-Instance Packing (`instances_per_gpu: 2`): runs Blue (9B) + Red (8B)
+#     simultaneously on ONE 80GB A100 via disjoint ports (8000/8001) at ~0.44 VRAM util each, or set
+#     `instances_per_gpu: 1` for a single 30B MoE at full 64K-128K context!
 
 profile_name: default_a100
-workflow: self_play
+workflow: agentic_self_play
 backend: colab
 
 hardware:
-  name: colab_a100_40gb
+  name: colab_a100_80gb
   gpu_tier: A100
   backend_kind: colab
-  vram_gb: 40.0
+  vram_gb: 80.0
   supports_bf16: true
+  supports_fp8: false
   preferred_dtype: bfloat16
   default_quantization: none
   high_mem: true
-  estimated_cu_per_hour: 13.5
+  estimated_cu_per_hour: 13.10
   max_cu_budget: 50.0
-  max_batch_size: 16
-  max_context_tokens: 16384
-  recommended_param_range_b: [7.0, 15.0]
+  max_batch_size: 24
+  max_context_tokens: 65536
+  instances_per_gpu: 2
+  recommended_param_range_b: [7.0, 32.0]
   metadata:
     architecture: Ampere_sm80
-    notes: "High-throughput BF16 vLLM + Unsloth GRPO for 9B-14B models; avoid for small probes."
+    notes: "Live-verified 13.10 CU/hr on A100-80GB (--high-mem); 64K open context, dual-instance packing (instances_per_gpu=2) for 8B-14B Red+Blue on one card."
 
 blue_model:
   model_id: Qwen/Qwen3.5-9B
@@ -36,12 +38,15 @@ blue_model:
   architecture: hybrid
   dtype: bfloat16
   quantization: none
-  max_model_len: 16384
+  max_model_len: 65536
   supports_thinking: true
   thinking_mode: medium
-  thinking_budget_tokens: 1536
   prompt_strategy: qwen3
   trust_remote_code: false
+  extra_engine_args:
+    language_model_only: true
+    enable_prefix_caching: true
+    max_num_seqs: 32
 
 red_model:
   model_id: deepseek-ai/DeepSeek-R1-0528-Qwen3-8B
@@ -51,19 +56,21 @@ red_model:
   architecture: dense
   dtype: bfloat16
   quantization: none
-  max_model_len: 16384
+  max_model_len: 65536
   supports_thinking: true
   thinking_mode: high
-  thinking_budget_tokens: 2048
   prompt_strategy: deepseek_r1
   trust_remote_code: false
+  extra_engine_args:
+    enable_prefix_caching: true
+    max_num_seqs: 32
 
 verifier:
   base_url: http://127.0.0.1:8787
   timeout_sec: 120.0
   enable_sanitizers: true
   verify_timeout_sec: 5.0
-  toolchain: x86_64_clang
+  toolchain: x86_64_clang18_obfpass
   sandbox_backend: seccomp_rlimit
 
 colab:
@@ -75,6 +82,11 @@ colab:
   min_balance_cu: 25.0
   timeout_sec: 1800.0
   gpu_memory_utilization: 0.90
+  instances_per_gpu: 2
+  vllm_base_port: 8000
+  use_persistent_vllm_server: true
+  max_num_seqs: 32
+  enable_prefix_caching: true
   install_packages:
     - vllm
     - transformers
@@ -88,15 +100,15 @@ colab:
 openai_compat:
   base_url: http://127.0.0.1:8000/v1
   api_key_env: OPENAI_API_KEY
-  timeout_sec: 180.0
+  timeout_sec: 300.0
   max_retries: 3
   retry_backoff_sec: 1.0
-  max_concurrency: 8
+  max_concurrency: 24
 
 generation:
   temperature: 0.7
   top_p: 0.95
-  max_tokens: 3072
+  max_tokens: 24576
   seed: 42
 
 perturbation:
@@ -118,13 +130,70 @@ grpo:
   hall_of_fame_dir: artifacts/hall_of_fame_a100
   hall_of_fame_every_steps: 5
 
+agentic:
+  max_steps: 32
+  probe_budget: 64
+  tool_timeout_sec: 15.0
+  session_ttl_sec: 1800.0
+  submit_grace_sec: 30.0
+  grace_period_finalize_sec: 45.0
+  urgent_warning_sec: 60.0
+  urgent_warning_pct: 0.25
+  time_budget_policy:
+    easy_sec: 240.0
+    medium_sec: 420.0
+    hard_sec: 600.0
+    extreme_sec: 900.0
+    submit_grace_sec: 30.0
+  enable_context_compaction: true
+  compact_trigger_ratio: 0.75
+  compact_stage_b_ratio: 0.65
+  compact_keep_recent_turns: 2
+  max_concurrent_episodes: 24
+  context_safety_margin_tokens: 1024
+  min_turn_max_tokens: 512
+  blue_mode: pass_pipeline
+  prune_prior_thoughts: false
+  max_tool_output_chars: 16384
+  output_dir: artifacts/agentic_a100
+  default_pass_pipeline:
+    toolchain: x86_64_clang18_obfpass
+    pipeline_stage: optimizer_last
+    seed: 2026
+    max_text_ratio: 8.0
+    passes:
+      - name: mba_sub
+        enabled: true
+        params: {prob: 0.35, depth: 1, opaque_zero: 1}
+      - name: const_enc
+        enabled: true
+        params: {prob: 0.4, steps: 1}
+      - name: bcf
+        enabled: true
+        params: {prob: 0.2, junk: 3}
+      - name: cff
+        enabled: true
+        params: {prob: 1.0, min_blocks: 2, split_straight: 1}
+
 probe:
   roles: [blue, red]
-  num_tasks: 12
+  num_tasks: 7
   samples_per_task: 2
   fuzz_count: 64
   output_dir: artifacts/probe_a100
   candidates:
+    - model_id: Qwen/Qwen3-Coder-30B-A3B-Instruct
+      display_name: Qwen3-Coder-30B-A3B-Instruct
+      family: qwen3_coder_moe
+      params_b: 30.53
+      active_params_b: 3.3
+      architecture: moe
+      dtype: bfloat16
+      quantization: none
+      max_model_len: 65536
+      supports_thinking: false
+      prompt_strategy: qwen3_coder
+      extra_engine_args: {enable_prefix_caching: true, max_num_seqs: 64}
     - model_id: Qwen/Qwen3.5-9B
       display_name: Qwen3.5-9B
       family: qwen3
@@ -132,23 +201,23 @@ probe:
       architecture: hybrid
       dtype: bfloat16
       quantization: none
-      max_model_len: 16384
+      max_model_len: 65536
       supports_thinking: true
       thinking_mode: medium
-      thinking_budget_tokens: 1536
       prompt_strategy: qwen3
+      extra_engine_args: {language_model_only: true, enable_prefix_caching: true, max_num_seqs: 32}
     - model_id: google/gemma-4-12B-it
       display_name: Gemma-4-12B-it
-      family: gemma
+      family: gemma4
       params_b: 11.96
       architecture: dense
       dtype: bfloat16
       quantization: none
-      max_model_len: 16384
+      max_model_len: 65536
       supports_thinking: true
       thinking_mode: medium
-      thinking_budget_tokens: 1536
-      prompt_strategy: gemma
+      prompt_strategy: gemma4
+      extra_engine_args: {enable_prefix_caching: true, max_num_seqs: 32}
     - model_id: Qwen/Qwen3-14B
       display_name: Qwen3-14B
       family: qwen3
@@ -156,11 +225,11 @@ probe:
       architecture: dense
       dtype: bfloat16
       quantization: none
-      max_model_len: 16384
+      max_model_len: 65536
       supports_thinking: true
       thinking_mode: medium
-      thinking_budget_tokens: 1536
       prompt_strategy: qwen3
+      extra_engine_args: {enable_prefix_caching: true, max_num_seqs: 32}
     - model_id: deepseek-ai/DeepSeek-R1-0528-Qwen3-8B
       display_name: DeepSeek-R1-0528-Qwen3-8B
       family: deepseek_r1
@@ -168,21 +237,11 @@ probe:
       architecture: dense
       dtype: bfloat16
       quantization: none
-      max_model_len: 16384
+      max_model_len: 65536
       supports_thinking: true
       thinking_mode: high
-      thinking_budget_tokens: 2048
       prompt_strategy: deepseek_r1
-    - model_id: AutoDecompiler/AutoDecompiler-6.7B-e2e
-      display_name: AutoDecompiler-6.7B-e2e
-      family: llm4decompile
-      params_b: 6.74
-      architecture: dense
-      dtype: bfloat16
-      quantization: none
-      max_model_len: 4096
-      supports_thinking: false
-      prompt_strategy: llm4decompile
+      extra_engine_args: {enable_prefix_caching: true, max_num_seqs: 32}
 
 self_play:
   num_steps: 10

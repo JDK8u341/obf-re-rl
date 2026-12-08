@@ -53,7 +53,11 @@ SUPPORTED_RL_ALGORITHMS: tuple[str, ...] = (
     "dpo",
 )
 ImportanceSamplingLevel = Literal["token", "sequence"]
+DifficultyTier = Literal["easy", "medium", "hard", "extreme"]
 DEFAULT_RED_SESSION_TTL_SEC: float = 1800.0
+DEFAULT_RED_MAX_STEPS: int = 32
+DEFAULT_RED_PROBE_BUDGET: int = 64
+DEFAULT_RED_SUBMIT_GRACE_SEC: float = 30.0
 FailureCategory = Literal[
     "none",
     "anti_cheat",
@@ -78,6 +82,131 @@ class ProtocolModel(BaseModel):
         populate_by_name=True,
         validate_assignment=False,
     )
+
+
+class TimeBudgetPolicy(ProtocolModel):
+    """Difficulty-aware wall-clock time-budget policy for agentic Red RE sessions."""
+
+    easy_sec: float = Field(default=240.0, gt=0.0)
+    medium_sec: float = Field(default=420.0, gt=0.0)
+    hard_sec: float = Field(default=600.0, gt=0.0)
+    extreme_sec: float = Field(default=900.0, gt=0.0)
+    submit_grace_sec: float = Field(default=DEFAULT_RED_SUBMIT_GRACE_SEC, ge=0.0, le=300.0)
+    easy_max_disasm_lines: int = Field(default=150, ge=1)
+    medium_max_disasm_lines: int = Field(default=650, ge=1)
+    hard_max_disasm_lines: int = Field(default=1800, ge=1)
+    easy_max_text_bytes: int = Field(default=768, ge=1)
+    medium_max_text_bytes: int = Field(default=3072, ge=1)
+    hard_max_text_bytes: int = Field(default=10240, ge=1)
+    easy_max_cfg_blocks: int = Field(default=24, ge=1)
+    medium_max_cfg_blocks: int = Field(default=80, ge=1)
+    hard_max_cfg_blocks: int = Field(default=220, ge=1)
+    hard_min_size_ratio: float = Field(default=3.5, gt=0.0)
+    extreme_min_size_ratio: float = Field(default=6.0, gt=0.0)
+
+    def budget_for_tier(self, tier: DifficultyTier) -> float:
+        """Return wall-clock time budget in seconds for a difficulty tier."""
+        mapping: dict[DifficultyTier, float] = {
+            "easy": self.easy_sec,
+            "medium": self.medium_sec,
+            "hard": self.hard_sec,
+            "extreme": self.extreme_sec,
+        }
+        return mapping[tier]
+
+
+DEFAULT_TIME_BUDGET_POLICY = TimeBudgetPolicy()
+
+
+def estimate_task_time_budget(
+    metrics: StaticMetrics | None = None,
+    *,
+    text_bytes: int | None = None,
+    disasm_lines: int | None = None,
+    cfg_blocks: int | None = None,
+    size_ratio: float | None = None,
+    explicit_time_budget_sec: float | None = None,
+    explicit_difficulty: DifficultyTier | None = None,
+    policy: TimeBudgetPolicy | None = None,
+) -> tuple[DifficultyTier, float]:
+    """Classify binary complexity into a :data:`DifficultyTier` and wall-clock budget.
+
+    Tiers map obfuscated binary size/CFG/disassembly complexity to real-world
+    wall-clock deadlines:
+      - ``easy`` (<150 asm lines): 240s (4 min)
+      - ``medium`` (150-650 asm lines): 420s (7 min)
+      - ``hard`` (>650 asm lines / heavy 4-pass CFF+MBA): 600s (10 min)
+      - ``extreme`` (>1800 asm lines / massive obfuscated CFG): 900s (15 min)
+
+    Explicit overrides (``explicit_difficulty``, ``explicit_time_budget_sec``) are
+    always honored.
+    """
+    pol = policy or DEFAULT_TIME_BUDGET_POLICY
+    tiers: tuple[DifficultyTier, ...] = ("easy", "medium", "hard", "extreme")
+
+    if explicit_difficulty is not None:
+        tier: DifficultyTier = explicit_difficulty
+    else:
+        lines = (
+            max(0, int(disasm_lines))
+            if disasm_lines is not None
+            else (metrics.instruction_count if metrics is not None else 0)
+        )
+        t_bytes = (
+            max(0, int(text_bytes))
+            if text_bytes is not None
+            else (metrics.text_bytes if metrics is not None else 0)
+        )
+        blocks = (
+            max(0, int(cfg_blocks))
+            if cfg_blocks is not None
+            else (metrics.basic_block_count if metrics is not None else 0)
+        )
+        ratio = float(size_ratio) if size_ratio is not None else None
+
+        rank = 0
+        if (
+            lines > pol.hard_max_disasm_lines
+            or t_bytes > pol.hard_max_text_bytes
+            or blocks > pol.hard_max_cfg_blocks
+        ):
+            rank = 3
+        elif (
+            lines > pol.medium_max_disasm_lines
+            or t_bytes > pol.medium_max_text_bytes
+            or blocks > pol.medium_max_cfg_blocks
+        ):
+            rank = 2
+        elif (
+            lines >= pol.easy_max_disasm_lines
+            or t_bytes > pol.easy_max_text_bytes
+            or blocks > pol.easy_max_cfg_blocks
+        ):
+            rank = 1
+
+        if ratio is not None:
+            if ratio >= pol.extreme_min_size_ratio and (
+                lines >= pol.medium_max_disasm_lines
+                or (lines == 0 and t_bytes == 0 and blocks == 0)
+            ):
+                rank = max(rank, 3)
+            elif ratio >= pol.hard_min_size_ratio and (
+                lines >= pol.easy_max_disasm_lines
+                or blocks > pol.easy_max_cfg_blocks
+                or (lines == 0 and t_bytes == 0 and blocks == 0)
+            ):
+                rank = max(rank, 2)
+            elif ratio >= 1.8 and lines == 0 and t_bytes == 0 and blocks == 0:
+                rank = max(rank, 1)
+
+        tier = tiers[rank]
+
+    budget = (
+        float(explicit_time_budget_sec)
+        if explicit_time_budget_sec is not None
+        else pol.budget_for_tier(tier)
+    )
+    return tier, budget
 
 
 # ---------------------------------------------------------------------------
@@ -242,6 +371,10 @@ class DeobfuscationSubmission(ProtocolModel):
     tool_steps: int = Field(default=0, ge=0)
     tool_cost: float = Field(default=0.0, ge=0.0)
     tool_trace: list[dict[str, Any]] = Field(default_factory=list)
+    difficulty_tier: DifficultyTier | None = None
+    time_budget_sec: float | None = Field(default=None, gt=0.0)
+    elapsed_sec: float = Field(default=0.0, ge=0.0)
+    compaction_count: int = Field(default=0, ge=0)
     plugin_params: dict[str, Any] = Field(default_factory=dict)
     metadata: dict[str, Any] = Field(default_factory=dict)
 
@@ -281,6 +414,11 @@ class VerificationResult(ProtocolModel):
     tool_steps: int = Field(default=0, ge=0)
     tool_cost: float = Field(default=0.0, ge=0.0)
     tool_trace: list[dict[str, Any]] = Field(default_factory=list)
+    difficulty_tier: DifficultyTier | None = None
+    time_budget_sec: float | None = Field(default=None, gt=0.0)
+    elapsed_sec: float = Field(default=0.0, ge=0.0)
+    remaining_sec: float | None = Field(default=None, ge=0.0)
+    compaction_count: int = Field(default=0, ge=0)
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -324,6 +462,7 @@ class HardwareProfile(ProtocolModel):
     max_cu_budget: float = Field(default=50.0, ge=0.0)
     max_batch_size: int = Field(default=8, ge=1)
     max_context_tokens: int = Field(default=8192, ge=512)
+    instances_per_gpu: int = Field(default=1, ge=1, le=8)
     recommended_param_range_b: tuple[float, float] = (1.5, 4.0)
     plugin_params: dict[str, Any] = Field(default_factory=dict)
     metadata: dict[str, Any] = Field(default_factory=dict)
@@ -451,6 +590,10 @@ class RolloutSample(ProtocolModel):
     action_token_spans: list[tuple[int, int]] = Field(default_factory=list)
     tool_steps: int = Field(default=0, ge=0)
     tool_cost: float = Field(default=0.0, ge=0.0)
+    difficulty_tier: DifficultyTier | None = None
+    time_budget_sec: float | None = Field(default=None, gt=0.0)
+    elapsed_sec: float = Field(default=0.0, ge=0.0)
+    compaction_count: int = Field(default=0, ge=0)
     reward: float
     reward_breakdown: RewardBreakdown | None = None
     advantage: float | None = None
@@ -568,6 +711,13 @@ class EpisodeRecord(ProtocolModel):
     tool_steps: int = Field(default=0, ge=0)
     tool_cost: float = Field(default=0.0, ge=0.0)
     tool_trace: list[dict[str, Any]] = Field(default_factory=list)
+    difficulty_tier: DifficultyTier | None = None
+    time_budget_sec: float | None = Field(default=None, gt=0.0)
+    elapsed_sec: float = Field(default=0.0, ge=0.0)
+    remaining_sec: float | None = Field(default=None, ge=0.0)
+    compaction_count: int = Field(default=0, ge=0)
+    compaction_events: list[dict[str, Any]] = Field(default_factory=list)
+    auto_submitted: bool = False
     inference_telemetry: dict[str, Any] = Field(default_factory=dict)
     metadata: dict[str, Any] = Field(default_factory=dict)
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
@@ -715,10 +865,14 @@ class StartRedSessionRequest(ProtocolModel):
     pass_pipeline: PassPipelineSpec | None = None
     episode_id: str = ""
     model_id: str = ""
-    max_steps: int = Field(default=8, ge=1, le=32)
-    probe_budget: int = Field(default=8, ge=0, le=64)
+    max_steps: int = Field(default=DEFAULT_RED_MAX_STEPS, ge=1, le=256)
+    probe_budget: int = Field(default=DEFAULT_RED_PROBE_BUDGET, ge=0, le=256)
+    time_budget_sec: float | None = Field(default=None, gt=0.0, le=7200.0)
+    difficulty_tier: DifficultyTier | None = None
+    time_budget_policy: TimeBudgetPolicy | None = None
+    submit_grace_sec: float = Field(default=DEFAULT_RED_SUBMIT_GRACE_SEC, ge=0.0, le=300.0)
     tool_timeout_sec: float = Field(default=5.0, gt=0.0, le=60.0)
-    session_ttl_sec: float = Field(default=DEFAULT_RED_SESSION_TTL_SEC, gt=0.0, le=3600.0)
+    session_ttl_sec: float = Field(default=DEFAULT_RED_SESSION_TTL_SEC, gt=0.0, le=7200.0)
     allowed_tools: list[str] | None = None
     toolchain: str | None = None
     sandbox_backend: str | None = None
@@ -734,13 +888,27 @@ class StartRedSessionResponse(ProtocolModel):
     task_id: str
     abi_header: str
     available_tools: list[str] = Field(default_factory=list)
-    max_steps: int = Field(default=8, ge=1)
-    probe_budget: int = Field(default=8, ge=0)
+    max_steps: int = Field(default=DEFAULT_RED_MAX_STEPS, ge=1)
+    probe_budget: int = Field(default=DEFAULT_RED_PROBE_BUDGET, ge=0)
+    difficulty_tier: DifficultyTier = "medium"
+    time_budget_sec: float = Field(default=420.0, gt=0.0)
+    submit_grace_sec: float = Field(default=DEFAULT_RED_SUBMIT_GRACE_SEC, ge=0.0)
+    elapsed_sec: float = Field(default=0.0, ge=0.0)
+    remaining_sec: float = Field(default=420.0, ge=0.0)
+    started_at_unix: float = Field(default=0.0, ge=0.0)
+    deadline_at_unix: float = Field(default=0.0, ge=0.0)
+    workspace_files: list[str] = Field(default_factory=lambda: ["abi.h", "libobf.so"])
     initial_summary: str = ""
     obfuscated_metrics: StaticMetrics | None = None
     obfuscated_disassembly_preview: str | None = None
     obfuscated_disassembly_sha256: str = ""
     metadata: dict[str, Any] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _sync_initial_remaining(self) -> StartRedSessionResponse:
+        if "remaining_sec" not in self.model_fields_set:
+            self.remaining_sec = max(0.0, self.time_budget_sec - self.elapsed_sec)
+        return self
 
 
 class RedToolCallRequest(ProtocolModel):
@@ -765,6 +933,15 @@ class RedToolCallResponse(ProtocolModel):
     step_index: int = Field(default=0, ge=0)
     remaining_steps: int = Field(default=0, ge=0)
     remaining_probes: int = Field(default=0, ge=0)
+    difficulty_tier: DifficultyTier = "medium"
+    time_budget_sec: float = Field(default=0.0, ge=0.0)
+    elapsed_sec: float = Field(default=0.0, ge=0.0)
+    remaining_sec: float = Field(default=0.0, ge=0.0)
+    submit_grace_sec: float = Field(default=DEFAULT_RED_SUBMIT_GRACE_SEC, ge=0.0)
+    in_grace_window: bool = False
+    time_expired: bool = False
+    workspace_files: list[str] = Field(default_factory=list)
+    best_draft_status: str = ""
     tool_cost: float = Field(default=0.0, ge=0.0)
     truncated: bool = False
     metadata: dict[str, Any] = Field(default_factory=dict)
@@ -779,5 +956,7 @@ class SubmitRedSessionRequest(ProtocolModel):
     model_id: str = ""
     raw_response: str | None = None
     reasoning_trace: str | None = None
+    compaction_count: int = Field(default=0, ge=0)
+    auto_submitted: bool = False
     plugin_params: dict[str, Any] = Field(default_factory=dict)
     metadata: dict[str, Any] = Field(default_factory=dict)

@@ -43,10 +43,12 @@ from . import sandbox as sb
 
 MAX_TOOL_OUTPUT_CHARS = 16 * 1024
 MAX_PYTHON_SCRIPT_BYTES = 32 * 1024
+MAX_SCRATCH_FILE_BYTES = 256 * 1024
 MAX_VECTORS_PER_PROBE = 8
 MAX_PREVIEW_LINES = 200
 DEFAULT_SESSION_TTL_SEC: float = P.DEFAULT_RED_SESSION_TTL_SEC  # 1800.0s for multi-turn agentic batches on slower L4/dense models
 PY_SANDBOX_MEM_MB = 1536  # Unicorn JIT reserves ~1 GiB virtual space; blocks >=1 GiB heap/bytearray bombs
+WRITABLE_SCRATCH_FILES: frozenset[str] = frozenset({"notes.md", "draft.c"})
 
 TOOL_COST_WEIGHTS: dict[str, float] = {
     "inspect_binary": 0.15,
@@ -208,39 +210,134 @@ _timeout_sec = float(_payload["timeout_sec"])
 _mem_mb = int(_payload["mem_mb"])
 _seccomp_so = _payload.get("seccomp_so")
 _no_seccomp = bool(_payload.get("no_seccomp", False))
+_max_scratch = int(_payload.get("max_scratch_bytes", 262144))
+_ws_fd = int(os.environ.get("_OBF_WS_FD", "-1"))
 
 if _has_z3:
     z3.set_param("timeout", max(500, int(_timeout_sec * 1000)))
 
-# Pre-read strictly the two allowed read-only session files into memory
+_RO_FILES = frozenset({"libobf.so", "abi.h"})
+_WRITABLE_SCRATCH = frozenset({"notes.md", "draft.c"})
+
+# Pre-read strictly the allowed session files into memory before installing seccomp
 _vfiles = {}
-for _fname in ("libobf.so", "abi.h"):
+for _fname in ("libobf.so", "abi.h", "notes.md", "draft.c"):
     _fpath = os.path.join(_sess_dir, _fname)
     if os.path.isfile(_fpath):
         with builtins.open(_fpath, "rb") as _fh:
             _vfiles[_fname] = _fh.read()
 
-_allowed_abs = {os.path.join(_sess_dir, k): k for k in _vfiles}
+_dirty_scratch = {}
 
 
-def _resolve_vfile(path):
+def _canonical_vname(path):
     p = os.fspath(path)
     if isinstance(p, bytes):
         p = p.decode("utf-8", "replace")
-    if p in _vfiles:
+    if p in _RO_FILES or p in _WRITABLE_SCRATCH:
         return p
-    if p.startswith("./") and p[2:] in _vfiles:
+    if p.startswith("./") and p[2:] in (_RO_FILES | _WRITABLE_SCRATCH):
         return p[2:]
     norm = os.path.normpath(os.path.join(_sess_dir, p)) if not os.path.isabs(p) else os.path.normpath(p)
-    return _allowed_abs.get(norm)
+    for _k in (_RO_FILES | _WRITABLE_SCRATCH):
+        if norm == os.path.join(_sess_dir, _k):
+            return _k
+    return None
+
+
+def _commit_scratch(key, data):
+    if len(data) > _max_scratch:
+        raise OSError(f"sandbox: scratch file {key!r} exceeds {_max_scratch} byte limit")
+    _vfiles[key] = data
+    _dirty_scratch[key] = data
+
+
+class _ScratchTextIO(io.StringIO):
+    def __init__(self, key, initial="", encoding="utf-8", errors="replace", append=False):
+        super().__init__(initial)
+        self._key = key
+        self._encoding = encoding or "utf-8"
+        self._errors = errors or "replace"
+        if append:
+            self.seek(0, io.SEEK_END)
+
+    def _sync(self):
+        if not self.closed:
+            _commit_scratch(self._key, self.getvalue().encode(self._encoding, self._errors))
+
+    def write(self, s):
+        n = super().write(s)
+        self._sync()
+        return n
+
+    def writelines(self, lines):
+        super().writelines(lines)
+        self._sync()
+
+    def flush(self):
+        super().flush()
+        self._sync()
+
+    def close(self):
+        self._sync()
+        super().close()
+
+
+class _ScratchBytesIO(io.BytesIO):
+    def __init__(self, key, initial=b"", append=False):
+        super().__init__(initial)
+        self._key = key
+        if append:
+            self.seek(0, io.SEEK_END)
+
+    def _sync(self):
+        if not self.closed:
+            _commit_scratch(self._key, self.getvalue())
+
+    def write(self, b):
+        n = super().write(b)
+        self._sync()
+        return n
+
+    def writelines(self, lines):
+        super().writelines(lines)
+        self._sync()
+
+    def flush(self):
+        super().flush()
+        self._sync()
+
+    def close(self):
+        self._sync()
+        super().close()
 
 
 def _safe_open(file, mode="r", buffering=-1, encoding=None, errors=None, newline=None, closefd=True, opener=None):
-    if any(ch in mode for ch in ("w", "a", "x", "+")):
-        raise PermissionError("sandbox: write mode is disabled")
-    key = _resolve_vfile(file)
+    key = _canonical_vname(file)
+    is_write = any(ch in mode for ch in ("w", "a", "x", "+"))
+    if is_write:
+        if key not in _WRITABLE_SCRATCH:
+            raise PermissionError(
+                f"sandbox: write mode is disabled for {file!r} (only notes.md and draft.c are writable scratch files)"
+            )
+        if "x" in mode and key in _vfiles:
+            raise FileExistsError(f"sandbox: {key!r} already exists")
+        is_append = "a" in mode
+        existing = _vfiles.get(key, b"") if (is_append or ("+" in mode and "w" not in mode)) else b""
+        if "b" in mode:
+            return _ScratchBytesIO(key, existing, append=is_append)
+        return _ScratchTextIO(
+            key,
+            existing.decode(encoding or "utf-8", errors or "replace"),
+            encoding=encoding,
+            errors=errors,
+            append=is_append,
+        )
+
     if key is None:
-        raise PermissionError(f"sandbox: access denied for {file!r} (only libobf.so and abi.h are readable)")
+        raise PermissionError(f"sandbox: access denied for {file!r} (only session workspace files are readable)")
+    if key not in _vfiles:
+        raise FileNotFoundError(f"sandbox: workspace file {key!r} has not been created yet")
     data = _vfiles[key]
     if "b" in mode:
         return io.BytesIO(data)
@@ -262,9 +359,11 @@ def _safe_path_open(self, mode="r", buffering=-1, encoding=None, errors=None, ne
 
 
 def _safe_path_read_bytes(self):
-    key = _resolve_vfile(str(self))
+    key = _canonical_vname(str(self))
     if key is None:
         raise PermissionError(f"sandbox: access denied for {str(self)!r}")
+    if key not in _vfiles:
+        raise FileNotFoundError(f"sandbox: workspace file {key!r} does not exist")
     return _vfiles[key]
 
 
@@ -272,8 +371,23 @@ def _safe_path_read_text(self, encoding=None, errors=None):
     return _safe_path_read_bytes(self).decode(encoding or "utf-8", errors or "replace")
 
 
+def _safe_path_write_bytes(self, data):
+    key = _canonical_vname(str(self))
+    if key not in _WRITABLE_SCRATCH:
+        raise PermissionError(f"sandbox: write denied for {str(self)!r}")
+    raw = bytes(data)
+    _commit_scratch(key, raw)
+    return len(raw)
+
+
+def _safe_path_write_text(self, data, encoding=None, errors=None, newline=None):
+    raw = str(data).encode(encoding or "utf-8", errors or "replace")
+    return _safe_path_write_bytes(self, raw)
+
+
 def _safe_path_exists(self):
-    return _resolve_vfile(str(self)) is not None
+    key = _canonical_vname(str(self))
+    return key is not None and key in _vfiles
 
 
 def _blocked_thread(*a, **kw):
@@ -286,6 +400,8 @@ os.listdir = _safe_listdir
 pathlib.Path.open = _safe_path_open
 pathlib.Path.read_bytes = _safe_path_read_bytes
 pathlib.Path.read_text = _safe_path_read_text
+pathlib.Path.write_bytes = _safe_path_write_bytes
+pathlib.Path.write_text = _safe_path_write_text
 pathlib.Path.exists = _safe_path_exists
 pathlib.Path.is_file = _safe_path_exists
 _thread.start_new_thread = _blocked_thread
@@ -323,6 +439,8 @@ _ns = {
     "LIBOBF_BYTES": _vfiles.get("libobf.so", b""),
     "LIBOBF_PATH": "libobf.so",
     "ABI_H": _vfiles.get("abi.h", b"").decode("utf-8", "replace"),
+    "NOTES_MD": _vfiles.get("notes.md", b"").decode("utf-8", "replace"),
+    "DRAFT_C": _vfiles.get("draft.c", b"").decode("utf-8", "replace"),
 }
 if _has_capstone:
     _ns["capstone"] = capstone
@@ -331,13 +449,34 @@ if _has_unicorn:
 if _has_z3:
     _ns["z3"] = z3
 
+_exit_code = 0
 try:
     exec(compile(_script, "<red_analysis>", "exec"), _ns, _ns)
-except BaseException as _exc:
-    if isinstance(_exc, SystemExit):
-        raise
+except SystemExit as _se:
+    _exit_code = _se.code if isinstance(_se.code, int) else (0 if _se.code is None else 1)
+except BaseException:
     traceback.print_exc(limit=6)
-    sys.exit(1)
+    _exit_code = 1
+finally:
+    if _ws_fd >= 0:
+        try:
+            if _exit_code == 0 and _dirty_scratch:
+                _blob = json.dumps(
+                    {k: v.decode("utf-8", "replace") for k, v in _dirty_scratch.items()}
+                ).encode("utf-8")
+                _mv = memoryview(_blob)
+                _off = 0
+                while _off < len(_mv):
+                    _off += os.write(_ws_fd, _mv[_off:])
+        except Exception:
+            pass
+        finally:
+            try:
+                os.close(_ws_fd)
+            except Exception:
+                pass
+if _exit_code != 0:
+    sys.exit(_exit_code)
 """
 
 
@@ -592,7 +731,7 @@ class RedSession:
 
     session_id: str
     task: P.TargetFunctionSpec
-    session_dir: Path  # Contains STRICTLY ONLY stripped libobf.so and abi.h
+    session_dir: Path  # Contains read-only libobf.so + abi.h and optional scratch notes.md / draft.c
     libobf_path: Path
     abi_path: Path
     obf_metrics: P.StaticMetrics
@@ -609,13 +748,72 @@ class RedSession:
     tool_timeout_sec: float
     expires_at: float
     allowed_tools: list[str]
+    difficulty_tier: P.DifficultyTier = "medium"
+    time_budget_sec: float = 420.0
+    submit_grace_sec: float = P.DEFAULT_RED_SUBMIT_GRACE_SEC
+    started_at: float = 0.0
+    deadline_at: float = 0.0
+    submit_deadline_at: float = 0.0
+    started_at_unix: float = 0.0
+    deadline_at_unix: float = 0.0
     episode_id: str = ""
     model_id: str = ""
     step_index: int = 0
-    remaining_probes: int = 8
+    remaining_probes: int = P.DEFAULT_RED_PROBE_BUDGET
     total_tool_cost: float = 0.0
     tool_trace: list[dict[str, Any]] = field(default_factory=list)
+    latest_draft_c: str | None = None
+    best_draft_c: str | None = None
+    best_draft_match_ratio: float = -1.0
+    best_draft_compression: float = 0.0
+    best_draft_status: str = "none"
     closed: bool = False
+
+    def elapsed_sec(self, now: float | None = None) -> float:
+        cur = time.monotonic() if now is None else now
+        return max(0.0, cur - self.started_at)
+
+    def remaining_sec(self, now: float | None = None) -> float:
+        cur = time.monotonic() if now is None else now
+        return max(0.0, self.deadline_at - cur)
+
+    def is_time_expired(self, now: float | None = None) -> bool:
+        cur = time.monotonic() if now is None else now
+        return cur >= self.deadline_at
+
+    def is_in_submit_grace(self, now: float | None = None) -> bool:
+        cur = time.monotonic() if now is None else now
+        return self.deadline_at <= cur <= self.submit_deadline_at
+
+    def is_submit_expired(self, now: float | None = None) -> bool:
+        cur = time.monotonic() if now is None else now
+        return cur > self.submit_deadline_at
+
+    def workspace_files(self) -> list[str]:
+        present: list[str] = []
+        for fname in ("abi.h", "draft.c", "libobf.so", "notes.md"):
+            if (self.session_dir / fname).is_file():
+                present.append(fname)
+        return present
+
+    def write_scratch_file(self, filename: str, content: str) -> None:
+        if filename not in WRITABLE_SCRATCH_FILES:
+            raise PermissionError(f"scratch file {filename!r} is not allowed")
+        encoded = content.encode("utf-8", "replace")
+        if len(encoded) > MAX_SCRATCH_FILE_BYTES:
+            encoded = encoded[:MAX_SCRATCH_FILE_BYTES]
+        target = self.session_dir / filename
+        target.write_bytes(encoded)
+        if filename == "draft.c":
+            self.latest_draft_c = encoded.decode("utf-8", "replace")
+
+    def read_scratch_file(self, filename: str) -> str | None:
+        if filename not in WRITABLE_SCRATCH_FILES:
+            return None
+        target = self.session_dir / filename
+        if not target.is_file():
+            return None
+        return target.read_text(encoding="utf-8", errors="replace")
 
     def cleanup(self) -> None:
         self.closed = True
@@ -667,14 +865,27 @@ def tool_inspect_binary(session: RedSession, arguments: dict[str, Any], timeout_
 
     if mode == "summary":
         summary = {
+            "difficulty_tier": session.difficulty_tier,
+            "time_budget_sec": round(session.time_budget_sec, 3),
+            "remaining_sec": round(session.remaining_sec(), 3),
             "text_bytes": session.obf_metrics.text_bytes,
             "rodata_bytes": session.obf_metrics.rodata_bytes,
             "instruction_count": session.obf_metrics.instruction_count,
             "basic_block_count": session.obf_metrics.basic_block_count,
             "disassembly_sha256": session.disasm_sha256,
-            "files": ["abi.h", "libobf.so"],
+            "files": session.workspace_files(),
+            "best_draft_status": session.best_draft_status,
         }
         return ToolExecResult(True, json.dumps(summary, indent=2), metadata={"mode": "summary"})
+
+    if mode in ("notes", "draft"):
+        fname = "notes.md" if mode == "notes" else "draft.c"
+        content = session.read_scratch_file(fname)
+        if content is None:
+            return ToolExecResult(True, f"({fname} does not exist yet)", metadata={"mode": mode, "exists": False})
+        lines = content.splitlines()
+        sliced = lines[offset : offset + max_lines]
+        return ToolExecResult(True, "\n".join(sliced), metadata={"mode": mode, "exists": True, "total_lines": len(lines)})
 
     r2_bin = shutil.which("radare2") or shutil.which("r2")
     if mode in ("cfg", "decompile"):
@@ -722,7 +933,7 @@ def tool_inspect_binary(session: RedSession, arguments: dict[str, Any], timeout_
 
     return ToolExecResult(
         False, "",
-        f"unsupported inspect_binary mode {mode!r}; expected one of disasm, cfg, sections, rodata, symbols, decompile, summary",
+        f"unsupported inspect_binary mode {mode!r}; expected one of disasm, cfg, sections, rodata, symbols, decompile, summary, notes, draft",
     )
 
 
@@ -750,7 +961,12 @@ def tool_run_python_analysis(session: RedSession, arguments: dict[str, Any], tim
         "mem_mb": mem_mb,
         "seccomp_so": str(seccomp_so) if seccomp_so else None,
         "no_seccomp": no_seccomp,
+        "max_scratch_bytes": MAX_SCRATCH_FILE_BYTES,
     })
+
+    # Dedicated pipe so child can flush bounded edits to notes.md / draft.c under seccomp-bpf
+    r_fd, w_fd = os.pipe()
+    os.set_inheritable(w_fd, True)
 
     # Clean minimal environment: no secrets, no host paths beyond Python runtime
     env = {
@@ -759,6 +975,7 @@ def tool_run_python_analysis(session: RedSession, arguments: dict[str, Any], tim
         "PYTHONUNBUFFERED": "1",
         "PYTHONDONTWRITEBYTECODE": "1",
         "HOME": "/nonexistent",
+        "_OBF_WS_FD": str(w_fd),
     }
 
     try:
@@ -772,10 +989,38 @@ def tool_run_python_analysis(session: RedSession, arguments: dict[str, Any], tim
             text=True,
             errors="replace",
             close_fds=True,
+            pass_fds=(w_fd,),
             start_new_session=True,
         )
     except OSError as e:
+        os.close(r_fd)
+        os.close(w_fd)
         return ToolExecResult(False, "", f"failed to launch python sandbox: {e}")
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(w_fd)
+
+    scratch_chunks: list[bytes] = []
+    max_pipe_bytes = MAX_SCRATCH_FILE_BYTES * 2 + 4096
+
+    def _drain_scratch_pipe() -> None:
+        total = 0
+        try:
+            while True:
+                chunk = os.read(r_fd, 16384)
+                if not chunk:
+                    break
+                if total < max_pipe_bytes:
+                    scratch_chunks.append(chunk[: max_pipe_bytes - total])
+                    total += len(chunk)
+        except OSError:
+            pass
+        finally:
+            with contextlib.suppress(OSError):
+                os.close(r_fd)
+
+    reader = threading.Thread(target=_drain_scratch_pipe, daemon=True)
+    reader.start()
 
     timed_out = False
     try:
@@ -788,6 +1033,7 @@ def tool_run_python_analysis(session: RedSession, arguments: dict[str, Any], tim
     finally:
         with contextlib.suppress(ProcessLookupError, PermissionError):
             os.killpg(proc.pid, signal.SIGKILL)
+        reader.join(timeout=1.0)
 
     rc = proc.returncode
     if timed_out or (rc is not None and rc < 0 and -rc in (signal.SIGKILL, signal.SIGXCPU)):
@@ -798,8 +1044,31 @@ def tool_run_python_analysis(session: RedSession, arguments: dict[str, Any], tim
     if rc != 0:
         err_msg = (err.strip() or f"python sandbox exited with code {rc}")[-2000:]
         return ToolExecResult(False, out, err_msg, metadata={"returncode": rc})
+
+    updated_files: list[str] = []
+    raw_scratch = b"".join(scratch_chunks)
+    if raw_scratch:
+        try:
+            updates = json.loads(raw_scratch.decode("utf-8", "replace"))
+            if isinstance(updates, dict):
+                for fname, content in updates.items():
+                    if fname in WRITABLE_SCRATCH_FILES and isinstance(content, str):
+                        session.write_scratch_file(fname, content)
+                        updated_files.append(fname)
+        except (ValueError, OSError):
+            pass
+
     combined = out if not err.strip() else (out + ("\n[stderr]\n" + err if out else err))
-    return ToolExecResult(True, combined, metadata={"returncode": 0, "seccomp": not no_seccomp})
+    return ToolExecResult(
+        True,
+        combined,
+        metadata={
+            "returncode": 0,
+            "seccomp": not no_seccomp,
+            "updated_files": updated_files,
+            "workspace_files": session.workspace_files(),
+        },
+    )
 
 
 @RED_TOOL_REGISTRY.register("probe_emulate", overwrite=True)
@@ -850,8 +1119,13 @@ def tool_compile_and_check_c(session: RedSession, arguments: dict[str, Any], tim
     c_code = arguments.get("c_code")
     if c_code is None:
         c_code = arguments.get("code")
+    if (c_code is None or (isinstance(c_code, str) and not c_code.strip())) and session.read_scratch_file("draft.c"):
+        c_code = session.read_scratch_file("draft.c")
     if not isinstance(c_code, str) or not c_code.strip():
-        return ToolExecResult(False, "", "compile_and_check_c requires non-empty 'c_code'.")
+        return ToolExecResult(False, "", "compile_and_check_c requires non-empty 'c_code' (or existing draft.c).")
+
+    # Persist latest candidate to session workstation draft.c
+    session.write_scratch_file("draft.c", c_code)
 
     tc = cc.get_toolchain("x86_64_clang")
     ac = scoring.static_anticheat(
@@ -863,20 +1137,42 @@ def tool_compile_and_check_c(session: RedSession, arguments: dict[str, Any], tim
         obf_text_bytes=session.obf_text_bytes,
     )
     if not ac.passed:
+        if session.best_draft_c is None:
+            session.best_draft_status = "anti_cheat_failed"
         return ToolExecResult(
-            False, "",
+            False,
+            json.dumps(
+                {
+                    "compiled": False,
+                    "anti_cheat_passed": False,
+                    "violations": ac.violations[:4],
+                },
+                indent=2,
+            ),
             "anti_cheat violation: " + "; ".join(ac.violations[:4]),
             metadata={"compiled": False, "anti_cheat_passed": False},
         )
 
     comp = tc.compile_shared(c_code, session.task.abi_header, timeout=max(timeout_sec, 15.0))
     if not comp.ok or comp.so_path is None:
+        diag = comp.stderr.strip()[-2000:]
+        if session.best_draft_c is None:
+            session.best_draft_status = "compiles=no"
         return ToolExecResult(
-            False, "",
-            f"compile failed ({comp.category}): {comp.stderr[-1200:]}",
+            False,
+            json.dumps(
+                {
+                    "compiled": False,
+                    "category": comp.category,
+                    "compiler_stderr": diag,
+                },
+                indent=2,
+            ),
+            f"compile failed ({comp.category}): {diag[-1200:]}",
             metadata={"compiled": False, "category": comp.category},
         )
 
+    compiler_warnings = comp.stderr.strip()[-1500:]
     try:
         art_ac = scoring.run_anticheat(
             scoring.AntiCheatContext(
@@ -892,7 +1188,15 @@ def tool_compile_and_check_c(session: RedSession, arguments: dict[str, Any], tim
         )
         if not art_ac.passed:
             return ToolExecResult(
-                False, "",
+                False,
+                json.dumps(
+                    {
+                        "compiled": True,
+                        "anti_cheat_passed": False,
+                        "violations": art_ac.violations[:3],
+                    },
+                    indent=2,
+                ),
                 "anti_cheat artifact violation: " + "; ".join(art_ac.violations[:3]),
                 metadata={"compiled": True, "anti_cheat_passed": False},
             )
@@ -920,10 +1224,13 @@ def tool_compile_and_check_c(session: RedSession, arguments: dict[str, Any], tim
         comp_ratio = session.obf_metrics.text_bytes / max(1, cand_metrics.text_bytes)
 
         if not cand_run.ok:
+            if session.best_draft_c is None:
+                session.best_draft_status = f"compiles=yes, runtime={cand_run.status}"
             return ToolExecResult(
                 False,
                 json.dumps({
                     "compiled": True,
+                    "compiler_warnings": compiler_warnings,
                     "candidate_text_bytes": cand_metrics.text_bytes,
                     "obf_text_bytes": session.obf_metrics.text_bytes,
                     "compression_ratio": round(comp_ratio, 3),
@@ -935,12 +1242,18 @@ def tool_compile_and_check_c(session: RedSession, arguments: dict[str, Any], tim
 
         matched = 0
         cases_out = []
+        mismatch_summaries: list[str] = []
         for i, inp in enumerate(inputs):
             exp = obf_run.outputs[i] if i < len(obf_run.outputs) else b""
             got = cand_run.outputs[i] if i < len(cand_run.outputs) else b""
             same = (exp == got)
             if same:
                 matched += 1
+            else:
+                mismatch_summaries.append(
+                    f"Mismatch on input #{i} (in=0x{inp.hex()[:32]}): "
+                    f"libobf returned 0x{exp.hex()[:48]}, your draft returned 0x{got.hex()[:48]}"
+                )
             cases_out.append({
                 "index": i,
                 "matched": same,
@@ -949,23 +1262,56 @@ def tool_compile_and_check_c(session: RedSession, arguments: dict[str, Any], tim
                 "draft_output_hex": got.hex()[:64],
             })
 
+        total_checked = len(inputs)
+        match_ratio = matched / max(1, total_checked)
+        if (
+            match_ratio > session.best_draft_match_ratio
+            or (
+                match_ratio == session.best_draft_match_ratio
+                and comp_ratio >= session.best_draft_compression
+            )
+        ):
+            session.best_draft_c = c_code
+            session.best_draft_match_ratio = match_ratio
+            session.best_draft_compression = comp_ratio
+            session.best_draft_status = (
+                f"compiles=yes, local_diff={matched}/{total_checked} match, "
+                f"text={cand_metrics.text_bytes}B ({comp_ratio:.2f}x)"
+            )
+
+        diff_summary = (
+            f"{matched}/{total_checked} match"
+            if not mismatch_summaries
+            else f"{matched}/{total_checked} match — {mismatch_summaries[0]}"
+        )
         report = {
             "compiled": True,
             "anti_cheat_passed": True,
+            "compiler_warnings": compiler_warnings,
             "matched": matched,
-            "total_checked": len(inputs),
-            "all_matched": matched == len(inputs),
+            "total_checked": total_checked,
+            "all_matched": matched == total_checked,
+            "diff_summary": diff_summary,
+            "mismatch_summaries": mismatch_summaries[:4],
             "candidate_text_bytes": cand_metrics.text_bytes,
             "candidate_rodata_bytes": cand_metrics.rodata_bytes,
             "candidate_basic_blocks": cand_metrics.basic_block_count,
             "obf_text_bytes": session.obf_metrics.text_bytes,
             "compression_ratio": round(comp_ratio, 3),
+            "saved_to": "draft.c",
             "cases": cases_out,
         }
         return ToolExecResult(
             True,
             json.dumps(report, indent=2),
-            metadata={"compiled": True, "matched": matched, "total": len(inputs)},
+            metadata={
+                "compiled": True,
+                "matched": matched,
+                "total": total_checked,
+                "all_matched": matched == total_checked,
+                "compression_ratio": round(comp_ratio, 3),
+                "diff_summary": diff_summary,
+            },
         )
     finally:
         comp.cleanup()
@@ -984,7 +1330,7 @@ def tool_submit_final_c_placeholder(session: RedSession, arguments: dict[str, An
 
 @SANDBOX_REGISTRY.register("red_re_tool_sandbox", overwrite=True)
 class RedReToolSandbox(sb.SandboxBackend):
-    """Manages ephemeral offline Red multi-turn tool sessions with strict TTL cleanup.
+    """Manages ephemeral offline Red multi-turn tool sessions with wall-clock deadline & TTL cleanup.
 
     Also implements :class:`SandboxBackend` (delegating ``run()`` to
     ``seccomp_rlimit``) so configs setting ``sandbox_backend: red_re_tool_sandbox``
@@ -1043,6 +1389,21 @@ class RedReToolSandbox(sb.SandboxBackend):
         with self._lock:
             return len(self._sessions)
 
+    @staticmethod
+    def _timing_kwargs(sess: RedSession, now: float | None = None) -> dict[str, Any]:
+        cur = time.monotonic() if now is None else now
+        return {
+            "difficulty_tier": sess.difficulty_tier,
+            "time_budget_sec": round(sess.time_budget_sec, 3),
+            "elapsed_sec": round(sess.elapsed_sec(cur), 4),
+            "remaining_sec": round(sess.remaining_sec(cur), 3),
+            "submit_grace_sec": round(sess.submit_grace_sec, 3),
+            "in_grace_window": sess.is_in_submit_grace(cur),
+            "time_expired": sess.is_time_expired(cur),
+            "workspace_files": sess.workspace_files(),
+            "best_draft_status": sess.best_draft_status,
+        }
+
     def _compile_obf_binary(self, req: P.StartRedSessionRequest) -> tuple[cc.CompileResult, str, cc.Toolchain]:
         """Compile the target binary to present to Red as stripped ``libobf.so``."""
         sub = req.blue_submission
@@ -1095,6 +1456,7 @@ class RedReToolSandbox(sb.SandboxBackend):
             obf_text_bytes = tc.section_bytes(libobf_path, ".text")
             orig_so = dh.orig_shared_object(req.task, tc)
             orig_rodata = tc.rodata_size(orig_so)
+            orig_text_len = max(1, len(tc.section_bytes(orig_so, ".text")))
         except Exception:
             shutil.rmtree(sess_dir, ignore_errors=True)
             raise
@@ -1112,9 +1474,41 @@ class RedReToolSandbox(sb.SandboxBackend):
             if req.sandbox_backend in (None, "", "red_re_tool_sandbox")
             else req.sandbox_backend
         )
+
+        disasm_lines = disasm.splitlines()
+        size_ratio = (
+            float(req.blue_verification.size_ratio)
+            if (req.blue_verification is not None and req.blue_verification.size_ratio is not None)
+            else float(obf_metrics.text_bytes) / float(orig_text_len)
+        )
+        difficulty_tier, time_budget_sec = P.estimate_task_time_budget(
+            obf_metrics,
+            disasm_lines=len(disasm_lines),
+            size_ratio=size_ratio,
+            explicit_time_budget_sec=req.time_budget_sec,
+            explicit_difficulty=req.difficulty_tier,
+            policy=req.time_budget_policy,
+        )
+        if "submit_grace_sec" in req.model_fields_set:
+            submit_grace_sec = float(req.submit_grace_sec)
+        elif req.time_budget_policy is not None:
+            submit_grace_sec = float(req.time_budget_policy.submit_grace_sec)
+        else:
+            submit_grace_sec = float(req.submit_grace_sec)
+
+        now_mono = time.monotonic()
+        now_unix = time.time()
+        deadline_at = now_mono + time_budget_sec
+        submit_deadline_at = deadline_at + submit_grace_sec
+
         ttl_sec = float(
             req.session_ttl_sec if req.session_ttl_sec is not None else DEFAULT_SESSION_TTL_SEC
         )
+        # Auto-extend default reaper TTL if caller explicitly asked for a larger wall-clock budget,
+        # while strictly honoring any explicit small session_ttl_sec (e.g. TTL expiration tests).
+        if "session_ttl_sec" not in req.model_fields_set:
+            ttl_sec = max(ttl_sec, time_budget_sec + submit_grace_sec + 60.0)
+
         sess = RedSession(
             session_id=session_id,
             task=req.task,
@@ -1134,26 +1528,35 @@ class RedReToolSandbox(sb.SandboxBackend):
             probe_budget=req.probe_budget,
             remaining_probes=req.probe_budget,
             tool_timeout_sec=req.tool_timeout_sec,
-            expires_at=time.monotonic() + ttl_sec,
+            expires_at=now_mono + ttl_sec,
             allowed_tools=allowed,
+            difficulty_tier=difficulty_tier,
+            time_budget_sec=time_budget_sec,
+            submit_grace_sec=submit_grace_sec,
+            started_at=now_mono,
+            deadline_at=deadline_at,
+            submit_deadline_at=submit_deadline_at,
+            started_at_unix=now_unix,
+            deadline_at_unix=now_unix + time_budget_sec,
             episode_id=req.episode_id,
             model_id=req.model_id,
         )
         with self._lock:
             self._sessions[session_id] = sess
 
-        disasm_lines = disasm.splitlines()
         preview = "\n".join(disasm_lines[:MAX_PREVIEW_LINES])
         if len(disasm_lines) > MAX_PREVIEW_LINES:
             preview += f"\n# ... ({len(disasm_lines) - MAX_PREVIEW_LINES} more lines; use inspect_binary)"
 
         vis_samples = [v.inputs["hex"][:48] for v in req.task.test_vectors[:2] if isinstance(v.inputs.get("hex"), str)]
+        ws_files = sess.workspace_files()
         initial_summary = (
             f"Target: {req.task.task_id} ({req.task.target_arch}) | "
-            f".text={obf_metrics.text_bytes}B, .rodata={obf_metrics.rodata_bytes}B, "
-            f"insns={obf_metrics.instruction_count}, basic_blocks={obf_metrics.basic_block_count} | "
-            f"budgets: max_steps={req.max_steps}, probe_budget={req.probe_budget} | "
-            f"files in cwd: libobf.so, abi.h | "
+            f"difficulty={difficulty_tier.upper()} | time_budget={time_budget_sec:.0f}s (+{submit_grace_sec:.0f}s grace) | "
+            f".text={obf_metrics.text_bytes}B (ratio={size_ratio:.2f}x), .rodata={obf_metrics.rodata_bytes}B, "
+            f"insns={obf_metrics.instruction_count}, basic_blocks={obf_metrics.basic_block_count}, disasm_lines={len(disasm_lines)} | "
+            f"safety_max_steps={req.max_steps}, probe_budget={req.probe_budget} | "
+            f"workspace files: {', '.join(ws_files)} (writable scratch: notes.md, draft.c) | "
             f"sample input hex frames: {vis_samples}"
         )
         return P.StartRedSessionResponse(
@@ -1163,6 +1566,14 @@ class RedReToolSandbox(sb.SandboxBackend):
             available_tools=allowed,
             max_steps=req.max_steps,
             probe_budget=req.probe_budget,
+            difficulty_tier=difficulty_tier,
+            time_budget_sec=round(time_budget_sec, 3),
+            submit_grace_sec=round(submit_grace_sec, 3),
+            elapsed_sec=0.0,
+            remaining_sec=round(time_budget_sec, 3),
+            started_at_unix=round(now_unix, 3),
+            deadline_at_unix=round(now_unix + time_budget_sec, 3),
+            workspace_files=ws_files,
             initial_summary=initial_summary,
             obfuscated_metrics=obf_metrics,
             obfuscated_disassembly_preview=preview,
@@ -1170,7 +1581,11 @@ class RedReToolSandbox(sb.SandboxBackend):
             metadata={
                 "toolchain": tc.name,
                 "disasm_lines": len(disasm_lines),
+                "size_ratio": round(size_ratio, 3),
                 "session_ttl_sec": ttl_sec,
+                "difficulty_tier": difficulty_tier,
+                "time_budget_sec": round(time_budget_sec, 3),
+                "submit_grace_sec": round(submit_grace_sec, 3),
             },
         )
 
@@ -1197,11 +1612,15 @@ class RedReToolSandbox(sb.SandboxBackend):
                 step_index=sess.step_index,
                 remaining_steps=max(0, sess.max_steps - sess.step_index),
                 remaining_probes=sess.remaining_probes,
+                **self._timing_kwargs(sess),
             )
 
         # Allow submit_final_c via /v1/session/red/tool as well as /v1/session/red/submit
+        # (explicitly permitted during the +submit_grace_sec grace window after deadline!)
         if tool_name == "submit_final_c":
             c_code = req.arguments.get("recovered_c_code") or req.arguments.get("c_code") or ""
+            now_sub = time.monotonic()
+            timing = self._timing_kwargs(sess, now_sub)
             sub_res = self.submit_session(
                 P.SubmitRedSessionRequest(
                     session_id=sess.session_id,
@@ -1224,12 +1643,30 @@ class RedReToolSandbox(sb.SandboxBackend):
                 tool_cost=0.0,
                 truncated=truncated,
                 metadata={"submitted": True, "passed": sub_res.verification.passed},
+                **timing,
             )
 
-        # Enforce step and probe budgets atomically before executing tool
+        # Enforce wall-clock deadline, safety step cap, and probe budget atomically
         with self._lock:
             if sess.closed:
                 raise KeyError(f"Red session {sess.session_id!r} is already closed.")
+            now = time.monotonic()
+            if sess.is_time_expired(now):
+                grace_left = max(0.0, sess.submit_deadline_at - now)
+                return P.RedToolCallResponse(
+                    session_id=sess.session_id,
+                    tool_name=tool_name,
+                    ok=False,
+                    error=(
+                        f"wall-clock time_budget ({sess.time_budget_sec:.1f}s) expired "
+                        f"(elapsed {sess.elapsed_sec(now):.1f}s); no new analysis tool calls allowed — "
+                        f"submit final C via submit_final_c immediately (grace window: {grace_left:.1f}s left)"
+                    ),
+                    step_index=sess.step_index,
+                    remaining_steps=max(0, sess.max_steps - sess.step_index),
+                    remaining_probes=sess.remaining_probes,
+                    **self._timing_kwargs(sess, now),
+                )
             if sess.step_index >= sess.max_steps:
                 return P.RedToolCallResponse(
                     session_id=sess.session_id,
@@ -1239,6 +1676,7 @@ class RedReToolSandbox(sb.SandboxBackend):
                     step_index=sess.step_index,
                     remaining_steps=0,
                     remaining_probes=sess.remaining_probes,
+                    **self._timing_kwargs(sess, now),
                 )
             if tool_name == "probe_emulate" and sess.remaining_probes <= 0:
                 return P.RedToolCallResponse(
@@ -1249,6 +1687,7 @@ class RedReToolSandbox(sb.SandboxBackend):
                     step_index=sess.step_index,
                     remaining_steps=max(0, sess.max_steps - sess.step_index),
                     remaining_probes=0,
+                    **self._timing_kwargs(sess, now),
                 )
             sess.step_index += 1
             if tool_name == "probe_emulate":
@@ -1256,8 +1695,12 @@ class RedReToolSandbox(sb.SandboxBackend):
             step_idx = sess.step_index
             rem_steps = max(0, sess.max_steps - sess.step_index)
             rem_probes = sess.remaining_probes
+            rem_sec_before = sess.remaining_sec(now)
 
         timeout = float(req.timeout_sec if req.timeout_sec is not None else sess.tool_timeout_sec)
+        if rem_sec_before > 0.0:
+            timeout = min(timeout, max(0.5, rem_sec_before))
+
         t0 = time.perf_counter()
         handler = RED_TOOL_REGISTRY.get(tool_name)
         try:
@@ -1265,16 +1708,20 @@ class RedReToolSandbox(sb.SandboxBackend):
         except Exception as e:  # noqa: BLE001
             exec_res = ToolExecResult(False, "", f"{type(e).__name__}: {e}"[:500])
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        now_after = time.monotonic()
 
         base_w = TOOL_COST_WEIGHTS.get(tool_name, 0.25)
         step_cost = round(base_w + 0.05 * (elapsed_ms / 1000.0), 6)
         with self._lock:
             sess.total_tool_cost += step_cost
+            timing = self._timing_kwargs(sess, now_after)
             sess.tool_trace.append({
                 "step": step_idx,
                 "tool_name": tool_name,
                 "ok": exec_res.ok,
                 "elapsed_ms": round(elapsed_ms, 2),
+                "elapsed_sec": timing["elapsed_sec"],
+                "remaining_sec": timing["remaining_sec"],
                 "tool_cost": step_cost,
                 "error": exec_res.error[:200] if exec_res.error else None,
             })
@@ -1293,6 +1740,7 @@ class RedReToolSandbox(sb.SandboxBackend):
             tool_cost=step_cost,
             truncated=truncated,
             metadata=exec_res.metadata,
+            **timing,
         )
 
     def submit_session(self, req: P.SubmitRedSessionRequest) -> P.VerifyDeobfuscationResponse:
@@ -1303,7 +1751,17 @@ class RedReToolSandbox(sb.SandboxBackend):
                 raise KeyError(f"Unknown or expired Red session: {req.session_id!r}")
             sess.closed = True
 
+        now = time.monotonic()
+        elapsed = round(sess.elapsed_sec(now), 4)
+        remaining = round(sess.remaining_sec(now), 3)
+        in_grace = sess.is_in_submit_grace(now)
         try:
+            if sess.is_submit_expired(now):
+                raise ValueError(
+                    f"Red session {sess.session_id!r} exceeded wall-clock time_budget "
+                    f"({sess.time_budget_sec:.1f}s) + submit grace window ({sess.submit_grace_sec:.1f}s); "
+                    f"elapsed={elapsed:.1f}s"
+                )
             sub = P.DeobfuscationSubmission(
                 task_id=sess.task.task_id,
                 episode_id=req.episode_id or sess.episode_id,
@@ -1316,8 +1774,22 @@ class RedReToolSandbox(sb.SandboxBackend):
                 tool_steps=sess.step_index,
                 tool_cost=round(sess.total_tool_cost, 6),
                 tool_trace=list(sess.tool_trace),
+                difficulty_tier=sess.difficulty_tier,
+                time_budget_sec=round(sess.time_budget_sec, 3),
+                elapsed_sec=elapsed,
+                compaction_count=req.compaction_count,
                 plugin_params=dict(req.plugin_params),
-                metadata={**req.metadata, "agentic_session": True, "session_id": sess.session_id},
+                metadata={
+                    **req.metadata,
+                    "agentic_session": True,
+                    "session_id": sess.session_id,
+                    "difficulty_tier": sess.difficulty_tier,
+                    "time_budget_sec": round(sess.time_budget_sec, 3),
+                    "elapsed_sec": elapsed,
+                    "remaining_sec": remaining,
+                    "in_grace_window": in_grace,
+                    "auto_submitted": req.auto_submitted,
+                },
             )
             vreq = P.VerifyDeobfuscationRequest(
                 task=sess.task,
