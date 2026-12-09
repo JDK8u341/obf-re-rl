@@ -1,6 +1,7 @@
 # 2026 4-Way Concurrent Colab Pro+ Dual-Track Probe Matrix (Strict < 15.0 CU Cap).
 #
-# Live-verified CU rates & Real-World Time-Budgeted, Max-Context (64K-128K on G4 / 24K-32K on L4) Agentic RE:
+# Observed Dec 8, 2026 CU rates (account- and date-specific point-in-time observations, NOT Google Colab SLA guarantees)
+# & Real-World Time-Budgeted, Max-Context (64K-128K on G4 / 24K-32K on L4) Agentic RE:
 #   - Worker 1 (T4, 30 min, 1.32 CU/hr -> 0.66 CU):  Qwen3-4B-Thinking, Spark-X2.6-4B, openai/gpt-oss-20b (MXFP4)
 #   - Worker 2 (L4, 32 min, 2.73 CU/hr -> 1.46 CU):  DeepSeek-R1-0528-Qwen3-8B, Qwen3.5-9B, AutoDecompiler-6.7B + 8B QLoRA smoke
 #   - Worker 3 (L4, 32 min, 2.73 CU/hr -> 1.46 CU):  Seed-Coder-8B-Reasoning, gemma-4-12B-it, Qwen3-14B FP8 + 14B QLoRA smoke
@@ -35,6 +36,8 @@ hardware:
   max_context_tokens: 131072
   instances_per_gpu: 1
   recommended_param_range_b: [4.0, 36.0]
+  metadata:
+    notes: "Observed Dec 8, 2026 CU/hr rates (G4: 12.35, L4: 2.73, T4: 1.32) are account- and date-specific point-in-time observations, NOT Google Colab SLA guarantees."
 
 blue_model:
   model_id: Qwen/Qwen3-Coder-30B-A3B-Instruct
@@ -73,7 +76,7 @@ verifier:
   sandbox_backend: seccomp_rlimit
 
 colab:
-  colab_bin: /home/antigravity/.local/bin/colab
+  colab_bin: colab
   fallback_gpu_tier: A100_80GB
   execution_mode: managed
   keep_session_alive: true

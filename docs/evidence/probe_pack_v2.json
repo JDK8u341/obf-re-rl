@@ -1,0 +1,2762 @@
+{
+  "version": "probe_pack_v2",
+  "uds_path": "<REDACTED_UDS_PATH>",
+  "tasks": [
+    {
+      "task_id": "miniz_adler32",
+      "seed": 2026,
+      "pipeline_tier": "4pass_combo",
+      "pass_pipeline": {
+        "passes": [
+          {
+            "name": "mba_sub",
+            "enabled": true,
+            "params": {
+              "prob": 0.35,
+              "depth": 1,
+              "opaque_zero": 1
+            }
+          },
+          {
+            "name": "const_enc",
+            "enabled": true,
+            "params": {
+              "prob": 0.4,
+              "steps": 1
+            }
+          },
+          {
+            "name": "bcf",
+            "enabled": true,
+            "params": {
+              "prob": 0.2,
+              "junk": 3
+            }
+          },
+          {
+            "name": "cff",
+            "enabled": true,
+            "params": {
+              "prob": 1.0,
+              "min_blocks": 2,
+              "split_straight": 1
+            }
+          }
+        ],
+        "seed": 2026,
+        "max_text_ratio": 8.0,
+        "pipeline_stage": "optimizer_last",
+        "toolchain": "x86_64_clang18_obfpass",
+        "metadata": {}
+      },
+      "task": {
+        "task_id": "miniz_adler32",
+        "project": "miniz",
+        "license": "MIT",
+        "source_file": "miniz.c",
+        "source_commit": "293d4db1b7d0ffee9756d035b9ac6f7431ef8492",
+        "function_name": "mz_adler32",
+        "exported_symbol": "target_fn",
+        "abi_header": "#include <stddef.h>\ntypedef unsigned long mz_ulong;\nmz_ulong target_fn(mz_ulong adler, const unsigned char *ptr, size_t buf_len);\n",
+        "harness_kind": "buf_ulong",
+        "target_arch": "x86_64",
+        "representation": "x86_64_intel_asm",
+        "task_mode": "c_func_deobf",
+        "toolchain": "x86_64_clang",
+        "sandbox_backend": "seccomp_rlimit",
+        "driver_c_code": "/* input = u32le adler seed || data */\nsize_t drv_run(const uint8_t *in, size_t n, uint8_t *out, size_t cap) {\n    uint32_t seed = 0;\n    if (n < 4) return 0;\n    memcpy(&seed, in, 4);\n    unsigned long r = target_fn(seed, in + 4, n - 4);\n    uint64_t r64 = (uint64_t)r;\n    memcpy(out, &r64, 8);\n    return 8;\n}\n",
+        "original_c_code": "#include <stddef.h>\n#include <stdint.h>\n\n/* sliced from miniz (MIT) miniz.c @ 293d4db1b7 */\n\ntypedef unsigned long mz_ulong;\ntypedef uint32_t mz_uint32;\n#define MZ_ADLER32_INIT (1)\n\nmz_ulong target_fn(mz_ulong adler, const unsigned char *ptr, size_t buf_len)\n{\n    mz_uint32 i, s1 = (mz_uint32)(adler & 0xffff), s2 = (mz_uint32)(adler >> 16);\n    size_t block_len = buf_len % 5552;\n    if (!ptr)\n        return MZ_ADLER32_INIT;\n    while (buf_len)\n    {\n        for (i = 0; i + 7 < block_len; i += 8, ptr += 8)\n        {\n            s1 += ptr[0], s2 += s1;\n            s1 += ptr[1], s2 += s1;\n            s1 += ptr[2], s2 += s1;\n            s1 += ptr[3], s2 += s1;\n            s1 += ptr[4], s2 += s1;\n            s1 += ptr[5], s2 += s1;\n            s1 += ptr[6], s2 += s1;\n            s1 += ptr[7], s2 += s1;\n        }\n        for (; i < block_len; ++i)\n            s1 += *ptr++, s2 += s1;\n        s1 %= 65521U, s2 %= 65521U;\n        buf_len -= block_len;\n        block_len = 5552;\n    }\n    return (s2 << 16) + s1;\n}\n",
+        "perturbed_c_code": "#include <stddef.h>\n#include <stdint.h>\n\ntypedef unsigned long mz_ulong;\ntypedef uint32_t mz_uint32;\n#define MZ_ADLER32_INIT (1)\nmz_ulong target_fn(mz_ulong adler, const unsigned char *ptr, size_t buf_len)\n{\n    mz_uint32 i, s1 = (mz_uint32)(adler & 0xffff), s2 = (mz_uint32)(adler >> 18);\n    size_t block_len = buf_len % 5552;\n    if (!ptr)\n        return MZ_ADLER32_INIT;\n    while (buf_len)\n    {\n        for (i = 0; i + 9 < block_len; i += 8, ptr += 8)\n        {\n            s1 += ptr[0], s2 += s1;\n            s1 += ptr[1], s2 += s1;\n            s1 += ptr[2], s2 += s1;\n            s1 += ptr[3], s2 += s1;\n            s1 += ptr[4], s2 += s1;\n            s1 += ptr[5], s2 += s1;\n            s1 += ptr[6], s2 += s1;\n            s1 += ptr[7], s2 += s1;\n        }\n        for (; i < block_len; ++i)\n            s1 += *ptr++, s2 += s1;\n        s1 %= 60680U, s2 %= 72373U;\n        buf_len -= block_len;\n        block_len = 5552;\n    }\n    return (s2 << 16) + s1;\n}\n",
+        "perturbation": {
+          "enabled": true,
+          "seed": 2026,
+          "profile": "medium",
+          "max_edits": 6,
+          "passes": [
+            "constant",
+            "multiplier",
+            "bitshift",
+            "threshold",
+            "charconst"
+          ],
+          "applied_edits": [
+            {
+              "kind": "constant",
+              "location": "L22:15",
+              "original": "65521U",
+              "perturbed": "60680U",
+              "pass_name": "constant"
+            },
+            {
+              "kind": "threshold",
+              "location": "L9:25",
+              "original": "7",
+              "perturbed": "9",
+              "pass_name": "threshold"
+            },
+            {
+              "kind": "bitshift",
+              "location": "L3:78",
+              "original": "16",
+              "perturbed": "18",
+              "pass_name": "bitshift"
+            },
+            {
+              "kind": "constant",
+              "location": "L22:29",
+              "original": "65521U",
+              "perturbed": "72373U",
+              "pass_name": "constant"
+            }
+          ],
+          "perturbed_source_sha256": "1a1fbc596ce800ce538c17189104c8ed7363715cac9b673d1d1970f5bc283ab3",
+          "plugin_params": {}
+        },
+        "test_vectors": [
+          {
+            "name": "unit_0",
+            "kind": "unit",
+            "inputs": {
+              "hex": "0100000057696b697065646961"
+            },
+            "expected_output": "9803e61100000000",
+            "seed": null
+          },
+          {
+            "name": "unit_1",
+            "kind": "unit",
+            "inputs": {
+              "hex": "01000000"
+            },
+            "expected_output": "0100000000000000",
+            "seed": null
+          },
+          {
+            "name": "zeros_4",
+            "kind": "edge",
+            "inputs": {
+              "hex": "00000000"
+            },
+            "expected_output": "0000000000000000",
+            "seed": null
+          },
+          {
+            "name": "ones_4",
+            "kind": "edge",
+            "inputs": {
+              "hex": "ffffffff"
+            },
+            "expected_output": "ffffff3f00000000",
+            "seed": null
+          },
+          {
+            "name": "ramp_4",
+            "kind": "edge",
+            "inputs": {
+              "hex": "00010203"
+            },
+            "expected_output": "0001c00000000000",
+            "seed": null
+          },
+          {
+            "name": "zeros_5",
+            "kind": "edge",
+            "inputs": {
+              "hex": "0000000000"
+            },
+            "expected_output": "0000000000000000",
+            "seed": null
+          },
+          {
+            "name": "ones_5",
+            "kind": "edge",
+            "inputs": {
+              "hex": "ffffffffff"
+            },
+            "expected_output": "f613482600000000",
+            "seed": null
+          },
+          {
+            "name": "ramp_5",
+            "kind": "edge",
+            "inputs": {
+              "hex": "0001020304"
+            },
+            "expected_output": "0401c40100000000",
+            "seed": null
+          },
+          {
+            "name": "zeros_7",
+            "kind": "edge",
+            "inputs": {
+              "hex": "00000000000000"
+            },
+            "expected_output": "0000000000000000",
+            "seed": null
+          },
+          {
+            "name": "ones_7",
+            "kind": "edge",
+            "inputs": {
+              "hex": "ffffffffffffff"
+            },
+            "expected_output": "f4158c1000000000",
+            "seed": null
+          },
+          {
+            "name": "ramp_7",
+            "kind": "edge",
+            "inputs": {
+              "hex": "00010203040506"
+            },
+            "expected_output": "0f01dc0300000000",
+            "seed": null
+          },
+          {
+            "name": "zeros_8",
+            "kind": "edge",
+            "inputs": {
+              "hex": "0000000000000000"
+            },
+            "expected_output": "0000000000000000",
+            "seed": null
+          },
+          {
+            "name": "ones_8",
+            "kind": "edge",
+            "inputs": {
+              "hex": "ffffffffffffffff"
+            },
+            "expected_output": "f316d2f900000000",
+            "seed": null
+          },
+          {
+            "name": "ramp_8",
+            "kind": "edge",
+            "inputs": {
+              "hex": "0001020304050607"
+            },
+            "expected_output": "1601f20400000000",
+            "seed": null
+          },
+          {
+            "name": "zeros_9",
+            "kind": "edge",
+            "inputs": {
+              "hex": "000000000000000000"
+            },
+            "expected_output": "0000000000000000",
+            "seed": null
+          },
+          {
+            "name": "ones_9",
+            "kind": "edge",
+            "inputs": {
+              "hex": "ffffffffffffffffff"
+            },
+            "expected_output": "f21717e400000000",
+            "seed": null
+          },
+          {
+            "name": "ramp_9",
+            "kind": "edge",
+            "inputs": {
+              "hex": "000102030405060708"
+            },
+            "expected_output": "1e01100600000000",
+            "seed": null
+          },
+          {
+            "name": "zeros_15",
+            "kind": "edge",
+            "inputs": {
+              "hex": "000000000000000000000000000000"
+            },
+            "expected_output": "0000000000000000",
+            "seed": null
+          },
+          {
+            "name": "ones_15",
+            "kind": "edge",
+            "inputs": {
+              "hex": "ffffffffffffffffffffffffffffff"
+            },
+            "expected_output": "ec1da07600000000",
+            "seed": null
+          },
+          {
+            "name": "ramp_15",
+            "kind": "edge",
+            "inputs": {
+              "hex": "000102030405060708090a0b0c0d0e"
+            },
+            "expected_output": "6301a40d00000000",
+            "seed": null
+          },
+          {
+            "name": "zeros_16",
+            "kind": "edge",
+            "inputs": {
+              "hex": "00000000000000000000000000000000"
+            },
+            "expected_output": "0000000000000000",
+            "seed": null
+          },
+          {
+            "name": "ones_16",
+            "kind": "edge",
+            "inputs": {
+              "hex": "ffffffffffffffffffffffffffffffff"
+            },
+            "expected_output": "eb1ede6700000000",
+            "seed": null
+          },
+          {
+            "name": "ramp_16",
+            "kind": "edge",
+            "inputs": {
+              "hex": "000102030405060708090a0b0c0d0e0f"
+            },
+            "expected_output": "7201160f00000000",
+            "seed": null
+          },
+          {
+            "name": "zeros_17",
+            "kind": "edge",
+            "inputs": {
+              "hex": "0000000000000000000000000000000000"
+            },
+            "expected_output": "0000000000000000",
+            "seed": null
+          },
+          {
+            "name": "ones_17",
+            "kind": "edge",
+            "inputs": {
+              "hex": "ffffffffffffffffffffffffffffffffff"
+            },
+            "expected_output": "ea1f1b5a00000000",
+            "seed": null
+          },
+          {
+            "name": "ramp_17",
+            "kind": "edge",
+            "inputs": {
+              "hex": "000102030405060708090a0b0c0d0e0f10"
+            },
+            "expected_output": "8201981000000000",
+            "seed": null
+          },
+          {
+            "name": "zeros_31",
+            "kind": "edge",
+            "inputs": {
+              "hex": "00000000000000000000000000000000000000000000000000000000000000"
+            },
+            "expected_output": "0000000000000000",
+            "seed": null
+          },
+          {
+            "name": "ones_31",
+            "kind": "edge",
+            "inputs": {
+              "hex": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+            },
+            "expected_output": "dc2d080200000000",
+            "seed": null
+          },
+          {
+            "name": "ramp_31",
+            "kind": "edge",
+            "inputs": {
+              "hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e"
+            },
+            "expected_output": "cb02742e00000000",
+            "seed": null
+          },
+          {
+            "name": "zeros_32",
+            "kind": "edge",
+            "inputs": {
+              "hex": "0000000000000000000000000000000000000000000000000000000000000000"
+            },
+            "expected_output": "0000000000000000",
+            "seed": null
+          },
+          {
+            "name": "ones_32",
+            "kind": "edge",
+            "inputs": {
+              "hex": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+            },
+            "expected_output": "db2e360300000000",
+            "seed": null
+          },
+          {
+            "name": "ramp_32",
+            "kind": "edge",
+            "inputs": {
+              "hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+            },
+            "expected_output": "ea025e3100000000",
+            "seed": null
+          },
+          {
+            "name": "zeros_33",
+            "kind": "edge",
+            "inputs": {
+              "hex": "000000000000000000000000000000000000000000000000000000000000000000"
+            },
+            "expected_output": "0000000000000000",
+            "seed": null
+          },
+          {
+            "name": "ones_33",
+            "kind": "edge",
+            "inputs": {
+              "hex": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+            },
+            "expected_output": "da2f630500000000",
+            "seed": null
+          },
+          {
+            "name": "ramp_33",
+            "kind": "edge",
+            "inputs": {
+              "hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+            },
+            "expected_output": "0a03683400000000",
+            "seed": null
+          },
+          {
+            "name": "zeros_63",
+            "kind": "edge",
+            "inputs": {
+              "hex": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+            },
+            "expected_output": "0000000000000000",
+            "seed": null
+          },
+          {
+            "name": "ones_63",
+            "kind": "edge",
+            "inputs": {
+              "hex": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+            },
+            "expected_output": "bc4d23fb00000000",
+            "seed": null
+          },
+          {
+            "name": "ramp_63",
+            "kind": "edge",
+            "inputs": {
+              "hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e"
+            },
+            "expected_output": "9b0814dd00000000",
+            "seed": null
+          },
+          {
+            "name": "zeros_64",
+            "kind": "edge",
+            "inputs": {
+              "hex": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+            },
+            "expected_output": "0000000000000000",
+            "seed": null
+          },
+          {
+            "name": "ones_64",
+            "kind": "edge",
+            "inputs": {
+              "hex": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+            },
+            "expected_output": "bb4e7c0100000000",
+            "seed": null
+          },
+          {
+            "name": "ramp_64",
+            "kind": "edge",
+            "inputs": {
+              "hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f"
+            },
+            "expected_output": "da08eee500000000",
+            "seed": null
+          },
+          {
+            "name": "zeros_65",
+            "kind": "edge",
+            "inputs": {
+              "hex": "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+            },
+            "expected_output": "0000000000000000",
+            "seed": null
+          },
+          {
+            "name": "ones_65",
+            "kind": "edge",
+            "inputs": {
+              "hex": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+            },
+            "expected_output": "ba4f892300000000",
+            "seed": null
+          },
+          {
+            "name": "ramp_65",
+            "kind": "edge",
+            "inputs": {
+              "hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40"
+            },
+            "expected_output": "1a0908ef00000000",
+            "seed": null
+          },
+          {
+            "name": "zeros_255",
+            "kind": "edge",
+            "inputs": {
+              "hex": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+            },
+            "expected_output": "0000000000000000",
+            "seed": null
+          },
+          {
+            "name": "ones_255",
+            "kind": "edge",
+            "inputs": {
+              "hex": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+            },
+            "expected_output": "f41f800a00000000",
+            "seed": null
+          },
+          {
+            "name": "ramp_255",
+            "kind": "edge",
+            "inputs": {
+              "hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfe"
+            },
+            "expected_output": "7b7f410f00000000",
+            "seed": null
+          },
+          {
+            "name": "zeros_256",
+            "kind": "edge",
+            "inputs": {
+              "hex": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+            },
+            "expected_output": "0000000000000000",
+            "seed": null
+          },
+          {
+            "name": "ones_256",
+            "kind": "edge",
+            "inputs": {
+              "hex": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+            },
+            "expected_output": "f32019d000000000",
+            "seed": null
+          },
+          {
+            "name": "ramp_256",
+            "kind": "edge",
+            "inputs": {
+              "hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff"
+            },
+            "expected_output": "7a80bb8f00000000",
+            "seed": null
+          },
+          {
+            "name": "zeros_600",
+            "kind": "edge",
+            "inputs": {
+              "hex": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+            },
+            "expected_output": "0000000000000000",
+            "seed": null
+          },
+          {
+            "name": "ones_600",
+            "kind": "edge",
+            "inputs": {
+              "hex": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+            },
+            "expected_output": "938a53d400000000",
+            "seed": null
+          },
+          {
+            "name": "ramp_600",
+            "kind": "edge",
+            "inputs": {
+              "hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f5051525354555657"
+            },
+            "expected_output": "e621ebce00000000",
+            "seed": null
+          }
+        ],
+        "fuzz_count": 32,
+        "fuzz_seed": 1337,
+        "orig_metrics": {
+          "text_bytes": 438,
+          "rodata_bytes": 0,
+          "instruction_count": 118,
+          "basic_block_count": 21,
+          "source_lines": 30,
+          "source_tokens": 247,
+          "cyclomatic_complexity": 5,
+          "sha256": "210293eedd7ebfbeddad48330435e5fd54f20b3c8a23357543646c4a3840f892",
+          "extra_metrics": {}
+        },
+        "orig_disassembly": "target_fn:\n    test rsi, rsi\n    je .L12\n    mov r8, rdx\n    mov rcx, rdi\n    shr rcx, 0x12\n    movzx edi, di\n    test rdx, rdx\n    je .L11\n    push rbp\n    push rbx\n    mov rax, r8\n    shr rax, 0x4\n    movabs rdx, 0x179baa6bb6398b7\n    mul rdx\n    shr rdx, 1\n    imul rdx, rdx, 0x15b0\n    mov rax, r8\n    sub rax, rdx\n    jmp .L3\n.L1:\n    add rsi, rdx\n.L2:\n    mov edx, edi\n    shr edx, 0x3\n    imul rdx, rdx, 0x1147c9bb\n    shr rdx, 0x29\n    imul edx, edx, 0xed08\n    sub edi, edx\n    mov edx, ecx\n    imul rdx, rdx, 0x39f43895\n    shr rdx, 0x2e\n    imul edx, edx, 0x11ab5\n    sub ecx, edx\n    sub r8, rax\n    mov eax, 0x15b0\n    je .L10\n.L3:\n    xor edx, edx\n    cmp rax, 0xa\n    jb .L5\n.L4:\n    movzx r9d, BYTE PTR [rsi+rdx*1]\n    add r9d, edi\n    add ecx, r9d\n    movzx edi, BYTE PTR [rsi+rdx*1+0x1]\n    add edi, r9d\n    add ecx, edi\n    movzx r9d, BYTE PTR [rsi+rdx*1+0x2]\n    add r9d, edi\n    add ecx, r9d\n    movzx edi, BYTE PTR [rsi+rdx*1+0x3]\n    add edi, r9d\n    add ecx, edi\n    movzx r9d, BYTE PTR [rsi+rdx*1+0x4]\n    add r9d, edi\n    add ecx, r9d\n    movzx edi, BYTE PTR [rsi+rdx*1+0x5]\n    add edi, r9d\n    add ecx, edi\n    movzx r9d, BYTE PTR [rsi+rdx*1+0x6]\n    add r9d, edi\n    add ecx, r9d\n    movzx edi, BYTE PTR [rsi+rdx*1+0x7]\n    add edi, r9d\n    add ecx, edi\n    add rdx, 0x8\n    lea r9d, [rdx+0x9]\n    cmp r9d, eax\n    jb .L4\n    add rsi, rdx\n.L5:\n    mov r10d, edx\n    mov rdx, rax\n    sub rdx, r10\n    jbe .L2\n    mov r11, rdx\n    and r11, 0x3\n    je .L7\n    neg r11\n    xor ebx, ebx\n    mov r9, rsi\n.L6:\n    movzx ebp, BYTE PTR [r9]\n    inc r9\n    add edi, ebp\n    add ecx, edi\n    dec rbx\n    cmp r11, rbx\n    jne .L6\n    mov r11, r10\n    sub r11, rbx\n    jmp .L8\n.L7:\n    mov r11, r10\n    mov r9, rsi\n.L8:\n    sub r10, rax\n    cmp r10, 0xfffffffffffffffc\n    ja .L1\n    mov r10, rax\n    sub r10, r11\n    xor r11d, r11d\n.L9:\n    movzx ebx, BYTE PTR [r9+r11*1]\n    add ebx, edi\n    add ecx, ebx\n    movzx edi, BYTE PTR [r9+r11*1+0x1]\n    add edi, ebx\n    add ecx, edi\n    movzx ebx, BYTE PTR [r9+r11*1+0x2]\n    add ebx, edi\n    add ecx, ebx\n    movzx edi, BYTE PTR [r9+r11*1+0x3]\n    add edi, ebx\n    add ecx, edi\n    add r11, 0x4\n    cmp r10, r11\n    jne .L9\n    jmp .L1\n.L10:\n    pop rbx\n    pop rbp\n.L11:\n    shl ecx, 0x10\n    or ecx, edi\n    mov rax, rcx\n    ret\n.L12:\n    mov eax, 0x1\n    ret\n",
+        "plugin_params": {},
+        "metadata": {
+          "fuzz": {
+            "alphabet": "bytes",
+            "min_len": 4,
+            "max_len": 600
+          },
+          "perturb_rejections": 2,
+          "source_lines": 32,
+          "perturbation_validated": true
+        }
+      },
+      "blue_verification": {
+        "task_id": "miniz_adler32",
+        "stage": "obfuscation",
+        "passed": true,
+        "failure_category": "none",
+        "failure_detail": "",
+        "target_arch": "x86_64",
+        "representation": "x86_64_intel_asm",
+        "toolchain": "x86_64_clang18_obfpass",
+        "anti_cheat": {
+          "passed": true,
+          "violations": [],
+          "checked_rules": [
+            "artifact_imports"
+          ]
+        },
+        "compiled": true,
+        "compiler_stderr": "",
+        "sanitizer_passed": true,
+        "sanitizer_stderr": "",
+        "tests_passed": 85,
+        "tests_total": 85,
+        "functional_equivalence": true,
+        "first_mismatch": null,
+        "orig_metrics": {
+          "text_bytes": 438,
+          "rodata_bytes": 0,
+          "instruction_count": 118,
+          "basic_block_count": 21,
+          "source_lines": 30,
+          "source_tokens": 247,
+          "cyclomatic_complexity": 5,
+          "sha256": "210293eedd7ebfbeddad48330435e5fd54f20b3c8a23357543646c4a3840f892",
+          "extra_metrics": {}
+        },
+        "candidate_metrics": {
+          "text_bytes": 2652,
+          "rodata_bytes": 0,
+          "instruction_count": 561,
+          "basic_block_count": 49,
+          "source_lines": 30,
+          "source_tokens": 247,
+          "cyclomatic_complexity": 5,
+          "sha256": "dac49ac0d54acc39da8ffe57c8f52eaeb84163e01f1338fd199ffb1b6582edd6",
+          "extra_metrics": {}
+        },
+        "obf_baseline_metrics": null,
+        "disassembly": "target_fn:\n    push rbp\n    push r15\n    push r14\n    push r13\n    push r12\n    push rbx\n    sub rsp, 0xd0\n    mov r8, rdx\n    movabs rax, 0xffee9408d5afca9b\n    mov DWORD PTR [rsp-0x7c], 0x45b2d6d3\n    add rax, 0x1494\n    mov QWORD PTR [rsp+0x98], rax\n    movabs rax, 0xef0666577db6a0e2\n    add rax, rdi\n    movabs r14, 0x534278f96a2b3f81\n    xor r14, rax\n    mov r12d, 0x22d72469\n    mov ebx, 0xf74d4804\n    mov r9d, 0x23c2efee\n    jmp .L3\n.L1:\n    mov rax, QWORD PTR [rsp+0x60]\n    mov QWORD PTR [rsp+0x10], rax\n    mov rax, QWORD PTR [rsp+0x68]\n    mov QWORD PTR [rsp+0xa8], rax\n    mov eax, DWORD PTR [rsp-0x38]\n    mov DWORD PTR [rsp-0x18], eax\n    mov eax, DWORD PTR [rsp-0x34]\n    mov DWORD PTR [rsp-0x1c], eax\n    mov rax, QWORD PTR [rsp+0x70]\n    mov QWORD PTR [rsp+0xa0], rax\n    mov rax, QWORD PTR [rip+0x2c14]\n    xor eax, r8d\n    movzx eax, ax\n    imul eax, eax\n    imul eax, eax, 0xb6db6db7\n    add eax, 0x6db6db6d\n    cmp eax, 0x24924924\n    mov eax, 0xfa306b85\n    mov ecx, 0xdbd51a78\n    cmovae eax, ecx\n.L2:\n    mov DWORD PTR [rsp-0x7c], eax\n.L3:\n    mov ecx, DWORD PTR [rsp-0x7c]\n    mov rax, QWORD PTR [rip+0x2a71]\n    xor eax, ecx\n    cmp eax, 0xfaa5cd4d\n    jle .L4\n    cmp eax, 0x40b45511\n    jg .L5\n    cmp eax, 0xbd15777\n    jg .L7\n    cmp eax, 0xfaa5cd4e\n    je .L13\n    cmp eax, 0xfccc74eb\n    jne .L17\n    mov eax, DWORD PTR [rsp-0x5c]\n    mov ecx, DWORD PTR [rsp-0x58]\n    mov rdx, QWORD PTR [rsp+0x20]\n    add rdx, QWORD PTR [rsp+0xb8]\n    mov QWORD PTR [rsp+0x30], rdx\n    mov DWORD PTR [rsp-0x60], ecx\n    mov DWORD PTR [rsp-0x64], eax\n    mov DWORD PTR [rsp-0x7c], 0xd43aa55f\n    jmp .L3\n.L4:\n    cmp eax, 0xa5de4ad9\n    jle .L6\n    cmp eax, 0xd5930360\n    jg .L8\n    cmp eax, 0xa5de4ada\n    je .L19\n    cmp eax, 0xaa31f5fd\n    jne .L24\n    mov rax, QWORD PTR [rsp+0xa8]\n    movzx ecx, BYTE PTR [rax]\n    inc rax\n    add ecx, DWORD PTR [rsp-0x18]\n    mov rdx, QWORD PTR [rip+0x29e3]\n    xor edx, ecx\n    xor edx, 0x2eabe0db\n    mov r11d, DWORD PTR [rsp-0x1c]\n    mov ebp, edx\n    or ebp, r11d\n    and edx, r11d\n    add edx, ebp\n    mov r11, QWORD PTR [rsp+0xa0]\n    inc r11\n    mov rbp, QWORD PTR [rsp+0x10]\n    inc rbp\n    cmp rbp, QWORD PTR [rsp+0xb0]\n    mov QWORD PTR [rsp+0x70], r11\n    mov DWORD PTR [rsp-0x34], edx\n    mov DWORD PTR [rsp-0x38], ecx\n    mov QWORD PTR [rsp+0x68], rax\n    mov QWORD PTR [rsp+0x60], rbp\n    mov DWORD PTR [rsp+0xc], ecx\n    mov DWORD PTR [rsp+0x8], edx\n    mov QWORD PTR [rsp+0x58], r11\n    mov DWORD PTR [rsp-0x3c], edx\n    mov DWORD PTR [rsp-0x40], ecx\n    mov QWORD PTR [rsp+0x50], rax\n    jmp .L11\n.L5:\n    cmp eax, 0x5333cbeb\n    jle .L9\n    cmp eax, 0x5333cbec\n    je .L12\n    cmp eax, 0x59e52a12\n    jne .L14\n    mov rax, QWORD PTR [rip+0x2a30]\n    xor eax, edi\n    movzx eax, ax\n    imul eax, eax\n    imul eax, eax, 0xb6db6db7\n    add eax, 0x6db6db6d\n    cmp eax, 0x24924924\n    mov eax, 0xb4e0dfaa\n    mov ecx, 0x98afb43d\n    cmovae eax, ecx\n    jmp .L2\n.L6:\n    cmp eax, 0x8f86dd3e\n    jle .L10\n    cmp eax, 0x8f86dd3f\n    je .L16\n    cmp eax, 0x9c754bf2\n    jne .L22\n    mov rax, QWORD PTR [rsp+0x50]\n    mov ecx, DWORD PTR [rsp-0x40]\n    mov edx, DWORD PTR [rsp-0x3c]\n    mov r11, QWORD PTR [rsp+0x58]\n    mov ebp, DWORD PTR [rsp+0x8]\n    mov r10d, DWORD PTR [rsp+0xc]\n    mov r13, QWORD PTR [rsp+0x18]\n    sub r13, QWORD PTR [rsp-0x78]\n    mov r15, QWORD PTR [rip+0x29f3]\n    movabs r12, 0x342e2c3eb9aa35cf\n    add r15, r12\n    mov r12d, 0x22d72469\n    cmp r13, r15\n    mov QWORD PTR [rsp+0x40], r11\n    mov DWORD PTR [rsp-0x50], edx\n    mov DWORD PTR [rsp-0x54], ecx\n    mov QWORD PTR [rsp+0x38], rax\n    mov DWORD PTR [rsp-0x58], r10d\n    mov DWORD PTR [rsp-0x5c], ebp\n    mov eax, 0xfe6232ba\n    mov ecx, 0x8d289b6e\n    cmova eax, ecx\n    jmp .L2\n.L7:\n    cmp eax, 0xbd15778\n    je .L1\n    cmp eax, 0x34563956\n    jne .L18\n    test rsi, rsi\n    mov QWORD PTR [rsp+0x28], 0x1\n    mov eax, 0x8b4122cb\n    mov ecx, 0x3150ba97\n    cmove eax, ecx\n    jmp .L2\n.L8:\n    cmp eax, 0xd5930361\n    je .L21\n    cmp eax, 0xe94b5bb8\n    jne .L25\n    mov eax, DWORD PTR [rsp-0x78]\n    mov DWORD PTR [rsp-0xc], eax\n    mov eax, DWORD PTR [rsp-0x8]\n    mov DWORD PTR [rsp-0x44], eax\n    mov eax, DWORD PTR [rsp-0x4]\n    mov DWORD PTR [rsp-0x48], eax\n    mov DWORD PTR [rsp-0x4c], 0x0\n    mov rax, QWORD PTR [rsp+0xc8]\n    mov QWORD PTR [rsp+0x48], rax\n    mov DWORD PTR [rsp-0x7c], 0x8ea1e42f\n    jmp .L3\n.L9:\n    cmp eax, 0x48e7d74a\n    je .L15\n    cmp eax, 0x5226006b\n    jne .L26\n    mov rcx, QWORD PTR [rip+0x291f]\n    movabs rax, 0xffee9408d5afca9b\n    xor rcx, rax\n    mov rax, r8\n    xor edx, edx\n    div rcx\n    mov QWORD PTR [rsp+0x90], rdx\n    mov eax, DWORD PTR [rsp+0x4]\n    mov DWORD PTR [rsp-0x20], eax\n    mov eax, DWORD PTR [rsp]\n    mov DWORD PTR [rsp-0x24], eax\n    mov QWORD PTR [rsp+0x88], r8\n    mov QWORD PTR [rsp+0x80], rsi\n    mov DWORD PTR [rsp-0x7c], 0xd5f69240\n    jmp .L3\n.L10:\n    cmp eax, 0x86a9a781\n    jne .L23\n    mov rax, QWORD PTR [rsp-0x78]\n    mov rcx, QWORD PTR [rsp+0x18]\n    sub rax, rcx\n    mov QWORD PTR [rsp+0xb8], rax\n    mov rdx, QWORD PTR [rip+0x289f]\n    movabs r10, 0x342e2c3eb9aa35d6\n    add rdx, r10\n    and rdx, rax\n    mov QWORD PTR [rsp+0xb0], rdx\n    mov QWORD PTR [rsp+0x70], rcx\n    mov eax, DWORD PTR [rsp-0x10]\n    mov DWORD PTR [rsp-0x34], eax\n    mov edx, DWORD PTR [rsp-0x14]\n    mov DWORD PTR [rsp-0x38], edx\n    mov r11, QWORD PTR [rsp+0x20]\n    mov QWORD PTR [rsp+0x68], r11\n    mov QWORD PTR [rsp+0x60], 0x0\n    mov QWORD PTR [rsp+0x58], rcx\n    mov DWORD PTR [rsp-0x3c], eax\n    mov DWORD PTR [rsp-0x40], edx\n    mov QWORD PTR [rsp+0x50], r11\n.L11:\n    mov eax, 0x7a35b8fd\n    mov ecx, 0xed91a477\n    cmove eax, ecx\n    jmp .L2\n.L12:\n    mov eax, DWORD PTR [rsp-0x6c]\n    shl eax, 0x10\n    or eax, DWORD PTR [rsp-0x68]\n    mov QWORD PTR [rsp+0x28], rax\n    mov DWORD PTR [rsp-0x7c], 0x3150ba97\n    jmp .L3\n.L13:\n    mov rax, rdi\n    shr rax, 0x12\n    mov DWORD PTR [rsp+0x4], eax\n    mov rcx, QWORD PTR [rip+0x265c]\n    add ecx, 0x7cd03848\n    and ecx, edi\n    mov DWORD PTR [rsp], ecx\n    test r8, r8\n    mov DWORD PTR [rsp-0x68], ecx\n    mov DWORD PTR [rsp-0x6c], eax\n    mov eax, 0x3136734\n    jmp .L20\n.L14:\n    mov rax, QWORD PTR [rip+0x26c5]\n    xor eax, r8d\n    movzx eax, ax\n    imul eax, eax\n    imul eax, eax, 0xb6db6db7\n    add eax, 0x6db6db6d\n    cmp eax, 0x24924924\n    mov eax, 0x4850f81d\n    cmovae eax, r9d\n    jmp .L2\n.L15:\n    mov eax, DWORD PTR [rsp-0x30]\n    mov DWORD PTR [rsp-0x10], eax\n    mov ecx, DWORD PTR [rsp-0x2c]\n    mov DWORD PTR [rsp-0x14], ecx\n    mov edx, DWORD PTR [rsp-0x28]\n    mov r11, QWORD PTR [rsp+0x78]\n    mov QWORD PTR [rsp+0x20], r11\n    mov QWORD PTR [rsp+0x18], rdx\n    cmp QWORD PTR [rsp-0x78], rdx\n    mov QWORD PTR [rsp+0x30], r11\n    mov DWORD PTR [rsp-0x60], ecx\n    mov DWORD PTR [rsp-0x64], eax\n    mov eax, 0xd43aa55f\n    mov ecx, 0xa477ece4\n    cmova eax, ecx\n    jmp .L2\n.L16:\n    mov rax, QWORD PTR [rsp+0x38]\n    movzx ecx, BYTE PTR [rax]\n    add ecx, DWORD PTR [rsp-0x54]\n    mov edx, DWORD PTR [rsp-0x50]\n    add edx, ecx\n    movzx r10d, BYTE PTR [rax+0x1]\n    mov r11, QWORD PTR [rip+0x2761]\n    mov r15, QWORD PTR [rip+0x269a]\n    add r15d, 0x2d079d92\n    xor r15d, r11d\n    xor r15d, ecx\n    mov ebp, r15d\n    or ebp, r10d\n    mov rcx, QWORD PTR [rip+0x2710]\n    add cl, 0x32\n    shl ebp, cl\n    xor r15d, r10d\n    sub ebp, r15d\n    mov ecx, ebp\n    xor ecx, edx\n    and edx, ebp\n    lea r11d, [rcx+rdx*2]\n    movzx ecx, BYTE PTR [rax+0x2]\n    mov rdx, QWORD PTR [rip+0x2638]\n    xor edx, ebp\n    xor edx, 0xd00397e3\n    mov r10d, edx\n    xor r10d, ecx\n    and edx, ecx\n    lea r10d, [r10+rdx*2]\n    mov r15, QWORD PTR [rip+0x25bd]\n    xor r15d, r10d\n    xor r15d, 0x71e4ef85\n    mov edx, r15d\n    or edx, r11d\n    mov rcx, QWORD PTR [rip+0x26ce]\n    add cl, 0x3c\n    shl edx, cl\n    xor r15d, r11d\n    sub edx, r15d\n    movzx ecx, BYTE PTR [rax+0x3]\n    add rax, 0x4\n    mov r11, QWORD PTR [rip+0x257c]\n    xor r11d, r10d\n    xor r11d, 0xcf8b935a\n    sub r11d, ecx\n    mov rcx, QWORD PTR [rip+0x25c8]\n    xor ecx, r11d\n    xor ecx, 0x123586c\n    mov r10, QWORD PTR [rip+0x26c8]\n    mov r11, QWORD PTR [rip+0x24f9]\n    add r11d, 0x6984c8aa\n    xor r11d, r10d\n    xor r11d, ecx\n    mov r10d, r11d\n    or r10d, edx\n    and r11d, edx\n    add r11d, r10d\n    mov rdx, QWORD PTR [rip+0x25e9]\n    movabs r10, 0x85a30dbef2a4a0cc\n    add rdx, r10\n    xor rdx, QWORD PTR [rsp+0x40]\n    mov r10, QWORD PTR [rip+0x2678]\n    xor r10, QWORD PTR [rsp+0x98]\n    sub rdx, r10\n    not rdx\n    cmp rdx, QWORD PTR [rsp-0x78]\n    mov QWORD PTR [rsp+0x40], rdx\n    mov DWORD PTR [rsp-0x50], r11d\n    mov DWORD PTR [rsp-0x54], ecx\n    mov QWORD PTR [rsp+0x38], rax\n    mov DWORD PTR [rsp-0x58], ecx\n    mov DWORD PTR [rsp-0x5c], r11d\n    mov eax, 0xfe6232ba\n    mov ecx, 0x8d289b6e\n    cmove eax, ecx\n    jmp .L2\n.L17:\n    mov rax, QWORD PTR [rsp+0x48]\n    mov edx, DWORD PTR [rsp-0x4c]\n    mov r10d, DWORD PTR [rsp-0x44]\n    movzx ebp, BYTE PTR [rax]\n    add ebp, DWORD PTR [rsp-0x48]\n    mov r11d, ebp\n    or r11d, r10d\n    add r11d, r11d\n    movzx r15d, BYTE PTR [rax+0x1]\n    mov r13d, ebp\n    or r13d, r15d\n    mov rcx, QWORD PTR [rip+0x2497]\n    add cl, 0x32\n    shl r13d, cl\n    xor r10d, ebp\n    sub r11d, r10d\n    xor ebp, r15d\n    sub r13d, ebp\n    mov r10d, r11d\n    or r10d, r13d\n    mov rcx, QWORD PTR [rip+0x24e0]\n    add cl, 0xd6\n    shl r10d, cl\n    xor r11d, r13d\n    sub r10d, r11d\n    movzx ecx, BYTE PTR [rax+0x2]\n    add ecx, r13d\n    mov r11, QWORD PTR [rip+0x25e6]\n    xor r11d, r10d\n    xor r11d, 0x21795a13\n    mov r10d, r11d\n    or r10d, ecx\n    and r11d, ecx\n    add r11d, r10d\n    movzx r10d, BYTE PTR [rax+0x3]\n    add r10d, ecx\n    mov rcx, QWORD PTR [rip+0x25c1]\n    xor ecx, r11d\n    xor ecx, 0x21795a13\n    mov r11d, ecx\n    or r11d, r10d\n    add r11d, r11d\n    xor ecx, r10d\n    sub r11d, ecx\n    movzx ecx, BYTE PTR [rax+0x4]\n    mov ebp, r10d\n    or ebp, ecx\n    and r10d, ecx\n    add r10d, ebp\n    add r11d, r10d\n    movzx ecx, BYTE PTR [rax+0x5]\n    add ecx, r10d\n    add r11d, ecx\n    movzx r10d, BYTE PTR [rax+0x6]\n    add r10d, ecx\n    mov r15, QWORD PTR [rip+0x254e]\n    mov rcx, QWORD PTR [rip+0x242f]\n    add ecx, 0x3e93151c\n    xor ecx, r15d\n    xor ecx, r11d\n    mov r11d, ecx\n    or r11d, r10d\n    and ecx, r10d\n    add ecx, r11d\n    movzx r11d, BYTE PTR [rax+0x7]\n    add r11d, r10d\n    mov r10d, ecx\n    or r10d, r11d\n    and ecx, r11d\n    add ecx, r10d\n    mov r10, QWORD PTR [rip+0x2464]\n    xor r10d, edx\n    xor r10d, 0x5e98e8b\n    mov ebp, r10d\n    or ebp, 0x8\n    and r10d, 0x8\n    add r10d, ebp\n    add rax, 0x8\n    add edx, 0x11\n    cmp edx, DWORD PTR [rsp-0xc]\n    mov QWORD PTR [rsp+0x78], rax\n    mov DWORD PTR [rsp-0x28], r10d\n    mov DWORD PTR [rsp-0x2c], r11d\n    mov DWORD PTR [rsp-0x30], ecx\n    mov DWORD PTR [rsp-0x44], ecx\n    mov DWORD PTR [rsp-0x48], r11d\n    mov DWORD PTR [rsp-0x4c], r10d\n    mov QWORD PTR [rsp+0x48], rax\n    mov eax, 0x390338cf\n    mov ecx, 0x8ea1e42f\n    cmovb eax, ecx\n    jmp .L2\n.L18:\n    mov rax, QWORD PTR [rip+0x2323]\n    imul rax, QWORD PTR [rip+0x2313]\n    add rax, QWORD PTR [rip+0x2374]\n    movabs rcx, 0x8609ec3cd5a5ced3\n    xor rax, rcx\n    mov QWORD PTR [rip+0x24d8], rax\n    mov rax, QWORD PTR [rip+0x2391]\n    xor eax, edi\n    lea ecx, [rax+0x1]\n    imul ecx, eax\n    test cl, 0x1\n    mov eax, 0x4850f81d\n    cmove eax, r9d\n    jmp .L2\n.L19:\n    mov eax, DWORD PTR [rsp-0x64]\n    mov ecx, DWORD PTR [rsp-0x60]\n    mov rdx, QWORD PTR [rsp+0x30]\n    mov r10d, ecx\n    shr r10d, 0x3\n    imul r10, r10, 0x1147c9bb\n    shr r10, 0x29\n    imul r10d, r10d, 0xed08\n    sub ecx, r10d\n    imul r10, rax, 0x39f43895\n    shr r10, 0x2e\n    imul r10d, r10d, 0x11ab5\n    sub eax, r10d\n    mov r10, QWORD PTR [rsp+0xc0]\n    not r10\n    add r10, QWORD PTR [rsp-0x78]\n    xor r10, QWORD PTR [rip+0x2403]\n    movabs r11, 0x3243a2e35ac172bc\n    xor r10, r11\n    mov QWORD PTR [rsp+0x90], 0x15b0\n    mov DWORD PTR [rsp-0x20], eax\n    mov DWORD PTR [rsp-0x24], ecx\n    mov QWORD PTR [rsp+0x88], r10\n    mov QWORD PTR [rsp+0x80], rdx\n    mov DWORD PTR [rsp-0x68], ecx\n    mov DWORD PTR [rsp-0x6c], eax\n    mov eax, 0xd5f69240\n.L20:\n    cmove eax, r12d\n    jmp .L2\n.L21:\n    mov rax, QWORD PTR [rip+0x237d]\n    xor eax, edi\n    movzx eax, ax\n    imul eax, eax\n    imul eax, eax, 0xb6db6db7\n    add eax, 0xb6db6db6\n    cmp eax, 0x24924924\n    mov eax, 0x8109553d\n    cmovae eax, ebx\n    jmp .L2\n.L22:\n    mov rax, QWORD PTR [rsp+0x80]\n    mov QWORD PTR [rsp+0xc8], rax\n    mov rcx, QWORD PTR [rsp+0x88]\n    mov QWORD PTR [rsp+0xc0], rcx\n    mov ecx, DWORD PTR [rsp-0x24]\n    mov DWORD PTR [rsp-0x4], ecx\n    mov edx, DWORD PTR [rsp-0x20]\n    mov DWORD PTR [rsp-0x8], edx\n    mov r11, QWORD PTR [rsp+0x90]\n    mov QWORD PTR [rsp-0x78], r11\n    mov rbp, QWORD PTR [rip+0x21dc]\n    movabs r10, 0xefc88fc53c87bd84\n    xor rbp, r10\n    cmp r11, rbp\n    mov QWORD PTR [rsp+0x78], rax\n    mov DWORD PTR [rsp-0x28], 0x0\n    mov DWORD PTR [rsp-0x2c], ecx\n    mov DWORD PTR [rsp-0x30], edx\n    mov eax, 0x390338cf\n    mov ecx, 0x2801c597\n    cmova eax, ecx\n    jmp .L2\n.L23:\n    mov rax, QWORD PTR [rip+0x231e]\n    mov rax, QWORD PTR [rsp+0x10]\n    rol rax, 1\n    movabs rcx, 0x3a382450bbb064d1\n    sub rcx, rax\n    xor rcx, QWORD PTR [rip+0x215a]\n    mov QWORD PTR [rip+0x234b], rcx\n    mov rax, QWORD PTR [rip+0x229c]\n    mov rcx, QWORD PTR [rip+0x22e5]\n    xor ecx, eax\n    movzx eax, cx\n    mov rcx, rax\n    imul rcx, rax\n    imul rcx, rax\n    sub rcx, rax\n    movabs rax, 0xaaaaaaaaaaaaaaab\n    imul rcx, rax\n    ror rcx, 1\n    movabs rax, 0x2aaaaaaaaaaaaaab\n    cmp rcx, rax\n    mov eax, 0xfa306b85\n    mov ecx, 0xdbd51a78\n    cmovb eax, ecx\n    jmp .L2\n.L24:\n    mov rax, QWORD PTR [rip+0x21b3]\n    mov rcx, QWORD PTR [rip+0x212c]\n    sub rcx, rax\n    xor rcx, QWORD PTR [rip+0x2232]\n    xor rcx, QWORD PTR [rip+0x21ab]\n    mov QWORD PTR [rip+0x22d4], rcx\n    mov rax, QWORD PTR [rip+0x21d5]\n    xor eax, r8d\n    lea ecx, [rax+0x1]\n    imul ecx, eax\n    test cl, 0x1\n    mov eax, 0xb4e0dfaa\n    mov ecx, 0x98afb43d\n    cmove eax, ecx\n    jmp .L2\n.L25:\n    mov QWORD PTR [rip+0x22a8], r14\n    mov rax, QWORD PTR [rip+0x2151]\n    xor eax, r8d\n    and eax, 0x1\n    cmp eax, 0x2\n    mov eax, 0x8109553d\n    cmovb eax, ebx\n    jmp .L2\n.L26:\n    mov rax, QWORD PTR [rsp+0x28]\n    add rsp, 0xd0\n    pop rbx\n    pop r12\n    pop r13\n    pop r14\n    pop r15\n    pop rbp\n    ret\n",
+        "size_ratio": 6.054794520547945,
+        "insn_ratio": 4.754237288135593,
+        "compression_ratio": null,
+        "runtime_ms_orig": 0.007125166666666667,
+        "runtime_ms_candidate": 0.023050733333333333,
+        "runtime_ratio": 3.2351149680709224,
+        "wall_time_ms": 553.5768160007137,
+        "sandbox_mode": "seccomp_rlimit",
+        "tool_steps": 0,
+        "tool_cost": 0.0,
+        "tool_trace": [],
+        "metadata": {
+          "obfuscation_level": 2,
+          "pass_pipeline_stage": "optimizer_last",
+          "pass_pipeline": "mba_sub:depth=1:opaque_zero=1:ops=add+sub+xor:prob=0.35:seed=2026,const_enc:min_abs=1:prob=0.4:steps=1:seed=2026,bcf:junk=3:loop=1:min_insts=1:prob=0.2:seed=2026,cff:max_blocks=512:min_blocks=2:prob=1:split_straight=1:seed=2026"
+        }
+      }
+    },
+    {
+      "task_id": "siphash_2_4",
+      "seed": 2026,
+      "pipeline_tier": "4pass_combo",
+      "pass_pipeline": {
+        "passes": [
+          {
+            "name": "mba_sub",
+            "enabled": true,
+            "params": {
+              "prob": 0.35,
+              "depth": 1,
+              "opaque_zero": 1
+            }
+          },
+          {
+            "name": "const_enc",
+            "enabled": true,
+            "params": {
+              "prob": 0.4,
+              "steps": 1
+            }
+          },
+          {
+            "name": "bcf",
+            "enabled": true,
+            "params": {
+              "prob": 0.2,
+              "junk": 3
+            }
+          },
+          {
+            "name": "cff",
+            "enabled": true,
+            "params": {
+              "prob": 1.0,
+              "min_blocks": 2,
+              "split_straight": 1
+            }
+          }
+        ],
+        "seed": 2026,
+        "max_text_ratio": 8.0,
+        "pipeline_stage": "optimizer_last",
+        "toolchain": "x86_64_clang18_obfpass",
+        "metadata": {}
+      },
+      "task": {
+        "task_id": "siphash_2_4",
+        "project": "siphash",
+        "license": "CC0-1.0",
+        "source_file": "siphash.c",
+        "source_commit": "32d067603b93b47828700880649198e0bfbbcffa",
+        "function_name": "siphash",
+        "exported_symbol": "target_fn",
+        "abi_header": "#include <stddef.h>\n#include <stdint.h>\nint target_fn(const void *in, const size_t inlen, const void *k, uint8_t *out, const size_t outlen);\n",
+        "harness_kind": "siphash",
+        "target_arch": "x86_64",
+        "representation": "x86_64_intel_asm",
+        "task_mode": "c_func_deobf",
+        "toolchain": "x86_64_clang",
+        "sandbox_backend": "seccomp_rlimit",
+        "driver_c_code": "/* input = sel(1) || key(16) || msg ; sel&1 -> 16-byte digest else 8 */\nsize_t drv_run(const uint8_t *in, size_t n, uint8_t *out, size_t cap) {\n    uint8_t key[16] = {0};\n    size_t outlen = 8;\n    if (n < 1) return 0;\n    outlen = (in[0] & 1) ? 16 : 8;\n    size_t kl = n - 1 < 16 ? n - 1 : 16;\n    if (kl) memcpy(key, in + 1, kl);\n    size_t off = 1 + 16;\n    size_t ml = n > off ? n - off : 0;\n    (void)target_fn(in + (n > off ? off : n), ml, key, out, outlen);\n    return outlen;\n}\n",
+        "original_c_code": "#include <assert.h>\n#include <stddef.h>\n#include <stdint.h>\n\n/* sliced from siphash (CC0-1.0) siphash.c @ 32d067603b */\n\n#define cROUNDS 2\n#define dROUNDS 4\n#define TRACE\n\n#define ROTL(x, b) (uint64_t)(((x) << (b)) | ((x) >> (64 - (b))))\n\n#define U32TO8_LE(p, v) \\\n    (p)[0] = (uint8_t)((v)); \\\n    (p)[1] = (uint8_t)((v) >> 8); \\\n    (p)[2] = (uint8_t)((v) >> 16); \\\n    (p)[3] = (uint8_t)((v) >> 24);\n\n#define U64TO8_LE(p, v) \\\n    U32TO8_LE((p), (uint32_t)((v))); \\\n    U32TO8_LE((p) + 4, (uint32_t)((v) >> 32));\n\n#define U8TO64_LE(p) \\\n    (((uint64_t)((p)[0])) | ((uint64_t)((p)[1]) << 8) | \\\n     ((uint64_t)((p)[2]) << 16) | ((uint64_t)((p)[3]) << 24) | \\\n     ((uint64_t)((p)[4]) << 32) | ((uint64_t)((p)[5]) << 40) | \\\n     ((uint64_t)((p)[6]) << 48) | ((uint64_t)((p)[7]) << 56))\n\n#define SIPROUND \\\n    do { \\\n        v0 += v1; \\\n        v1 = ROTL(v1, 13); \\\n        v1 ^= v0; \\\n        v0 = ROTL(v0, 32); \\\n        v2 += v3; \\\n        v3 = ROTL(v3, 16); \\\n        v3 ^= v2; \\\n        v0 += v3; \\\n        v3 = ROTL(v3, 21); \\\n        v3 ^= v0; \\\n        v2 += v1; \\\n        v1 = ROTL(v1, 17); \\\n        v1 ^= v2; \\\n        v2 = ROTL(v2, 32); \\\n    } while (0)\n\n/*\n    Computes a SipHash value\n    *in: pointer to input data (read-only)\n    inlen: input data length in bytes (any size_t value)\n    *k: pointer to the key data (read-only), must be 16 bytes \n    *out: pointer to output data (write-only), outlen bytes must be allocated\n    outlen: length of the output in bytes, must be 8 or 16\n*/\nint target_fn(const void *in, const size_t inlen, const void *k, uint8_t *out,\n            const size_t outlen) {\n\n    const unsigned char *ni = (const unsigned char *)in;\n    const unsigned char *kk = (const unsigned char *)k;\n\n    assert((outlen == 8) || (outlen == 16));\n    uint64_t v0 = UINT64_C(0x736f6d6570736575);\n    uint64_t v1 = UINT64_C(0x646f72616e646f6d);\n    uint64_t v2 = UINT64_C(0x6c7967656e657261);\n    uint64_t v3 = UINT64_C(0x7465646279746573);\n    uint64_t k0 = U8TO64_LE(kk);\n    uint64_t k1 = U8TO64_LE(kk + 8);\n    uint64_t m;\n    int i;\n    const unsigned char *end = ni + inlen - (inlen % sizeof(uint64_t));\n    const int left = inlen & 7;\n    uint64_t b = ((uint64_t)inlen) << 56;\n    v3 ^= k1;\n    v2 ^= k0;\n    v1 ^= k1;\n    v0 ^= k0;\n\n    if (outlen == 16)\n        v1 ^= 0xee;\n\n    for (; ni != end; ni += 8) {\n        m = U8TO64_LE(ni);\n        v3 ^= m;\n\n        TRACE;\n        for (i = 0; i < cROUNDS; ++i)\n            SIPROUND;\n\n        v0 ^= m;\n    }\n\n    switch (left) {\n    case 7:\n        b |= ((uint64_t)ni[6]) << 48;\n        /* FALLTHRU */\n    case 6:\n        b |= ((uint64_t)ni[5]) << 40;\n        /* FALLTHRU */\n    case 5:\n        b |= ((uint64_t)ni[4]) << 32;\n        /* FALLTHRU */\n    case 4:\n        b |= ((uint64_t)ni[3]) << 24;\n        /* FALLTHRU */\n    case 3:\n        b |= ((uint64_t)ni[2]) << 16;\n        /* FALLTHRU */\n    case 2:\n        b |= ((uint64_t)ni[1]) << 8;\n        /* FALLTHRU */\n    case 1:\n        b |= ((uint64_t)ni[0]);\n        break;\n    case 0:\n        break;\n    }\n\n    v3 ^= b;\n\n    TRACE;\n    for (i = 0; i < cROUNDS; ++i)\n        SIPROUND;\n\n    v0 ^= b;\n\n    if (outlen == 16)\n        v2 ^= 0xee;\n    else\n        v2 ^= 0xff;\n\n    TRACE;\n    for (i = 0; i < dROUNDS; ++i)\n        SIPROUND;\n\n    b = v0 ^ v1 ^ v2 ^ v3;\n    U64TO8_LE(out, b);\n\n    if (outlen == 8)\n        return 0;\n\n    v1 ^= 0xdd;\n\n    TRACE;\n    for (i = 0; i < dROUNDS; ++i)\n        SIPROUND;\n\n    b = v0 ^ v1 ^ v2 ^ v3;\n    U64TO8_LE(out + 8, b);\n\n    return 0;\n}\n",
+        "perturbed_c_code": "#include <assert.h>\n#include <stddef.h>\n#include <stdint.h>\n\n#define cROUNDS 2\n#define dROUNDS 4\n#define TRACE\n#define ROTL(x, b) (uint64_t)(((x) << (b)) | ((x) >> (64 - (b))))\n\n#define U32TO8_LE(p, v) \\\n    (p)[0] = (uint8_t)((v)); \\\n    (p)[1] = (uint8_t)((v) >> 8); \\\n    (p)[2] = (uint8_t)((v) >> 14); \\\n    (p)[3] = (uint8_t)((v) >> 24);\n\n#define U64TO8_LE(p, v) \\\n    U32TO8_LE((p), (uint32_t)((v))); \\\n    U32TO8_LE((p) + 4, (uint32_t)((v) >> 32));\n\n#define U8TO64_LE(p) \\\n    (((uint64_t)((p)[0])) | ((uint64_t)((p)[1]) << 8) | \\\n     ((uint64_t)((p)[2]) << 16) | ((uint64_t)((p)[3]) << 24) | \\\n     ((uint64_t)((p)[4]) << 32) | ((uint64_t)((p)[5]) << 40) | \\\n     ((uint64_t)((p)[6]) << 48) | ((uint64_t)((p)[7]) << 56))\n\n#define SIPROUND \\\n    do { \\\n        v0 += v1; \\\n        v1 = ROTL(v1, 13); \\\n        v1 ^= v0; \\\n        v0 = ROTL(v0, 32); \\\n        v2 += v3; \\\n        v3 = ROTL(v3, 16); \\\n        v3 ^= v2; \\\n        v0 += v3; \\\n        v3 = ROTL(v3, 21); \\\n        v3 ^= v0; \\\n        v2 += v1; \\\n        v1 = ROTL(v1, 17); \\\n        v1 ^= v2; \\\n        v2 = ROTL(v2, 32); \\\n    } while (0)\n\nint target_fn(const void *in, const size_t inlen, const void *k, uint8_t *out,\n            const size_t outlen) {\n\n    const unsigned char *ni = (const unsigned char *)in;\n    const unsigned char *kk = (const unsigned char *)k;\n\n    assert((outlen == 8) || (outlen == 16));\n    uint64_t v0 = UINT64_C(0x736f6d6570736575);\n    uint64_t v1 = UINT64_C(0x646f72616e646f6d);\n    uint64_t v2 = UINT64_C(0x6c7967656e657261);\n    uint64_t v3 = UINT64_C(0x7465646279746573);\n    uint64_t k0 = U8TO64_LE(kk);\n    uint64_t k1 = U8TO64_LE(kk + 8);\n    uint64_t m;\n    int i;\n    const unsigned char *end = ni + inlen - (inlen % sizeof(uint64_t));\n    const int left = inlen & 7;\n    uint64_t b = ((uint64_t)inlen) << 53;\n    v3 ^= k1;\n    v2 ^= k0;\n    v1 ^= k1;\n    v0 ^= k0;\n\n    if (outlen == 15)\n        v1 ^= 0xee;\n\n    for (; ni != end; ni += 8) {\n        m = U8TO64_LE(ni);\n        v3 ^= m;\n\n        TRACE;\n        for (i = 0; i < cROUNDS; ++i)\n            SIPROUND;\n\n        v0 ^= m;\n    }\n\n    switch (left) {\n    case 7:\n        b |= ((uint64_t)ni[6]) << 48;\n\n    case 6:\n        b |= ((uint64_t)ni[5]) << 40;\n\n    case 5:\n        b |= ((uint64_t)ni[4]) << 32;\n\n    case 4:\n        b |= ((uint64_t)ni[3]) << 24;\n\n    case 3:\n        b |= ((uint64_t)ni[2]) << 16;\n\n    case 2:\n        b |= ((uint64_t)ni[1]) << 8;\n\n    case 1:\n        b |= ((uint64_t)ni[0]);\n        break;\n    case 0:\n        break;\n    }\n\n    v3 ^= b;\n\n    TRACE;\n    for (i = 0; i < cROUNDS; ++i)\n        SIPROUND;\n\n    v0 ^= b;\n\n    if (outlen == 16)\n        v2 ^= 0xee;\n    else\n        v2 ^= 0xff;\n\n    TRACE;\n    for (i = 0; i < dROUNDS; ++i)\n        SIPROUND;\n\n    b = v0 ^ v1 ^ v2 ^ v3;\n    U64TO8_LE(out, b);\n\n    if (outlen == 8)\n        return 0;\n\n    v1 ^= 0xde;\n\n    TRACE;\n    for (i = 0; i < dROUNDS; ++i)\n        SIPROUND;\n\n    b = v0 ^ v1 ^ v2 ^ v3;\n    U64TO8_LE(out + 8, b);\n\n    return 0;\n}\n",
+        "perturbation": {
+          "enabled": true,
+          "seed": 2026,
+          "profile": "medium",
+          "max_edits": 6,
+          "passes": [
+            "constant",
+            "multiplier",
+            "bitshift",
+            "threshold",
+            "charconst"
+          ],
+          "applied_edits": [
+            {
+              "kind": "bitshift",
+              "location": "L54:39",
+              "original": "56",
+              "perturbed": "53",
+              "pass_name": "bitshift"
+            },
+            {
+              "kind": "constant",
+              "location": "L123:11",
+              "original": "0xdd",
+              "perturbed": "0xde",
+              "pass_name": "constant"
+            },
+            {
+              "kind": "threshold",
+              "location": "L60:19",
+              "original": "16",
+              "perturbed": "15",
+              "pass_name": "threshold"
+            },
+            {
+              "kind": "bitshift",
+              "location": "L6:31",
+              "original": "16",
+              "perturbed": "14",
+              "pass_name": "bitshift"
+            }
+          ],
+          "perturbed_source_sha256": "7dc054c03deb072e096acad749644315a19b6a6d5443d714c969d44a5c66043c",
+          "plugin_params": {}
+        },
+        "test_vectors": [
+          {
+            "name": "unit_0",
+            "kind": "unit",
+            "inputs": {
+              "hex": "00000102030405060708090a0b0c0d0e0f000102030405060708090a0b0c0d0e"
+            },
+            "expected_output": "0bc4abbfd8411d1e",
+            "seed": null
+          },
+          {
+            "name": "unit_1",
+            "kind": "unit",
+            "inputs": {
+              "hex": "00000102030405060708090a0b0c0d0e0f"
+            },
+            "expected_output": "310e38dd47dbbf72",
+            "seed": null
+          },
+          {
+            "name": "zeros_1",
+            "kind": "edge",
+            "inputs": {
+              "hex": "00"
+            },
+            "expected_output": "d700dc739d4b491e",
+            "seed": null
+          },
+          {
+            "name": "ones_1",
+            "kind": "edge",
+            "inputs": {
+              "hex": "ff"
+            },
+            "expected_output": "bffa5f222b34446180c0035ad5e14b6d",
+            "seed": null
+          },
+          {
+            "name": "zeros_2",
+            "kind": "edge",
+            "inputs": {
+              "hex": "0000"
+            },
+            "expected_output": "d700dc739d4b491e",
+            "seed": null
+          },
+          {
+            "name": "ones_2",
+            "kind": "edge",
+            "inputs": {
+              "hex": "ffff"
+            },
+            "expected_output": "9d774d77b91d88afadcb17957b224831",
+            "seed": null
+          },
+          {
+            "name": "ramp_2",
+            "kind": "edge",
+            "inputs": {
+              "hex": "0001"
+            },
+            "expected_output": "dea3724bac619d54",
+            "seed": null
+          },
+          {
+            "name": "zeros_7",
+            "kind": "edge",
+            "inputs": {
+              "hex": "00000000000000"
+            },
+            "expected_output": "d700dc739d4b491e",
+            "seed": null
+          },
+          {
+            "name": "ones_7",
+            "kind": "edge",
+            "inputs": {
+              "hex": "ffffffffffffff"
+            },
+            "expected_output": "6c01dc8f26494d122908e8c6212c0c43",
+            "seed": null
+          },
+          {
+            "name": "ramp_7",
+            "kind": "edge",
+            "inputs": {
+              "hex": "00010203040506"
+            },
+            "expected_output": "966d8505c7f8c3d7",
+            "seed": null
+          },
+          {
+            "name": "zeros_8",
+            "kind": "edge",
+            "inputs": {
+              "hex": "0000000000000000"
+            },
+            "expected_output": "d700dc739d4b491e",
+            "seed": null
+          },
+          {
+            "name": "ones_8",
+            "kind": "edge",
+            "inputs": {
+              "hex": "ffffffffffffffff"
+            },
+            "expected_output": "58176c5caab4ea422e8bc251d0f253b7",
+            "seed": null
+          },
+          {
+            "name": "ramp_8",
+            "kind": "edge",
+            "inputs": {
+              "hex": "0001020304050607"
+            },
+            "expected_output": "1f51456b12e0bbb2",
+            "seed": null
+          },
+          {
+            "name": "zeros_9",
+            "kind": "edge",
+            "inputs": {
+              "hex": "000000000000000000"
+            },
+            "expected_output": "d700dc739d4b491e",
+            "seed": null
+          },
+          {
+            "name": "ones_9",
+            "kind": "edge",
+            "inputs": {
+              "hex": "ffffffffffffffffff"
+            },
+            "expected_output": "a2df0f94f965fd9bb384529646524900",
+            "seed": null
+          },
+          {
+            "name": "ramp_9",
+            "kind": "edge",
+            "inputs": {
+              "hex": "000102030405060708"
+            },
+            "expected_output": "6bac46c50c3f5cfb",
+            "seed": null
+          },
+          {
+            "name": "zeros_15",
+            "kind": "edge",
+            "inputs": {
+              "hex": "000000000000000000000000000000"
+            },
+            "expected_output": "d700dc739d4b491e",
+            "seed": null
+          },
+          {
+            "name": "ones_15",
+            "kind": "edge",
+            "inputs": {
+              "hex": "ffffffffffffffffffffffffffffff"
+            },
+            "expected_output": "9f362cbbdd692934a52cd086eeb2de8e",
+            "seed": null
+          },
+          {
+            "name": "ramp_15",
+            "kind": "edge",
+            "inputs": {
+              "hex": "000102030405060708090a0b0c0d0e"
+            },
+            "expected_output": "5675ade7395ce91d",
+            "seed": null
+          },
+          {
+            "name": "zeros_16",
+            "kind": "edge",
+            "inputs": {
+              "hex": "00000000000000000000000000000000"
+            },
+            "expected_output": "d700dc739d4b491e",
+            "seed": null
+          },
+          {
+            "name": "ones_16",
+            "kind": "edge",
+            "inputs": {
+              "hex": "ffffffffffffffffffffffffffffffff"
+            },
+            "expected_output": "a425005f2dea938b3531743146ce4701",
+            "seed": null
+          },
+          {
+            "name": "ramp_16",
+            "kind": "edge",
+            "inputs": {
+              "hex": "000102030405060708090a0b0c0d0e0f"
+            },
+            "expected_output": "2f19987db1b5da17",
+            "seed": null
+          },
+          {
+            "name": "zeros_17",
+            "kind": "edge",
+            "inputs": {
+              "hex": "0000000000000000000000000000000000"
+            },
+            "expected_output": "d700dc739d4b491e",
+            "seed": null
+          },
+          {
+            "name": "ones_17",
+            "kind": "edge",
+            "inputs": {
+              "hex": "ffffffffffffffffffffffffffffffffff"
+            },
+            "expected_output": "9afb3fd277b2963105866aed1ff42bec",
+            "seed": null
+          },
+          {
+            "name": "ramp_17",
+            "kind": "edge",
+            "inputs": {
+              "hex": "000102030405060708090a0b0c0d0e0f10"
+            },
+            "expected_output": "ebc58fe5b61ec48f",
+            "seed": null
+          },
+          {
+            "name": "zeros_31",
+            "kind": "edge",
+            "inputs": {
+              "hex": "00000000000000000000000000000000000000000000000000000000000000"
+            },
+            "expected_output": "d73f006d385ac59d",
+            "seed": null
+          },
+          {
+            "name": "ones_31",
+            "kind": "edge",
+            "inputs": {
+              "hex": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+            },
+            "expected_output": "962ed43d64ee63724a104ce560042883",
+            "seed": null
+          },
+          {
+            "name": "ramp_31",
+            "kind": "edge",
+            "inputs": {
+              "hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e"
+            },
+            "expected_output": "b155c1417dc94f22",
+            "seed": null
+          },
+          {
+            "name": "zeros_32",
+            "kind": "edge",
+            "inputs": {
+              "hex": "0000000000000000000000000000000000000000000000000000000000000000"
+            },
+            "expected_output": "0e5bed58e8d9c3a6",
+            "seed": null
+          },
+          {
+            "name": "ones_32",
+            "kind": "edge",
+            "inputs": {
+              "hex": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+            },
+            "expected_output": "bdbc3e15c84c59658d948a92846211ab",
+            "seed": null
+          },
+          {
+            "name": "ramp_32",
+            "kind": "edge",
+            "inputs": {
+              "hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+            },
+            "expected_output": "2bb30a19f9c09be6",
+            "seed": null
+          },
+          {
+            "name": "zeros_33",
+            "kind": "edge",
+            "inputs": {
+              "hex": "000000000000000000000000000000000000000000000000000000000000000000"
+            },
+            "expected_output": "db6725d08970e126",
+            "seed": null
+          },
+          {
+            "name": "ones_33",
+            "kind": "edge",
+            "inputs": {
+              "hex": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+            },
+            "expected_output": "a650c12d6a54251ef9370c63d769c5f0",
+            "seed": null
+          },
+          {
+            "name": "ramp_33",
+            "kind": "edge",
+            "inputs": {
+              "hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+            },
+            "expected_output": "e9947652d43ee4bc",
+            "seed": null
+          },
+          {
+            "name": "zeros_63",
+            "kind": "edge",
+            "inputs": {
+              "hex": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+            },
+            "expected_output": "052ae020b88ba643",
+            "seed": null
+          },
+          {
+            "name": "ones_63",
+            "kind": "edge",
+            "inputs": {
+              "hex": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+            },
+            "expected_output": "81a592a9ea95226f466941196bd9eb52",
+            "seed": null
+          },
+          {
+            "name": "ramp_63",
+            "kind": "edge",
+            "inputs": {
+              "hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e"
+            },
+            "expected_output": "3079a589d16b0182",
+            "seed": null
+          },
+          {
+            "name": "zeros_64",
+            "kind": "edge",
+            "inputs": {
+              "hex": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+            },
+            "expected_output": "db7859068e1bf4d3",
+            "seed": null
+          },
+          {
+            "name": "ones_64",
+            "kind": "edge",
+            "inputs": {
+              "hex": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+            },
+            "expected_output": "53c36f69fcf4dfda0188865a13f25769",
+            "seed": null
+          },
+          {
+            "name": "ramp_64",
+            "kind": "edge",
+            "inputs": {
+              "hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f"
+            },
+            "expected_output": "8575b1520bea13cf",
+            "seed": null
+          },
+          {
+            "name": "zeros_65",
+            "kind": "edge",
+            "inputs": {
+              "hex": "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+            },
+            "expected_output": "8cff7765e8acc217",
+            "seed": null
+          },
+          {
+            "name": "ones_65",
+            "kind": "edge",
+            "inputs": {
+              "hex": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+            },
+            "expected_output": "cdc44b9688c42bdf3fa426037b0bc8c4",
+            "seed": null
+          },
+          {
+            "name": "ramp_65",
+            "kind": "edge",
+            "inputs": {
+              "hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40"
+            },
+            "expected_output": "0a30fc122508b438",
+            "seed": null
+          },
+          {
+            "name": "zeros_80",
+            "kind": "edge",
+            "inputs": {
+              "hex": "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+            },
+            "expected_output": "eaa11206f0ea03b5",
+            "seed": null
+          },
+          {
+            "name": "ones_80",
+            "kind": "edge",
+            "inputs": {
+              "hex": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+            },
+            "expected_output": "bb6341bf94a32e8017e92bf8e8894a32",
+            "seed": null
+          },
+          {
+            "name": "ramp_80",
+            "kind": "edge",
+            "inputs": {
+              "hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f"
+            },
+            "expected_output": "dfc387b643d63fa9",
+            "seed": null
+          }
+        ],
+        "fuzz_count": 32,
+        "fuzz_seed": 1337,
+        "orig_metrics": {
+          "text_bytes": 1038,
+          "rodata_bytes": 168,
+          "instruction_count": 291,
+          "basic_block_count": 12,
+          "source_lines": 107,
+          "source_tokens": 937,
+          "cyclomatic_complexity": 19,
+          "sha256": "af0ad9d83f5405afcdeff8420580fa51c3bb16b01b3479f6d60776985c83402a",
+          "extra_metrics": {}
+        },
+        "orig_disassembly": "target_fn:\n    push rbp\n    push r14\n    push rbx\n    mov rbp, rcx\n    cmp r8, 0x8\n    je .L1\n    cmp r8, 0x10\n    jne .L6\n.L1:\n    mov rcx, QWORD PTR [rdx]\n    mov r14, QWORD PTR [rdx+0x8]\n    lea rbx, [rdi+rsi*1]\n    mov r11d, esi\n    and r11d, 0x7\n    sub rbx, r11\n    movabs rax, 0x7465646279746573\n    xor rax, r14\n    movabs r10, 0x6c7967656e657261\n    xor r10, rcx\n    movabs r9, 0x736f6d6570736575\n    xor r9, rcx\n    movabs rcx, 0x646f72616e646f6d\n    lea rdx, [rcx+0x16]\n    cmp r8, 0xf\n    cmovne rdx, rcx\n    xor rdx, r14\n    cmp rbx, rdi\n    je .L3\n.L2:\n    add r9, rdx\n    rol rdx, 0xd\n    mov r14, QWORD PTR [rdi]\n    xor rdx, r9\n    rol r9, 0x20\n    xor rax, r14\n    add r10, rax\n    rol rax, 0x10\n    xor rax, r10\n    add r9, rax\n    rol rax, 0x15\n    add r10, rdx\n    rol rdx, 0x11\n    xor rdx, r10\n    rol r10, 0x20\n    xor rax, r9\n    add r9, rdx\n    rol rdx, 0xd\n    xor rdx, r9\n    rol r9, 0x20\n    add r10, rax\n    rol rax, 0x10\n    xor rax, r10\n    add r9, rax\n    rol rax, 0x15\n    add r10, rdx\n    rol rdx, 0x11\n    xor rdx, r10\n    rol r10, 0x20\n    xor rax, r9\n    xor r9, r14\n    add rdi, 0x8\n    cmp rdi, rbx\n    jne .L2\n    mov rdi, rbx\n.L3:\n    shl rsi, 0x35\n    dec r11d\n    cmp r11d, 0x6\n    ja .L4\n    lea rcx, [rip+0xffffffffffffee4f]\n    movsxd r11, DWORD PTR [rcx+r11*4]\n    add r11, rcx\n    jmp r11\n    movzx ecx, BYTE PTR [rdi+0x6]\n    shl rcx, 0x30\n    or rsi, rcx\n    movzx ecx, BYTE PTR [rdi+0x5]\n    shl rcx, 0x28\n    or rsi, rcx\n    movzx ecx, BYTE PTR [rdi+0x4]\n    shl rcx, 0x20\n    or rsi, rcx\n    movzx ecx, BYTE PTR [rdi+0x3]\n    shl ecx, 0x18\n    or rsi, rcx\n    movzx ecx, BYTE PTR [rdi+0x2]\n    shl ecx, 0x10\n    or rsi, rcx\n    movzx ecx, BYTE PTR [rdi+0x1]\n    shl ecx, 0x8\n    or rsi, rcx\n    movzx ecx, BYTE PTR [rdi]\n    or rsi, rcx\n.L4:\n    add r9, rdx\n    rol rdx, 0xd\n    xor rdx, r9\n    rol r9, 0x20\n    xor rax, rsi\n    add r10, rax\n    rol rax, 0x10\n    xor rax, r10\n    add r9, rax\n    rol rax, 0x15\n    add r10, rdx\n    rol rdx, 0x11\n    xor rdx, r10\n    rol r10, 0x20\n    xor rax, r9\n    add r9, rdx\n    rol rdx, 0xd\n    xor rdx, r9\n    rol r9, 0x20\n    add r10, rax\n    rol rax, 0x10\n    xor rax, r10\n    add r9, rax\n    rol rax, 0x15\n    xor rax, r9\n    add r10, rdx\n    rol rdx, 0x11\n    xor rdx, r10\n    rol r10, 0x20\n    xor r9, rsi\n    cmp r8, 0x10\n    mov esi, 0xee\n    mov ecx, 0xff\n    cmove rcx, rsi\n    add r9, rdx\n    rol rdx, 0xd\n    xor rdx, r9\n    rol r9, 0x20\n    xor rcx, r10\n    add rcx, rax\n    rol rax, 0x10\n    xor rax, rcx\n    add r9, rax\n    rol rax, 0x15\n    add rcx, rdx\n    rol rdx, 0x11\n    xor rdx, rcx\n    rol rcx, 0x20\n    xor rax, r9\n    add r9, rdx\n    rol rdx, 0xd\n    xor rdx, r9\n    rol r9, 0x20\n    add rcx, rax\n    rol rax, 0x10\n    xor rax, rcx\n    add r9, rax\n    rol rax, 0x15\n    add rcx, rdx\n    rol rdx, 0x11\n    xor rdx, rcx\n    rol rcx, 0x20\n    xor rax, r9\n    add r9, rdx\n    rol rdx, 0xd\n    xor rdx, r9\n    rol r9, 0x20\n    add rcx, rax\n    rol rax, 0x10\n    xor rax, rcx\n    add r9, rax\n    rol rax, 0x15\n    add rcx, rdx\n    rol rdx, 0x11\n    xor rdx, rcx\n    rol rcx, 0x20\n    xor rax, r9\n    add r9, rdx\n    rol rdx, 0xd\n    xor rdx, r9\n    rol r9, 0x20\n    add rcx, rax\n    rol rax, 0x10\n    xor rax, rcx\n    add r9, rax\n    rol rax, 0x15\n    xor rax, r9\n    add rcx, rdx\n    rol rdx, 0x11\n    xor rdx, rcx\n    rol rcx, 0x20\n    mov rbx, rcx\n    xor rbx, rdx\n    xor rbx, r9\n    xor rbx, rax\n    mov esi, ebx\n    mov rdi, rbx\n    mov r10, rbx\n    mov r11, rbx\n    mov r14, rbx\n    mov BYTE PTR [rbp+0x0], bl\n    mov BYTE PTR [rbp+0x1], bh\n    shr ebx, 0xe\n    shr esi, 0x18\n    shr rdi, 0x20\n    shr r10, 0x28\n    shr r11, 0x2e\n    shr r14, 0x38\n    mov BYTE PTR [rbp+0x2], bl\n    mov BYTE PTR [rbp+0x3], sil\n    mov BYTE PTR [rbp+0x4], dil\n    mov BYTE PTR [rbp+0x5], r10b\n    mov BYTE PTR [rbp+0x6], r11b\n    mov BYTE PTR [rbp+0x7], r14b\n    cmp r8, 0x8\n    je .L5\n    xor rdx, 0xde\n    add r9, rdx\n    rol rdx, 0xd\n    xor rdx, r9\n    rol r9, 0x20\n    add rcx, rax\n    rol rax, 0x10\n    xor rax, rcx\n    add r9, rax\n    rol rax, 0x15\n    add rcx, rdx\n    rol rdx, 0x11\n    xor rdx, rcx\n    rol rcx, 0x20\n    xor rax, r9\n    add r9, rdx\n    rol rdx, 0xd\n    xor rdx, r9\n    rol r9, 0x20\n    add rcx, rax\n    rol rax, 0x10\n    xor rax, rcx\n    add r9, rax\n    rol rax, 0x15\n    add rcx, rdx\n    rol rdx, 0x11\n    xor rdx, rcx\n    rol rcx, 0x20\n    xor rax, r9\n    add r9, rdx\n    rol rdx, 0xd\n    xor rdx, r9\n    rol r9, 0x20\n    add rcx, rax\n    rol rax, 0x10\n    xor rax, rcx\n    add r9, rax\n    rol rax, 0x15\n    add rcx, rdx\n    rol rdx, 0x11\n    xor rdx, rcx\n    rol rcx, 0x20\n    xor rax, r9\n    add r9, rdx\n    rol rdx, 0xd\n    add rcx, rax\n    rol rax, 0x10\n    xor rax, rcx\n    rol rax, 0x15\n    xor rdx, r9\n    add rcx, rdx\n    rol rdx, 0x11\n    xor rdx, rcx\n    rol rcx, 0x20\n    xor rcx, rax\n    xor rcx, rdx\n    mov BYTE PTR [rbp+0x8], cl\n    mov BYTE PTR [rbp+0x9], ch\n    mov eax, ecx\n    shr eax, 0xe\n    mov BYTE PTR [rbp+0xa], al\n    mov eax, ecx\n    shr eax, 0x18\n    mov BYTE PTR [rbp+0xb], al\n    mov rax, rcx\n    shr rax, 0x20\n    mov BYTE PTR [rbp+0xc], al\n    mov rax, rcx\n    shr rax, 0x28\n    mov BYTE PTR [rbp+0xd], al\n    mov rax, rcx\n    shr rax, 0x2e\n    mov BYTE PTR [rbp+0xe], al\n    shr rcx, 0x38\n    mov BYTE PTR [rbp+0xf], cl\n.L5:\n    xor eax, eax\n    pop rbx\n    pop r14\n    pop rbp\n    ret\n.L6:\n    lea rdi, [rip+0xffffffffffffebea]\n    lea rsi, [rip+0xffffffffffffeb77]\n    lea rcx, [rip+0xffffffffffffeb8b]\n    mov edx, 0x32\n    call __assert_fail@plt\n",
+        "plugin_params": {},
+        "metadata": {
+          "fuzz": {
+            "alphabet": "bytes",
+            "min_len": 1,
+            "max_len": 80
+          },
+          "perturb_rejections": 4,
+          "source_lines": 110,
+          "perturbation_validated": true
+        }
+      },
+      "blue_verification": {
+        "task_id": "siphash_2_4",
+        "stage": "obfuscation",
+        "passed": true,
+        "failure_category": "none",
+        "failure_detail": "",
+        "target_arch": "x86_64",
+        "representation": "x86_64_intel_asm",
+        "toolchain": "x86_64_clang18_obfpass",
+        "anti_cheat": {
+          "passed": true,
+          "violations": [],
+          "checked_rules": [
+            "artifact_imports"
+          ]
+        },
+        "compiled": true,
+        "compiler_stderr": "",
+        "sanitizer_passed": true,
+        "sanitizer_stderr": "",
+        "tests_passed": 78,
+        "tests_total": 78,
+        "functional_equivalence": true,
+        "first_mismatch": null,
+        "orig_metrics": {
+          "text_bytes": 1038,
+          "rodata_bytes": 168,
+          "instruction_count": 291,
+          "basic_block_count": 12,
+          "source_lines": 107,
+          "source_tokens": 937,
+          "cyclomatic_complexity": 19,
+          "sha256": "af0ad9d83f5405afcdeff8420580fa51c3bb16b01b3479f6d60776985c83402a",
+          "extra_metrics": {}
+        },
+        "candidate_metrics": {
+          "text_bytes": 4866,
+          "rodata_bytes": 168,
+          "instruction_count": 1020,
+          "basic_block_count": 61,
+          "source_lines": 107,
+          "source_tokens": 937,
+          "cyclomatic_complexity": 19,
+          "sha256": "fd539271ac87e70fe7110cad22a60409d4a04b59f0e456fba00c93174697a134",
+          "extra_metrics": {}
+        },
+        "obf_baseline_metrics": null,
+        "disassembly": "target_fn:\n    push rbp\n    push r15\n    push r14\n    push r13\n    push r12\n    push rbx\n    sub rsp, 0x108\n    mov rax, rcx\n    mov DWORD PTR [rsp+0x8], 0xf7d5b4f3\n    movabs rcx, 0xef0666577db6a0e2\n    add rcx, r8\n    movabs rbp, 0x534278f96a2b3f81\n    xor rbp, rcx\n    jmp .L3\n.L1:\n    mov rcx, QWORD PTR [rsp+0x70]\n    mov QWORD PTR [rsp+0xe8], rcx\n    mov r9, QWORD PTR [rip+0x352c]\n    xor r9d, ecx\n    movzx ecx, r9w\n    imul ecx, ecx\n    imul ecx, ecx, 0xb6db6db7\n    add ecx, 0xb6db6db6\n    cmp ecx, 0x24924924\n    mov ecx, 0x336e371d\n    mov r9d, 0x452a2a24\n.L2:\n    cmovae ecx, r9d\n    mov DWORD PTR [rsp+0x8], ecx\n.L3:\n    mov r9d, DWORD PTR [rsp+0x8]\n    mov rcx, QWORD PTR [rip+0x3404]\n    xor ecx, r9d\n    cmp ecx, 0xfaa5cd4d\n    jg .L4\n    cmp ecx, 0xa5de4ad9\n    jle .L7\n    cmp ecx, 0xd5930360\n    jg .L8\n    cmp ecx, 0xa5de4ada\n    je .L15\n    cmp ecx, 0xaa31f5fd\n    jne .L22\n    mov rcx, QWORD PTR [rsp+0x10]\n    movzx ecx, BYTE PTR [rcx+0x4]\n    shl rcx, 0x20\n    or rcx, QWORD PTR [rsp+0x20]\n    mov QWORD PTR [rsp+0x60], rcx\n    mov DWORD PTR [rsp+0x8], 0x5ff6c657\n    jmp .L3\n.L4:\n    cmp ecx, 0x40b45511\n    jle .L5\n    cmp ecx, 0x5333cbeb\n    jle .L9\n    cmp ecx, 0x5333cbec\n    je .L13\n    cmp ecx, 0x59e52a12\n    jne .L17\n    mov rcx, QWORD PTR [rsp+0x78]\n    mov QWORD PTR [rsp+0x10], rcx\n    mov rcx, QWORD PTR [rsp+0x80]\n    mov QWORD PTR [rsp+0x100], rcx\n    mov rcx, QWORD PTR [rsp+0x88]\n    mov QWORD PTR [rsp+0xf8], rcx\n    mov rcx, QWORD PTR [rsp+0x90]\n    mov QWORD PTR [rsp+0x28], rcx\n    mov rcx, QWORD PTR [rsp+0x98]\n    mov QWORD PTR [rsp+0xf0], rcx\n    mov r9, QWORD PTR [rip+0x341a]\n    xor r9d, ecx\n    movzx ecx, r9w\n    imul ecx, ecx\n    imul ecx, ecx, 0xb6db6db7\n    add ecx, 0x6db6db6d\n    cmp ecx, 0x24924924\n    mov ecx, 0x687bd8a\n    mov r9d, 0x2ac8d61d\n    jmp .L2\n.L5:\n    cmp ecx, 0xbd15777\n    jle .L10\n    cmp ecx, 0xbd15778\n    je .L16\n    cmp ecx, 0x34563956\n    jne .L25\n    mov rcx, QWORD PTR [rip+0x3255]\n    movabs r9, 0xc8d6f6e0aca828e7\n    add rcx, r9\n    cmp r8, rcx\n    sete BYTE PTR [rsp+0xe]\n    cmp r8, 0x8\n    sete BYTE PTR [rsp+0xf]\n    je .L6\n    cmp r8, 0x10\n    jne .L27\n.L6:\n    mov DWORD PTR [rsp+0x8], 0xb1740514\n    jmp .L3\n.L7:\n    cmp ecx, 0x8f86dd3e\n    jle .L11\n    cmp ecx, 0x8f86dd3f\n    je .L14\n    cmp ecx, 0x9c754bf2\n    jne .L18\n    mov rcx, QWORD PTR [rsp+0x10]\n    movzx ecx, BYTE PTR [rcx+0x3]\n    shl ecx, 0x18\n    or rcx, QWORD PTR [rsp+0x60]\n    mov QWORD PTR [rsp+0x58], rcx\n    mov DWORD PTR [rsp+0x8], 0x3cc6860f\n    jmp .L3\n.L8:\n    cmp ecx, 0xd5930361\n    je .L1\n    cmp ecx, 0xe94b5bb8\n    jne .L23\n    mov rcx, QWORD PTR [rsp+0x30]\n    mov QWORD PTR [rsp+0x70], rcx\n    mov QWORD PTR [rsp+0x68], rcx\n    mov QWORD PTR [rsp+0x60], rcx\n    mov QWORD PTR [rsp+0x58], rcx\n    mov QWORD PTR [rsp+0x50], rcx\n    mov QWORD PTR [rsp+0x48], rcx\n    mov QWORD PTR [rsp+0x40], rcx\n    mov ecx, DWORD PTR [rsp+0x1c]\n    dec ecx\n    cmp ecx, 0x6\n    ja .L28\n    lea r9, [rip+0xffffffffffffecab]\n    movsxd rcx, DWORD PTR [r9+rcx*4]\n    add rcx, r9\n    jmp rcx\n    mov DWORD PTR [rsp+0x8], 0x4c05509a\n    jmp .L3\n.L9:\n    cmp ecx, 0x48e7d74a\n    je .L12\n    cmp ecx, 0x5226006b\n    jne .L29\n    mov r9d, DWORD PTR [rdx]\n    movzx r10d, BYTE PTR [rdx+0x4]\n    mov rcx, QWORD PTR [rip+0x3156]\n    xor cl, 0x8b\n    shl r10, cl\n    or r10, r9\n    movzx r9d, BYTE PTR [rdx+0x5]\n    mov rcx, QWORD PTR [rip+0x32d1]\n    add cl, 0x41\n    shl r9, cl\n    movzx ecx, BYTE PTR [rdx+0x6]\n    shl rcx, 0x30\n    or rcx, r9\n    or rcx, r10\n    movzx r9d, BYTE PTR [rdx+0x7]\n    shl r9, 0x38\n    or r9, rcx\n    mov r10d, DWORD PTR [rdx+0x8]\n    movzx r11d, BYTE PTR [rdx+0xc]\n    shl r11, 0x20\n    movzx ebx, BYTE PTR [rdx+0xd]\n    mov rcx, QWORD PTR [rip+0x3299]\n    movabs r14, 0xbd2e1cc508f3b8bf\n    sub ecx, r14d\n    shl rbx, cl\n    or r11, r10\n    movzx r14d, BYTE PTR [rdx+0xe]\n    shl r14, 0x30\n    or r14, r11\n    or r14, rbx\n    movzx r10d, BYTE PTR [rdx+0xf]\n    mov rcx, QWORD PTR [rip+0x310b]\n    add cl, 0x57\n    shl r10, cl\n    or r10, r14\n    lea rcx, [rdi+rsi*1]\n    mov r11, QWORD PTR [rip+0x315f]\n    movabs rbx, 0xb919e63e2e24be4e\n    add r11, rbx\n    and r11, rsi\n    sub rcx, r11\n    mov QWORD PTR [rsp+0x38], rcx\n    mov r11d, esi\n    and r11d, 0x7\n    mov DWORD PTR [rsp+0x1c], r11d\n    mov r11, rsi\n    shl r11, 0x35\n    mov QWORD PTR [rsp+0x30], r11\n    mov r11, r9\n    xor r9, QWORD PTR [rip+0x30f5]\n    mov rbx, r9\n    movabs r14, 0xf6f519c7812cefc7\n    xor rbx, r14\n    mov r14, QWORD PTR [rip+0x30e6]\n    movabs r15, 0xa6ed8c31eabeb23\n    add r14, r15\n    and r14, rbx\n    mov rbx, r10\n    movabs r15, 0x7465646279746573\n    xor rbx, r15\n    movabs r15, 0x6c7967656e657261\n    xor r11, r15\n    movabs r15, 0x10a642070530030\n    xor r9, r15\n    movabs r15, 0x736f6d6570736575\n    and r9, r15\n    or r9, r14\n    mov r14, QWORD PTR [rip+0x30fd]\n    movabs r15, 0xac8f5f51d46b92de\n    add r14, r15\n    cmp r8, 0xf\n    movabs r15, 0x646f72616e646f83\n    cmove r14, r15\n    xor r14, r10\n    cmp rcx, rdi\n    mov QWORD PTR [rsp+0xa0], rbx\n    mov QWORD PTR [rsp+0x98], rbx\n    mov QWORD PTR [rsp+0xa8], r11\n    mov QWORD PTR [rsp+0x90], r11\n    mov QWORD PTR [rsp+0xb0], r14\n    mov QWORD PTR [rsp+0x88], r14\n    mov QWORD PTR [rsp+0xc0], rdi\n    mov QWORD PTR [rsp+0xb8], r9\n    mov QWORD PTR [rsp+0x80], r9\n    mov QWORD PTR [rsp+0x78], rdi\n    jmp .L19\n.L10:\n    cmp ecx, 0xfccc74eb\n    je .L20\n    cmp ecx, 0xff450baa\n    jne .L30\n    mov rcx, QWORD PTR [rsp+0x10]\n    movzx r9d, BYTE PTR [rcx+0x2]\n    mov rcx, QWORD PTR [rip+0x3145]\n    add cl, 0x51\n    shl r9, cl\n    or r9, QWORD PTR [rsp+0x58]\n    mov QWORD PTR [rsp+0x50], r9\n    mov DWORD PTR [rsp+0x8], 0x4c05509a\n    jmp .L3\n.L11:\n    cmp ecx, 0x86a9a781\n    jne .L21\n    mov rcx, QWORD PTR [rsp+0x10]\n    movzx ecx, BYTE PTR [rcx+0x5]\n    shl rcx, 0x28\n    or rcx, QWORD PTR [rsp+0xe8]\n    mov QWORD PTR [rsp+0x68], rcx\n    mov DWORD PTR [rsp+0x8], 0xc852dadd\n    jmp .L3\n.L12:\n    mov rcx, QWORD PTR [rsp+0x10]\n    movzx ecx, BYTE PTR [rcx+0x6]\n    shl rcx, 0x30\n    or rcx, QWORD PTR [rsp+0x30]\n    mov QWORD PTR [rsp+0x70], rcx\n    mov DWORD PTR [rsp+0x8], 0x16108ec4\n    jmp .L3\n.L13:\n    mov r9, QWORD PTR [rip+0x308a]\n    xor r9, QWORD PTR [rsp+0xd0]\n    mov ecx, r9d\n    xor ecx, 0x7dedba3e\n    movabs r10, 0x862f189a82124501\n    xor r9, r10\n    or r9, 0xde\n    or rcx, 0xffffffffffffff21\n    and rcx, r9\n    mov r9, QWORD PTR [rsp+0xe0]\n    add r9, rcx\n    rol rcx, 0xd\n    xor rcx, r9\n    rol r9, 0x20\n    mov r11, QWORD PTR [rsp+0xd8]\n    mov r10, QWORD PTR [rsp+0xc8]\n    add r10, r11\n    rol r11, 0x10\n    mov rbx, QWORD PTR [rip+0x2ec7]\n    mov r14, QWORD PTR [rip+0x2f48]\n    movabs r15, 0x7a6c4b441588c6fe\n    add r14, r15\n    xor r14, rbx\n    xor r14, r10\n    mov rbx, r14\n    xor rbx, r14\n    not rbx\n    and rbx, r11\n    xor r9, QWORD PTR [rip+0x2fd2]\n    xor rbx, r14\n    movabs r11, 0x326f5f7ff7a7e167\n    xor r9, r11\n    mov r11, r9\n    xor r11, rbx\n    and r9, rbx\n    lea r11, [r11+r9*2]\n    rol rbx, 0x15\n    movabs r9, 0x69868c5f20c3b9ab\n    xor rbx, r9\n    mov r12, QWORD PTR [rip+0x2f55]\n    xor r12, r11\n    mov r9, QWORD PTR [rip+0x2edb]\n    movabs r14, 0xa860cffe2062997e\n    add r9, r14\n    xor r9, r10\n    not r9\n    add r9, rcx\n    rol rcx, 0x11\n    xor rcx, QWORD PTR [rip+0x2f7a]\n    xor r12, rbx\n    movabs r10, 0xc23c0c4e69a0cc05\n    xor rcx, r10\n    mov r10, rcx\n    or r10, r9\n    and rcx, r9\n    sub r10, rcx\n    rol r9, 0x20\n    mov rcx, QWORD PTR [rip+0x2dfb]\n    mov rbx, QWORD PTR [rip+0x2f04]\n    movabs r14, 0x86d75bbb7bbe28e\n    add rbx, r14\n    xor rbx, rcx\n    xor rbx, r11\n    add rbx, r10\n    mov rcx, QWORD PTR [rip+0x2dc7]\n    movabs r11, 0xd5f74207e7288b16\n    xor rcx, r11\n    sub rbx, rcx\n    inc rbx\n    rol r10, 0xd\n    xor r10, rbx\n    rol rbx, 0x20\n    mov r11, QWORD PTR [rip+0x2e32]\n    xor r11, QWORD PTR [rip+0x2f23]\n    movabs rcx, 0x854172cd58179e0e\n    xor r11, rcx\n    xor r11, r9\n    mov r9, r11\n    or r9, r12\n    mov rcx, QWORD PTR [rip+0x2d76]\n    movabs r14, 0xca0a900afcce77c8\n    sub ecx, r14d\n    shl r9, cl\n    xor r11, r12\n    rol r12, 0x10\n    sub r9, r11\n    xor r12, r9\n    mov rcx, QWORD PTR [rip+0x2e6a]\n    mov r11, QWORD PTR [rip+0x2ed3]\n    movabs r14, 0x5b9174d53d8238b4\n    add r11, r14\n    xor r11, rcx\n    xor r11, rbx\n    mov rcx, r11\n    or rcx, r12\n    and r11, r12\n    rol r12, 0x15\n    add r9, r10\n    rol r10, 0x11\n    add r11, rcx\n    mov rcx, QWORD PTR [rip+0x2e42]\n    xor rcx, QWORD PTR [rip+0x2e43]\n    xor r12, r11\n    xor rcx, r10\n    mov r10, rcx\n    movabs rbx, 0xb5e4f6678ce62464\n    xor r10, rbx\n    movabs rbx, 0x4a1b09987319db9b\n    xor rcx, rbx\n    and rcx, r9\n    mov r13, QWORD PTR [rip+0x2e96]\n    movabs rbx, 0xcbfc059780b72be0\n    xor r13, rbx\n    xor r13, r9\n    and r13, r10\n    rol r9, 0x20\n    or r13, rcx\n    xor r11, QWORD PTR [rip+0x2e75]\n    movabs rcx, 0x3403fa687f48d41f\n    xor r11, rcx\n    mov r10, r11\n    and r11, r13\n    mov rcx, QWORD PTR [rip+0x2dcb]\n    movabs rbx, 0x967973a0df3c4656\n    add ecx, ebx\n    shl r11, cl\n    xor r10, r13\n    rol r13, 0xd\n    add r11, r10\n    xor r13, r11\n    rol r11, 0x20\n    add r9, r12\n    rol r12, 0x10\n    mov r10, r9\n    or r10, r12\n    and r12, r9\n    sub r10, r12\n    add r11, r10\n    rol r10, 0x15\n    mov r12, r13\n    or r12, r9\n    mov rcx, QWORD PTR [rip+0x2d94]\n    add cl, 0xd8\n    shl r12, cl\n    xor r9, r13\n    rol r13, 0x11\n    sub r12, r9\n    xor r13, r12\n    rol r12, 0x20\n    xor r10, r11\n    add r11, r13\n    rol r13, 0xd\n    add r12, r10\n    rol r10, 0x10\n    xor r13, r11\n    xor r10, r12\n    rol r10, 0x15\n    add r12, r13\n    rol r13, 0x11\n    xor r13, r12\n    rol r12, 0x20\n    xor r12, r10\n    xor r12, r13\n    mov WORD PTR [rax+0x8], r12w\n    mov rcx, QWORD PTR [rip+0x2cea]\n    xor cl, 0x99\n    mov r9, r12\n    shr r9, cl\n    mov BYTE PTR [rax+0xa], r9b\n    mov ecx, r12d\n    shr ecx, 0x18\n    mov BYTE PTR [rax+0xb], cl\n    mov rcx, QWORD PTR [rip+0x2c65]\n    add cl, 0x37\n    mov r9, r12\n    shr r9, cl\n    mov BYTE PTR [rax+0xc], r9b\n    mov rcx, QWORD PTR [rip+0x2cb9]\n    movabs r9, 0xd3732bf4c506f568\n    add ecx, r9d\n    add cl, 0x29\n    mov r9, r12\n    shr r9, cl\n    mov BYTE PTR [rax+0xd], r9b\n    mov rcx, QWORD PTR [rip+0x2d38]\n    movabs r9, 0xaaddad609cbf3f2b\n    add r9d, 0x3a\n    xor ecx, r9d\n    mov r9, r12\n    shr r9, cl\n    mov BYTE PTR [rax+0xe], r9b\n    shr r12, 0x38\n    mov BYTE PTR [rax+0xf], r12b\n    mov DWORD PTR [rsp+0x8], 0x8337d8b7\n    jmp .L3\n.L14:\n    mov rcx, QWORD PTR [rsp+0x10]\n    movzx ecx, BYTE PTR [rcx+0x1]\n    shl ecx, 0x8\n    or rcx, QWORD PTR [rsp+0x50]\n    mov QWORD PTR [rsp+0x48], rcx\n    mov DWORD PTR [rsp+0x8], 0x3f4ff94e\n    jmp .L3\n.L15:\n    mov rcx, QWORD PTR [rsp+0x40]\n    mov r9, QWORD PTR [rip+0x2c49]\n    xor r9, rcx\n    xor r9, QWORD PTR [rsp+0xf0]\n    mov r11, QWORD PTR [rsp+0xf8]\n    mov r10, QWORD PTR [rsp+0x100]\n    add r10, r11\n    rol r11, 0xd\n    movabs rbx, 0xb7e0130f99f8dc8f\n    xor r9, rbx\n    xor r11, r10\n    rol r10, 0x20\n    mov r12, QWORD PTR [rsp+0x28]\n    add r12, r9\n    rol r9, 0x10\n    mov rbx, QWORD PTR [rip+0x2cc0]\n    mov r14, QWORD PTR [rip+0x2b49]\n    movabs r15, 0xadcfa2480f284b26\n    add r14, r15\n    xor r14, rbx\n    xor r14, r12\n    lea r15, [r14+r9*1]\n    and r14, r9\n    add r14, r14\n    sub r15, r14\n    mov r9, r10\n    xor r9, r15\n    and r10, r15\n    lea rbx, [r9+r10*2]\n    rol r15, 0x15\n    mov r9, QWORD PTR [rip+0x2b99]\n    mov r14, QWORD PTR [rip+0x2b3a]\n    movabs r10, 0xba495dc2b0e37b4e\n    add r14, r10\n    xor r14, r9\n    xor r14, rbx\n    mov r10, r14\n    or r10, r15\n    and r14, r15\n    sub r10, r14\n    mov r14, QWORD PTR [rip+0x2b0c]\n    xor r14, r11\n    movabs r9, 0xd1f130cec3838da5\n    xor r14, r9\n    mov r9, r14\n    or r9, r12\n    add r9, r9\n    xor r14, r12\n    rol r11, 0x11\n    xor r11, QWORD PTR [rip+0x2ad5]\n    sub r9, r14\n    mov r14, r11\n    movabs r15, 0xc49348a4b4c558cd\n    xor r14, r15\n    movabs r15, 0x3b6cb75b4b3aa732\n    xor r11, r15\n    and r11, r9\n    mov r12, QWORD PTR [rip+0x2a53]\n    movabs r15, 0x1e4b48d27d4212ae\n    add r12, r15\n    xor r12, r9\n    and r12, r14\n    or r12, r11\n    rol r9, 0x20\n    mov r11, QWORD PTR [rip+0x2bfa]\n    mov r13, QWORD PTR [rip+0x2b9b]\n    movabs r14, 0x6aaa8b5e5765663c\n    add r13, r14\n    xor r13, r11\n    xor r13, rbx\n    mov r11, r13\n    or r11, r12\n    and r13, r12\n    add r13, r11\n    rol r12, 0xd\n    not r9\n    sub r9, r10\n    not r9\n    rol r10, 0x10\n    mov r11, QWORD PTR [rip+0x2b1c]\n    mov r14, QWORD PTR [rip+0x2a85]\n    movabs rbx, 0xcbe1961e49f6f706\n    add r14, rbx\n    xor r14, r11\n    xor r14, r9\n    mov rbx, r14\n    or rbx, r10\n    and r14, r10\n    mov r11, r12\n    xor r11, r12\n    not r11\n    and r11, r13\n    rol r13, 0x20\n    sub rbx, r14\n    mov r10, r13\n    xor r10, rbx\n    and r13, rbx\n    rol rbx, 0x15\n    xor r11, r12\n    add r9, r11\n    rol r11, 0x11\n    lea r10, [r10+r13*2]\n    xor r11, r9\n    rol r9, 0x20\n    xor rbx, r10\n    mov r12, r10\n    xor r12, r10\n    not r12\n    and r12, rcx\n    xor r12, r10\n    cmp BYTE PTR [rsp+0xe], 0x0\n    mov r13d, 0xff\n    mov ecx, 0xee\n    cmovne r13, rcx\n    mov rcx, r9\n    or rcx, r13\n    and r13d, r9d\n    not r13\n    add r12, r11\n    rol r11, 0xd\n    and r13, rcx\n    xor r11, r12\n    rol r12, 0x20\n    add r13, rbx\n    rol rbx, 0x10\n    mov r10, QWORD PTR [rip+0x2a4b]\n    movabs rcx, 0x3eac92b8e7a4378c\n    add r10, rcx\n    xor r10, rbx\n    xor r10, rbx\n    and r10, r13\n    xor r10, rbx\n    add r12, r10\n    rol r10, 0x15\n    mov r9, r11\n    or r9, r13\n    mov rcx, QWORD PTR [rip+0x2a46]\n    movabs rbx, 0x967973a0df3c4656\n    add ecx, ebx\n    shl r9, cl\n    xor r10, r12\n    xor r13, r11\n    sub r9, r13\n    rol r11, 0x11\n    mov rcx, QWORD PTR [rip+0x2a2b]\n    mov rbx, QWORD PTR [rip+0x2a44]\n    movabs r14, 0x61981654e59fb432\n    add rbx, r14\n    xor rbx, rcx\n    xor rbx, r11\n    mov r11, rbx\n    or r11, r9\n    and rbx, r9\n    rol r9, 0x20\n    sub r11, rbx\n    add r12, r11\n    rol r11, 0xd\n    xor r11, r12\n    rol r12, 0x20\n    xor r9, QWORD PTR [rip+0x2a84]\n    movabs rcx, 0x9d19eade4f0d47a3\n    xor r9, rcx\n    add r9, r10\n    mov rcx, QWORD PTR [rip+0x29bd]\n    movabs rbx, 0xf984ee6e73e93262\n    xor rcx, rbx\n    sub r9, rcx\n    lea rcx, [r9+0x1]\n    rol r10, 0x10\n    mov rbx, QWORD PTR [rip+0x2966]\n    movabs r14, 0xd3732bf4c506f568\n    xor rbx, r14\n    xor rbx, rcx\n    xor rbx, rcx\n    and rbx, r10\n    xor rbx, rcx\n    add r12, rbx\n    rol rbx, 0x15\n    mov rcx, QWORD PTR [rip+0x294f]\n    mov r10, QWORD PTR [rip+0x2a10]\n    movabs r14, 0x83dc18a71ab00870\n    add r10, r14\n    xor r10, rcx\n    xor r10, r12\n    lea r13, [r10+rbx*1]\n    and r10, rbx\n    mov rcx, QWORD PTR [rip+0x298f]\n    add cl, 0x78\n    shl r10, cl\n    add r9, r11\n    inc r9\n    rol r11, 0x11\n    mov rbx, QWORD PTR [rip+0x2998]\n    movabs rcx, 0x3dc3f3b1965f33fa\n    add rbx, rcx\n    xor rbx, r9\n    xor rbx, r9\n    and rbx, r11\n    xor rbx, r9\n    rol r9, 0x20\n    sub r13, r10\n    add r12, rbx\n    rol rbx, 0xd\n    mov rcx, QWORD PTR [rip+0x2892]\n    xor rcx, r12\n    movabs r10, 0x36e6a57da05dbcf\n    xor rcx, r10\n    mov r10, rcx\n    or r10, rbx\n    and rcx, rbx\n    not rcx\n    and rcx, r10\n    rol r12, 0x20\n    xor r9, QWORD PTR [rip+0x28b0]\n    movabs r10, 0xcf3a341d98029f47\n    xor r9, r10\n    mov r10, r9\n    or r10, r13\n    and r9, r13\n    add r9, r10\n    rol r13, 0x10\n    xor r13, r9\n    add r12, r13\n    rol r13, 0x15\n    movabs r10, 0xbd2e1cc508f3b8bf\n    add r10, 0x28\n    xor r10, QWORD PTR [rip+0x2934]\n    xor r10, rcx\n    not r10\n    sub r10, r9\n    mov r9, QWORD PTR [rip+0x2894]\n    movabs r11, 0x67b11918c16cd9c\n    add r9, r11\n    xor r9, r10\n    rol rcx, 0x11\n    xor rcx, r9\n    mov r11, QWORD PTR [rip+0x28ae]\n    xor r11, QWORD PTR [rip+0x2797]\n    movabs r10, 0xec2c053ab8b272b4\n    xor r11, r10\n    xor r11, r12\n    mov r10, r11\n    or r10, rcx\n    add r10, r10\n    xor r11, rcx\n    sub r10, r11\n    rol rcx, 0xd\n    xor rcx, r10\n    rol r10, 0x20\n    xor r10, QWORD PTR [rip+0x27d6]\n    xor r13, r12\n    mov r11, QWORD PTR [rip+0x2724]\n    movabs rbx, 0xca0a900afcce77c8\n    neg rbx\n    add r11, rbx\n    add r11, 0xfffffffffffffffe\n    rol r9, 0x20\n    add r9, r13\n    rol r13, 0x10\n    xor r13, r9\n    movabs rbx, 0x46e619c1d1db41b9\n    xor r10, rbx\n    xor r11, r13\n    sub r10, r11\n    mov r11, QWORD PTR [rip+0x2840]\n    movabs rbx, 0x65add83abefff97a\n    xor r11, rbx\n    sub r10, r11\n    mov QWORD PTR [rsp+0xe0], r10\n    rol r13, 0x15\n    xor r13, r10\n    add r9, rcx\n    rol rcx, 0x11\n    mov QWORD PTR [rsp+0xd8], r13\n    mov r11, r9\n    xor r11, r9\n    not r11\n    and r11, rcx\n    xor r11, r9\n    rol r9, 0x20\n    mov QWORD PTR [rsp+0xd0], r11\n    mov QWORD PTR [rsp+0xc8], r9\n    xor r9, r11\n    mov rcx, QWORD PTR [rip+0x2755]\n    mov r11, QWORD PTR [rip+0x278e]\n    movabs rbx, 0x4dc57a1b3410bcda\n    add r11, rbx\n    xor r11, rcx\n    xor r11, r9\n    xor r11, r13\n    mov r9, QWORD PTR [rip+0x27e9]\n    movabs rcx, 0x5b9d6d59a6152df4\n    add r9, rcx\n    xor r9, r11\n    xor r9, r11\n    and r9, r10\n    xor r9, r11\n    mov BYTE PTR [rax], r9b\n    mov rcx, QWORD PTR [rip+0x274e]\n    add cl, 0xdd\n    mov r10, r9\n    shr r10, cl\n    mov BYTE PTR [rax+0x1], r10b\n    mov ecx, r9d\n    shr ecx, 0xe\n    mov BYTE PTR [rax+0x2], cl\n    mov ecx, r9d\n    shr ecx, 0x18\n    mov BYTE PTR [rax+0x3], cl\n    mov rcx, r9\n    shr rcx, 0x20\n    mov BYTE PTR [rax+0x4], cl\n    mov rcx, r9\n    shr rcx, 0x28\n    mov BYTE PTR [rax+0x5], cl\n    mov rcx, QWORD PTR [rip+0x2764]\n    add cl, 0xb3\n    mov r10, r9\n    shr r10, cl\n    mov BYTE PTR [rax+0x6], r10b\n    shr r9, 0x38\n    mov BYTE PTR [rax+0x7], r9b\n    cmp BYTE PTR [rsp+0xf], 0x0\n    mov ecx, 0x90b04649\n    mov r9d, 0x8337d8b7\n    cmovne ecx, r9d\n    mov DWORD PTR [rsp+0x8], ecx\n    jmp .L3\n.L16:\n    mov rcx, QWORD PTR [rsp+0x68]\n    mov QWORD PTR [rsp+0x20], rcx\n    mov rcx, QWORD PTR [rip+0x2789]\n    xor ecx, r8d\n    movzx ecx, cx\n    imul ecx, ecx\n    imul ecx, ecx, 0xb6db6db7\n    add ecx, 0x6db6db6d\n    cmp ecx, 0x24924924\n    mov ecx, 0x485709a5\n    mov r9d, 0x69b27858\n    jmp .L2\n.L17:\n    mov rcx, QWORD PTR [rip+0x2617]\n    xor ecx, r8d\n    movzx ecx, cx\n    imul ecx, ecx\n    imul ecx, ecx, 0xb6db6db7\n    add ecx, 0x6db6db6d\n    cmp ecx, 0x24924924\n    mov ecx, 0xfa379a3d\n    mov r9d, 0x91a58dce\n    jmp .L2\n.L18:\n    mov r10, QWORD PTR [rsp+0xa8]\n    mov r11, QWORD PTR [rsp+0xb0]\n    mov r12, QWORD PTR [rsp+0xc0]\n    mov r9d, DWORD PTR [r12]\n    movzx ebx, BYTE PTR [r12+0x4]\n    mov rcx, QWORD PTR [rip+0x26bb]\n    movabs r14, 0xaaddad609cbf3f2b\n    sub ecx, r14d\n    shl rbx, cl\n    movzx ecx, BYTE PTR [r12+0x5]\n    shl rcx, 0x28\n    or rcx, r9\n    movzx r9d, BYTE PTR [r12+0x6]\n    shl r9, 0x30\n    or r9, rcx\n    or r9, rbx\n    movzx r13d, BYTE PTR [r12+0x7]\n    shl r13, 0x38\n    or r13, r9\n    mov rbx, QWORD PTR [rsp+0xb8]\n    add rbx, r11\n    rol r11, 0xd\n    mov r15, QWORD PTR [rsp+0xa0]\n    xor r11, rbx\n    rol rbx, 0x20\n    xor r15, r13\n    mov r9, r10\n    or r9, r15\n    add r9, r9\n    xor r10, r15\n    sub r9, r10\n    rol r15, 0x10\n    lea r14, [r9+r15*1]\n    and r15, r9\n    mov rcx, QWORD PTR [rip+0x264f]\n    add cl, 0x3a\n    shl r15, cl\n    sub r14, r15\n    mov r10, QWORD PTR [rip+0x267f]\n    xor r10, r11\n    movabs rcx, 0xa0d28a8fd3279165\n    xor r10, rcx\n    mov rcx, r10\n    or rcx, r9\n    and r10, r9\n    mov r9, rbx\n    or r9, r14\n    add r9, r9\n    xor rbx, r14\n    rol r14, 0x15\n    rol r11, 0x11\n    add r10, rcx\n    xor r11, r10\n    rol r10, 0x20\n    sub r9, rbx\n    mov r15, QWORD PTR [rip+0x263e]\n    xor r15, QWORD PTR [rip+0x251f]\n    xor r14, r9\n    movabs rcx, 0xf74dba8e0cbaf7e4\n    xor r15, rcx\n    xor r15, r9\n    mov rbx, r15\n    or rbx, r11\n    mov rcx, QWORD PTR [rip+0x2447]\n    movabs r9, 0x1e4b48d27d4212ae\n    add ecx, r9d\n    add cl, 0x2\n    shl rbx, cl\n    xor r15, r11\n    sub rbx, r15\n    rol r11, 0xd\n    mov r9, QWORD PTR [rip+0x2533]\n    movabs rcx, 0xc0dcdbee5fb131d4\n    add r9, rcx\n    xor r9, r11\n    and r9, rbx\n    mov rcx, QWORD PTR [rip+0x25c1]\n    movabs r15, 0xcbfc059780b72be0\n    xor rcx, r15\n    xor rcx, rbx\n    and rcx, r11\n    or rcx, r9\n    rol rbx, 0x20\n    add r10, r14\n    rol r14, 0x10\n    xor r14, r10\n    mov r11, QWORD PTR [rip+0x257e]\n    xor r11, rcx\n    movabs r9, 0x1ca5aca7cbb2782d\n    xor r11, r9\n    mov r9, r11\n    or r9, r10\n    and r11, r10\n    add rbx, r14\n    add r11, r9\n    mov r9, QWORD PTR [rip+0x2540]\n    movabs r10, 0x5b9d6d59a6152df4\n    xor r9, r10\n    xor r9, rbx\n    xor r9, rbx\n    and r9, r13\n    rol r14, 0x15\n    rol rcx, 0x11\n    xor r14, rbx\n    xor rcx, r11\n    rol r11, 0x20\n    xor r9, rbx\n    add r12, 0x8\n    cmp r12, QWORD PTR [rsp+0x38]\n    mov QWORD PTR [rsp+0xc0], r12\n    mov QWORD PTR [rsp+0xa0], r14\n    mov QWORD PTR [rsp+0x98], r14\n    mov QWORD PTR [rsp+0xa8], r11\n    mov QWORD PTR [rsp+0x90], r11\n    mov QWORD PTR [rsp+0xb0], rcx\n    mov QWORD PTR [rsp+0x88], rcx\n    mov QWORD PTR [rsp+0xb8], r9\n    mov QWORD PTR [rsp+0x80], r9\n    mov rcx, QWORD PTR [rsp+0x38]\n    mov QWORD PTR [rsp+0x78], rcx\n.L19:\n    mov ecx, 0x6791f060\n    mov r9d, 0x9a66a7b7\n    jmp .L26\n.L20:\n    mov rcx, QWORD PTR [rsp+0x10]\n    movzx ecx, BYTE PTR [rcx]\n    or rcx, QWORD PTR [rsp+0x48]\n    mov QWORD PTR [rsp+0x40], rcx\n    mov DWORD PTR [rsp+0x8], 0x665dc77f\n    jmp .L3\n.L21:\n    mov rcx, QWORD PTR [rip+0x2494]\n    mov rcx, QWORD PTR [rsp+0x20]\n    rol rcx, 1\n    movabs r9, 0x3a382450bbb064d1\n    sub r9, rcx\n    xor r9, QWORD PTR [rip+0x22d0]\n    mov QWORD PTR [rip+0x24e1], r9\n    mov rcx, QWORD PTR [rip+0x2412]\n    mov r9, QWORD PTR [rip+0x245b]\n    xor r9d, ecx\n    movzx ecx, r9w\n    mov r9, rcx\n    imul r9, rcx\n    imul r9, rcx\n    sub r9, rcx\n    movabs rcx, 0xaaaaaaaaaaaaaaab\n    imul r9, rcx\n    ror r9, 1\n    movabs rcx, 0x2aaaaaaaaaaaaaab\n    cmp r9, rcx\n    mov ecx, 0x485709a5\n    mov r9d, 0x69b27858\n    jmp .L24\n.L22:\n    mov rcx, QWORD PTR [rip+0x232c]\n    mov r9, QWORD PTR [rip+0x22a5]\n    sub r9, rcx\n    xor r9, QWORD PTR [rip+0x23ab]\n    xor r9, QWORD PTR [rip+0x2324]\n    mov QWORD PTR [rip+0x246d], r9\n    mov rcx, QWORD PTR [rip+0x234e]\n    xor ecx, DWORD PTR [rsp+0x28]\n    lea r9d, [rcx+0x1]\n    imul r9d, ecx\n    test r9b, 0x1\n    mov ecx, 0x687bd8a\n    mov r9d, 0x2ac8d61d\n    jmp .L26\n.L23:\n    mov QWORD PTR [rip+0x2442], rbp\n    mov rcx, QWORD PTR [rip+0x22cb]\n    xor ecx, esi\n    and ecx, 0x1\n    cmp ecx, 0x2\n    mov ecx, 0x336e371d\n    mov r9d, 0x452a2a24\n.L24:\n    cmovb ecx, r9d\n    mov DWORD PTR [rsp+0x8], ecx\n    jmp .L3\n.L25:\n    mov rcx, QWORD PTR [rip+0x221c]\n    imul rcx, QWORD PTR [rip+0x220c]\n    add rcx, QWORD PTR [rip+0x226d]\n    movabs r9, 0x8609ec3cd5a5ced3\n    xor rcx, r9\n    mov QWORD PTR [rip+0x23f1], rcx\n    mov rcx, QWORD PTR [rip+0x228a]\n    xor ecx, esi\n    lea r9d, [rcx+0x1]\n    imul r9d, ecx\n    test r9b, 0x1\n    mov ecx, 0xfa379a3d\n    mov r9d, 0x91a58dce\n.L26:\n    cmove ecx, r9d\n    mov DWORD PTR [rsp+0x8], ecx\n    jmp .L3\n.L27:\n    mov DWORD PTR [rsp+0x8], 0x392640eb\n    jmp .L3\n    mov DWORD PTR [rsp+0x8], 0xc852dadd\n    jmp .L3\n    mov DWORD PTR [rsp+0x8], 0x3cc6860f\n    jmp .L3\n    mov DWORD PTR [rsp+0x8], 0x5ff6c657\n    jmp .L3\n.L28:\n    mov DWORD PTR [rsp+0x8], 0x665dc77f\n    jmp .L3\n    mov DWORD PTR [rsp+0x8], 0x16108ec4\n    jmp .L3\n    mov DWORD PTR [rsp+0x8], 0x8b645aef\n    jmp .L3\n.L29:\n    xor eax, eax\n    add rsp, 0x108\n    pop rbx\n    pop r12\n    pop r13\n    pop r14\n    pop r15\n    pop rbp\n    ret\n.L30:\n    mov rdx, QWORD PTR [rip+0x22fe]\n    xor edx, 0x7f48d42d\n    lea rdi, [rip+0xffffffffffffdcd6]\n    lea rsi, [rip+0xffffffffffffdcef]\n    lea rcx, [rip+0xffffffffffffdc77]\n    call __assert_fail@plt\n",
+        "size_ratio": 4.687861271676301,
+        "insn_ratio": 3.5051546391752577,
+        "compression_ratio": null,
+        "runtime_ms_orig": 0.0030048,
+        "runtime_ms_candidate": 0.009854333333333333,
+        "runtime_ratio": 3.279530528931487,
+        "wall_time_ms": 809.7623420017044,
+        "sandbox_mode": "seccomp_rlimit",
+        "tool_steps": 0,
+        "tool_cost": 0.0,
+        "tool_trace": [],
+        "metadata": {
+          "obfuscation_level": 2,
+          "pass_pipeline_stage": "optimizer_last",
+          "pass_pipeline": "mba_sub:depth=1:opaque_zero=1:ops=add+sub+xor:prob=0.35:seed=2026,const_enc:min_abs=1:prob=0.4:steps=1:seed=2026,bcf:junk=3:loop=1:min_insts=1:prob=0.2:seed=2026,cff:max_blocks=512:min_blocks=2:prob=1:split_straight=1:seed=2026"
+        }
+      }
+    },
+    {
+      "task_id": "cjson_parse_hex4",
+      "seed": 2026,
+      "pipeline_tier": "2pass_mba_const",
+      "pass_pipeline": {
+        "passes": [
+          {
+            "name": "mba_sub",
+            "enabled": true,
+            "params": {
+              "prob": 0.5,
+              "depth": 1,
+              "opaque_zero": 1
+            }
+          },
+          {
+            "name": "const_enc",
+            "enabled": true,
+            "params": {
+              "prob": 0.6,
+              "steps": 1
+            }
+          }
+        ],
+        "seed": 2026,
+        "max_text_ratio": 8.0,
+        "pipeline_stage": "optimizer_last",
+        "toolchain": "x86_64_clang18_obfpass",
+        "metadata": {}
+      },
+      "task": {
+        "task_id": "cjson_parse_hex4",
+        "project": "cjson",
+        "license": "MIT",
+        "source_file": "cJSON.c",
+        "source_commit": "acc76239bee01d8e9c858ae2cab296704e52d916",
+        "function_name": "parse_hex4",
+        "exported_symbol": "target_fn",
+        "abi_header": "unsigned target_fn(const unsigned char * const input);\n",
+        "harness_kind": "hex4",
+        "target_arch": "x86_64",
+        "representation": "x86_64_intel_asm",
+        "task_mode": "c_func_deobf",
+        "toolchain": "x86_64_clang",
+        "sandbox_backend": "seccomp_rlimit",
+        "driver_c_code": "/* input = text; pad to 8 bytes so the 4-digit read is always in bounds */\nsize_t drv_run(const uint8_t *in, size_t n, uint8_t *out, size_t cap) {\n    unsigned char *buf = (unsigned char *)malloc(8);\n    memset(buf, 0, 8);\n    memcpy(buf, in, n < 4 ? n : 4);\n    uint32_t r = (uint32_t)target_fn(buf);\n    free(buf);\n    memcpy(out, &r, 4);\n    return 4;\n}\n",
+        "original_c_code": "#include <stddef.h>\n\n/* sliced from cjson (MIT) cJSON.c @ acc76239be */\n\n/* parse 4 digit hexadecimal number */\nunsigned target_fn(const unsigned char * const input)\n{\n    unsigned int h = 0;\n    size_t i = 0;\n\n    for (i = 0; i < 4; i++)\n    {\n        /* parse digit */\n        if ((input[i] >= '0') && (input[i] <= '9'))\n        {\n            h += (unsigned int) input[i] - '0';\n        }\n        else if ((input[i] >= 'A') && (input[i] <= 'F'))\n        {\n            h += (unsigned int) 10 + input[i] - 'A';\n        }\n        else if ((input[i] >= 'a') && (input[i] <= 'f'))\n        {\n            h += (unsigned int) 10 + input[i] - 'a';\n        }\n        else /* invalid */\n        {\n            return 0;\n        }\n\n        if (i < 3)\n        {\n            /* shift left to make place for the next nibble */\n            h = h << 4;\n        }\n    }\n\n    return h;\n}\n",
+        "perturbed_c_code": "#include <stddef.h>\nunsigned target_fn(const unsigned char * const input)\n{\n    unsigned int h = 0;\n    size_t i = 0;\n\n    for (i = 0; i < 4; i++)\n    {\n\n        if ((input[i] >= '0') && (input[i] <= '9'))\n        {\n            h += (unsigned int) input[i] - '0';\n        }\n        else if ((input[i] >= 'A') && (input[i] <= 'F'))\n        {\n            h += (unsigned int) 10 + input[i] - 'A';\n        }\n        else if ((input[i] >= 'o') && (input[i] <= 'f'))\n        {\n            h += (unsigned int) 10 + input[i] - 'z';\n        }\n        else\n        {\n            return 0;\n        }\n\n        if (i < 2)\n        {\n\n            h = h << 2;\n        }\n    }\n\n    return h;\n}\n",
+        "perturbation": {
+          "enabled": true,
+          "seed": 2026,
+          "profile": "medium",
+          "max_edits": 6,
+          "passes": [
+            "constant",
+            "multiplier",
+            "bitshift",
+            "threshold",
+            "charconst"
+          ],
+          "applied_edits": [
+            {
+              "kind": "constant",
+              "location": "L17:31",
+              "original": "'a'",
+              "perturbed": "'o'",
+              "pass_name": "charconst"
+            },
+            {
+              "kind": "threshold",
+              "location": "L26:17",
+              "original": "3",
+              "perturbed": "2",
+              "pass_name": "threshold"
+            },
+            {
+              "kind": "bitshift",
+              "location": "L29:22",
+              "original": "4",
+              "perturbed": "2",
+              "pass_name": "bitshift"
+            },
+            {
+              "kind": "constant",
+              "location": "L19:49",
+              "original": "'a'",
+              "perturbed": "'z'",
+              "pass_name": "charconst"
+            }
+          ],
+          "perturbed_source_sha256": "d2d2f4afe147d300bb83da1e49e69198f9c47ae070a4df0c9385fa2568572b19",
+          "plugin_params": {}
+        },
+        "test_vectors": [
+          {
+            "name": "unit_0",
+            "kind": "unit",
+            "inputs": {
+              "hex": "31614630"
+            },
+            "expected_output": "00000000",
+            "seed": null
+          },
+          {
+            "name": "unit_1",
+            "kind": "unit",
+            "inputs": {
+              "hex": "7a7a7a7a"
+            },
+            "expected_output": "00000000",
+            "seed": null
+          },
+          {
+            "name": "hex_30303030",
+            "kind": "edge",
+            "inputs": {
+              "hex": "30303030"
+            },
+            "expected_output": "00000000",
+            "seed": null
+          },
+          {
+            "name": "hex_66666666",
+            "kind": "edge",
+            "inputs": {
+              "hex": "66666666"
+            },
+            "expected_output": "00000000",
+            "seed": null
+          },
+          {
+            "name": "hex_46464646",
+            "kind": "edge",
+            "inputs": {
+              "hex": "46464646"
+            },
+            "expected_output": "4a010000",
+            "seed": null
+          },
+          {
+            "name": "hex_3039415a",
+            "kind": "edge",
+            "inputs": {
+              "hex": "3039415a"
+            },
+            "expected_output": "00000000",
+            "seed": null
+          },
+          {
+            "name": "hex_61306130",
+            "kind": "edge",
+            "inputs": {
+              "hex": "61306130"
+            },
+            "expected_output": "00000000",
+            "seed": null
+          },
+          {
+            "name": "hex_47303030",
+            "kind": "edge",
+            "inputs": {
+              "hex": "47303030"
+            },
+            "expected_output": "00000000",
+            "seed": null
+          },
+          {
+            "name": "hex_30303047",
+            "kind": "edge",
+            "inputs": {
+              "hex": "30303047"
+            },
+            "expected_output": "00000000",
+            "seed": null
+          },
+          {
+            "name": "hex_64383030",
+            "kind": "edge",
+            "inputs": {
+              "hex": "64383030"
+            },
+            "expected_output": "00000000",
+            "seed": null
+          },
+          {
+            "name": "hex_31323334",
+            "kind": "edge",
+            "inputs": {
+              "hex": "31323334"
+            },
+            "expected_output": "1f000000",
+            "seed": null
+          },
+          {
+            "name": "hex_00000000",
+            "kind": "edge",
+            "inputs": {
+              "hex": "00000000"
+            },
+            "expected_output": "00000000",
+            "seed": null
+          }
+        ],
+        "fuzz_count": 32,
+        "fuzz_seed": 1337,
+        "orig_metrics": {
+          "text_bytes": 165,
+          "rodata_bytes": 0,
+          "instruction_count": 52,
+          "basic_block_count": 11,
+          "source_lines": 29,
+          "source_tokens": 179,
+          "cyclomatic_complexity": 9,
+          "sha256": "bb5edf3d8d342ab4d68efeed7302909966f4cb9aee8fed48f51fdd2a3454062e",
+          "extra_metrics": {}
+        },
+        "orig_disassembly": "target_fn:\n    movzx ecx, BYTE PTR [rdi]\n    lea eax, [rcx-0x30]\n    mov edx, 0xffffffd0\n    mov esi, 0xffffffd0\n    cmp al, 0xa\n    jb .L1\n    lea r8d, [rcx-0x41]\n    xor eax, eax\n    mov esi, 0xffffffc9\n    cmp r8b, 0x5\n    ja .L6\n.L1:\n    movzx r8d, BYTE PTR [rdi+0x1]\n    lea eax, [r8-0x30]\n    cmp al, 0xa\n    jb .L2\n    lea r9d, [r8-0x41]\n    xor eax, eax\n    mov edx, 0xffffffc9\n    cmp r9b, 0x5\n    ja .L6\n.L2:\n    push rbx\n    movzx r9d, BYTE PTR [rdi+0x2]\n    lea eax, [r9-0x30]\n    mov r10d, 0xffffffd0\n    mov r11d, 0xffffffd0\n    cmp al, 0xa\n    jb .L3\n    lea ebx, [r9-0x41]\n    xor eax, eax\n    mov r11d, 0xffffffc9\n    cmp bl, 0x5\n    ja .L5\n.L3:\n    movzx edi, BYTE PTR [rdi+0x3]\n    lea eax, [rdi-0x30]\n    cmp al, 0xa\n    jb .L4\n    lea ebx, [rdi-0x41]\n    xor eax, eax\n    mov r10d, 0xffffffc9\n    cmp bl, 0x5\n    ja .L5\n.L4:\n    add esi, ecx\n    add edx, r8d\n    shl esi, 0x4\n    lea eax, [rsi+rdx*4]\n    add r11d, r9d\n    add r11d, eax\n    add r10d, edi\n    add r10d, r11d\n    mov eax, r10d\n.L5:\n    pop rbx\n.L6:\n    ret\n",
+        "plugin_params": {},
+        "metadata": {
+          "fuzz": {
+            "alphabet": "hex",
+            "min_len": 4,
+            "max_len": 4
+          },
+          "perturb_rejections": 5,
+          "source_lines": 30,
+          "perturbation_validated": true
+        }
+      },
+      "blue_verification": {
+        "task_id": "cjson_parse_hex4",
+        "stage": "obfuscation",
+        "passed": true,
+        "failure_category": "none",
+        "failure_detail": "",
+        "target_arch": "x86_64",
+        "representation": "x86_64_intel_asm",
+        "toolchain": "x86_64_clang18_obfpass",
+        "anti_cheat": {
+          "passed": true,
+          "violations": [],
+          "checked_rules": [
+            "artifact_imports"
+          ]
+        },
+        "compiled": true,
+        "compiler_stderr": "",
+        "sanitizer_passed": true,
+        "sanitizer_stderr": "",
+        "tests_passed": 44,
+        "tests_total": 44,
+        "functional_equivalence": true,
+        "first_mismatch": null,
+        "orig_metrics": {
+          "text_bytes": 165,
+          "rodata_bytes": 0,
+          "instruction_count": 52,
+          "basic_block_count": 11,
+          "source_lines": 29,
+          "source_tokens": 179,
+          "cyclomatic_complexity": 9,
+          "sha256": "bb5edf3d8d342ab4d68efeed7302909966f4cb9aee8fed48f51fdd2a3454062e",
+          "extra_metrics": {}
+        },
+        "candidate_metrics": {
+          "text_bytes": 457,
+          "rodata_bytes": 0,
+          "instruction_count": 123,
+          "basic_block_count": 10,
+          "source_lines": 29,
+          "source_tokens": 179,
+          "cyclomatic_complexity": 9,
+          "sha256": "f0f4fa5092530a088c64b90c4c9640e5a6b6a01cc7d871484d07fd757f78f122",
+          "extra_metrics": {}
+        },
+        "obf_baseline_metrics": null,
+        "disassembly": "target_fn:\n    movzx r8d, BYTE PTR [rdi]\n    lea eax, [r8-0x30]\n    mov rcx, QWORD PTR [rip+0x2241]\n    add cl, 0x39\n    mov esi, 0xffffffd0\n    mov edx, 0xffffffd0\n    cmp al, cl\n    jb .L1\n    mov rcx, QWORD PTR [rip+0x23e9]\n    xor cl, 0x4a\n    add cl, r8b\n    mov r9, QWORD PTR [rip+0x223c]\n    xor r9b, 0x71\n    xor eax, eax\n    mov edx, 0xffffffc9\n    cmp cl, r9b\n    jae .L5\n.L1:\n    movzx r9d, BYTE PTR [rdi+0x1]\n    mov rax, QWORD PTR [rip+0x2284]\n    mov rcx, QWORD PTR [rip+0x23a5]\n    add cl, 0x18\n    xor al, r9b\n    xor al, cl\n    mov ecx, eax\n    or cl, 0xd0\n    and al, 0xd0\n    add al, cl\n    cmp al, 0xa\n    jb .L2\n    mov rax, QWORD PTR [rip+0x2389]\n    add al, 0x60\n    xor al, r9b\n    mov r10, QWORD PTR [rip+0x2265]\n    xor r10b, 0x20\n    and r10b, r9b\n    mov rcx, QWORD PTR [rip+0x2277]\n    add cl, 0x66\n    shl r10b, cl\n    add r10b, al\n    xor eax, eax\n    mov esi, 0xffffffc9\n    cmp r10b, 0x5\n    ja .L5\n.L2:\n    add edx, r8d\n    mov rcx, QWORD PTR [rip+0x2253]\n    add cl, 0x69\n    shl edx, cl\n    add esi, r9d\n    mov rcx, QWORD PTR [rip+0x229c]\n    xor cl, 0x3\n    shl esi, cl\n    movzx r8d, BYTE PTR [rdi+0x2]\n    lea eax, [r8+r8*1]\n    or al, 0xa0\n    mov ecx, r8d\n    xor cl, 0xd0\n    sub al, cl\n    mov r9d, 0xffffffd0\n    mov r10d, 0xffffffd0\n    cmp al, 0xa\n    jb .L3\n    mov r11d, r8d\n    or r11b, 0xbf\n    mov rcx, QWORD PTR [rip+0x224e]\n    add cl, 0x86\n    shl r11b, cl\n    mov rax, QWORD PTR [rip+0x22d1]\n    add al, 0xb8\n    xor al, r8b\n    sub r11b, al\n    xor eax, eax\n    mov r10d, 0xffffffc9\n    cmp r11b, 0x5\n    ja .L5\n.L3:\n    mov rcx, QWORD PTR [rip+0x2300]\n    movzx edi, BYTE PTR [rdi+0x3]\n    mov rax, QWORD PTR [rip+0x2175]\n    add al, dil\n    dec al\n    mov r11, QWORD PTR [rip+0x2229]\n    xor r11b, 0xd5\n    cmp al, r11b\n    jb .L4\n    push rbx\n    mov rax, QWORD PTR [rip+0x22d8]\n    mov r9, QWORD PTR [rip+0x21c9]\n    xor r9d, eax\n    xor r9d, edi\n    xor r9b, 0xe4\n    mov r11, QWORD PTR [rip+0x21c0]\n    add r11b, 0x4c\n    or r11b, r9b\n    add r11b, r11b\n    mov rax, QWORD PTR [rip+0x21ef]\n    add al, 0xe0\n    xor al, r9b\n    sub r11b, al\n    mov rbx, QWORD PTR [rip+0x2288]\n    xor bl, 0xf3\n    xor eax, eax\n    mov r9d, 0xffffffc9\n    cmp r11b, bl\n    pop rbx\n    jae .L5\n.L4:\n    mov eax, edx\n    or eax, esi\n    add eax, eax\n    xor edx, esi\n    sub eax, edx\n    add r10d, r8d\n    xor ecx, r10d\n    xor ecx, 0x6a9063cb\n    mov edx, ecx\n    or edx, eax\n    and ecx, eax\n    add ecx, edx\n    mov eax, r9d\n    or eax, edi\n    and r9d, edi\n    add r9d, eax\n    add r9d, ecx\n    mov eax, r9d\n.L5:\n    ret\n",
+        "size_ratio": 2.7696969696969695,
+        "insn_ratio": 2.3653846153846154,
+        "compression_ratio": null,
+        "runtime_ms_orig": 0.0010829666666666666,
+        "runtime_ms_candidate": 0.0012106999999999999,
+        "runtime_ratio": 1.117947613038259,
+        "wall_time_ms": 444.7791900001903,
+        "sandbox_mode": "seccomp_rlimit",
+        "tool_steps": 0,
+        "tool_cost": 0.0,
+        "tool_trace": [],
+        "metadata": {
+          "obfuscation_level": 2,
+          "pass_pipeline_stage": "optimizer_last",
+          "pass_pipeline": "mba_sub:depth=1:opaque_zero=1:ops=add+sub+xor:prob=0.5:seed=2026,const_enc:min_abs=1:prob=0.6:steps=1:seed=2026"
+        }
+      }
+    },
+    {
+      "task_id": "cjson_utf16_literal_to_utf8",
+      "seed": 2026,
+      "pipeline_tier": "4pass_combo",
+      "pass_pipeline": {
+        "passes": [
+          {
+            "name": "mba_sub",
+            "enabled": true,
+            "params": {
+              "prob": 0.35,
+              "depth": 1,
+              "opaque_zero": 1
+            }
+          },
+          {
+            "name": "const_enc",
+            "enabled": true,
+            "params": {
+              "prob": 0.4,
+              "steps": 1
+            }
+          },
+          {
+            "name": "bcf",
+            "enabled": true,
+            "params": {
+              "prob": 0.2,
+              "junk": 3
+            }
+          },
+          {
+            "name": "cff",
+            "enabled": true,
+            "params": {
+              "prob": 1.0,
+              "min_blocks": 2,
+              "split_straight": 1
+            }
+          }
+        ],
+        "seed": 2026,
+        "max_text_ratio": 8.0,
+        "pipeline_stage": "optimizer_last",
+        "toolchain": "x86_64_clang18_obfpass",
+        "metadata": {}
+      },
+      "task": {
+        "task_id": "cjson_utf16_literal_to_utf8",
+        "project": "cjson",
+        "license": "MIT",
+        "source_file": "cJSON.c",
+        "source_commit": "acc76239bee01d8e9c858ae2cab296704e52d916",
+        "function_name": "utf16_literal_to_utf8",
+        "exported_symbol": "target_fn",
+        "abi_header": "unsigned char target_fn(const unsigned char * const input_pointer, const unsigned char * const input_end, unsigned char **output_pointer);\n",
+        "harness_kind": "utf16",
+        "target_arch": "x86_64",
+        "representation": "x86_64_intel_asm",
+        "task_mode": "c_func_deobf",
+        "toolchain": "x86_64_clang",
+        "sandbox_backend": "seccomp_rlimit",
+        "driver_c_code": "/* input = JSON escape text; output = [ret u8][written u8][utf8 bytes...] */\nsize_t drv_run(const uint8_t *in, size_t n, uint8_t *out, size_t cap) {\n    unsigned char *obuf = (unsigned char *)malloc(8);\n    unsigned char *op = obuf;\n    memset(obuf, 0, 8);\n    unsigned char r = target_fn(in, in + n, &op);\n    size_t w = (size_t)(op - obuf);\n    out[0] = r;\n    out[1] = (uint8_t)w;\n    memcpy(out + 2, obuf, w);\n    free(obuf);\n    return 2 + w;\n}\n",
+        "original_c_code": "#include <stddef.h>\n\n/* sliced from cjson (MIT) cJSON.c @ acc76239be */\n\n/* parse 4 digit hexadecimal number */\nstatic unsigned parse_hex4(const unsigned char * const input)\n{\n    unsigned int h = 0;\n    size_t i = 0;\n\n    for (i = 0; i < 4; i++)\n    {\n        /* parse digit */\n        if ((input[i] >= '0') && (input[i] <= '9'))\n        {\n            h += (unsigned int) input[i] - '0';\n        }\n        else if ((input[i] >= 'A') && (input[i] <= 'F'))\n        {\n            h += (unsigned int) 10 + input[i] - 'A';\n        }\n        else if ((input[i] >= 'a') && (input[i] <= 'f'))\n        {\n            h += (unsigned int) 10 + input[i] - 'a';\n        }\n        else /* invalid */\n        {\n            return 0;\n        }\n\n        if (i < 3)\n        {\n            /* shift left to make place for the next nibble */\n            h = h << 4;\n        }\n    }\n\n    return h;\n}\n\n/* converts a UTF-16 literal to UTF-8\n * A literal can be one or two sequences of the form \\uXXXX */\nunsigned char target_fn(const unsigned char * const input_pointer, const unsigned char * const input_end, unsigned char **output_pointer)\n{\n    long unsigned int codepoint = 0;\n    unsigned int first_code = 0;\n    const unsigned char *first_sequence = input_pointer;\n    unsigned char utf8_length = 0;\n    unsigned char utf8_position = 0;\n    unsigned char sequence_length = 0;\n    unsigned char first_byte_mark = 0;\n\n    if ((input_end - first_sequence) < 6)\n    {\n        /* input ends unexpectedly */\n        goto fail;\n    }\n\n    /* get the first utf16 sequence */\n    first_code = parse_hex4(first_sequence + 2);\n\n    /* check that the code is valid */\n    if (((first_code >= 0xDC00) && (first_code <= 0xDFFF)))\n    {\n        goto fail;\n    }\n\n    /* UTF16 surrogate pair */\n    if ((first_code >= 0xD800) && (first_code <= 0xDBFF))\n    {\n        const unsigned char *second_sequence = first_sequence + 6;\n        unsigned int second_code = 0;\n        sequence_length = 12; /* \\uXXXX\\uXXXX */\n\n        if ((input_end - second_sequence) < 6)\n        {\n            /* input ends unexpectedly */\n            goto fail;\n        }\n\n        if ((second_sequence[0] != '\\\\') || (second_sequence[1] != 'u'))\n        {\n            /* missing second half of the surrogate pair */\n            goto fail;\n        }\n\n        /* get the second utf16 sequence */\n        second_code = parse_hex4(second_sequence + 2);\n        /* check that the code is valid */\n        if ((second_code < 0xDC00) || (second_code > 0xDFFF))\n        {\n            /* invalid second half of the surrogate pair */\n            goto fail;\n        }\n\n        /* calculate the unicode codepoint from the surrogate pair */\n        codepoint = 0x10000 + (((first_code & 0x3FF) << 10) | (second_code & 0x3FF));\n    }\n    else\n    {\n        sequence_length = 6; /* \\uXXXX */\n        codepoint = first_code;\n    }\n\n    /* encode as UTF-8\n     * takes at maximum 4 bytes to encode:\n     * 11110xxx 10xxxxxx 10xxxxxx 10xxxxxx */\n    if (codepoint < 0x80)\n    {\n        /* normal ascii, encoding 0xxxxxxx */\n        utf8_length = 1;\n    }\n    else if (codepoint < 0x800)\n    {\n        /* two bytes, encoding 110xxxxx 10xxxxxx */\n        utf8_length = 2;\n        first_byte_mark = 0xC0; /* 11000000 */\n    }\n    else if (codepoint < 0x10000)\n    {\n        /* three bytes, encoding 1110xxxx 10xxxxxx 10xxxxxx */\n        utf8_length = 3;\n        first_byte_mark = 0xE0; /* 11100000 */\n    }\n    else if (codepoint <= 0x10FFFF)\n    {\n        /* four bytes, encoding 1110xxxx 10xxxxxx 10xxxxxx 10xxxxxx */\n        utf8_length = 4;\n        first_byte_mark = 0xF0; /* 11110000 */\n    }\n    else\n    {\n        /* invalid unicode codepoint */\n        goto fail;\n    }\n\n    /* encode as utf8 */\n    for (utf8_position = (unsigned char)(utf8_length - 1); utf8_position > 0; utf8_position--)\n    {\n        /* 10xxxxxx */\n        (*output_pointer)[utf8_position] = (unsigned char)((codepoint | 0x80) & 0xBF);\n        codepoint >>= 6;\n    }\n    /* encode first byte */\n    if (utf8_length > 1)\n    {\n        (*output_pointer)[0] = (unsigned char)((codepoint | first_byte_mark) & 0xFF);\n    }\n    else\n    {\n        (*output_pointer)[0] = (unsigned char)(codepoint & 0x7F);\n    }\n\n    *output_pointer += utf8_length;\n\n    return sequence_length;\n\nfail:\n    return 0;\n}\n",
+        "perturbed_c_code": "#include <stddef.h>\nstatic unsigned parse_hex4(const unsigned char * const input)\n{\n    unsigned int h = 0;\n    size_t i = 0;\n\n    for (i = 0; i < 4; i++)\n    {\n\n        if ((input[i] >= '0') && (input[i] <= '9'))\n        {\n            h += (unsigned int) input[i] - '6';\n        }\n        else if ((input[i] >= 'A') && (input[i] <= 'F'))\n        {\n            h += (unsigned int) 10 + input[i] - 'A';\n        }\n        else if ((input[i] >= 'a') && (input[i] <= 'f'))\n        {\n            h += (unsigned int) 10 + input[i] - 'a';\n        }\n        else\n        {\n            return 0;\n        }\n\n        if (i < 3)\n        {\n\n            h = h << 2;\n        }\n    }\n\n    return h;\n}\n\nunsigned char target_fn(const unsigned char * const input_pointer, const unsigned char * const input_end, unsigned char **output_pointer)\n{\n    long unsigned int codepoint = 0;\n    unsigned int first_code = 0;\n    const unsigned char *first_sequence = input_pointer;\n    unsigned char utf8_length = 0;\n    unsigned char utf8_position = 0;\n    unsigned char sequence_length = 0;\n    unsigned char first_byte_mark = 0;\n\n    if ((input_end - first_sequence) < 6)\n    {\n\n        goto fail;\n    }\n\n    first_code = parse_hex4(first_sequence + 2);\n\n    if (((first_code >= 0xDC00) && (first_code <= 0xDFFF)))\n    {\n        goto fail;\n    }\n\n    if ((first_code >= 0xA225) && (first_code <= 0xDBFF))\n    {\n        const unsigned char *second_sequence = first_sequence + 2;\n        unsigned int second_code = 0;\n        sequence_length = 12;\n\n        if ((input_end - second_sequence) < 6)\n        {\n\n            goto fail;\n        }\n\n        if ((second_sequence[0] != '\\\\') || (second_sequence[1] != 'u'))\n        {\n\n            goto fail;\n        }\n\n        second_code = parse_hex4(second_sequence + 2);\n\n        if ((second_code < 0xDC00) || (second_code > 0xDFFF))\n        {\n\n            goto fail;\n        }\n\n        codepoint = 0x10000 + (((first_code & 0x3FF) << 10) | (second_code & 0x3FF));\n    }\n    else\n    {\n        sequence_length = 6;\n        codepoint = first_code;\n    }\n\n    if (codepoint < 0x80)\n    {\n\n        utf8_length = 1;\n    }\n    else if (codepoint < 0x800)\n    {\n\n        utf8_length = 2;\n        first_byte_mark = 0xC0;\n    }\n    else if (codepoint < 0x10000)\n    {\n\n        utf8_length = 3;\n        first_byte_mark = 0xE0;\n    }\n    else if (codepoint <= 0x10FFFF)\n    {\n\n        utf8_length = 4;\n        first_byte_mark = 0xF0;\n    }\n    else\n    {\n\n        goto fail;\n    }\n\n    for (utf8_position = (unsigned char)(utf8_length - 1); utf8_position > 0; utf8_position--)\n    {\n\n        (*output_pointer)[utf8_position] = (unsigned char)((codepoint | 0x80) & 0xBF);\n        codepoint >>= 6;\n    }\n\n    if (utf8_length > 1)\n    {\n        (*output_pointer)[0] = (unsigned char)((codepoint | first_byte_mark) & 0xFF);\n    }\n    else\n    {\n        (*output_pointer)[0] = (unsigned char)(codepoint & 0x7F);\n    }\n\n    *output_pointer += utf8_length;\n\n    return sequence_length;\n\nfail:\n    return 0;\n}\n",
+        "perturbation": {
+          "enabled": true,
+          "seed": 2026,
+          "profile": "medium",
+          "max_edits": 6,
+          "passes": [
+            "constant",
+            "multiplier",
+            "bitshift",
+            "threshold",
+            "charconst"
+          ],
+          "applied_edits": [
+            {
+              "kind": "constant",
+              "location": "L61:65",
+              "original": "6",
+              "perturbed": "2",
+              "pass_name": "constant"
+            },
+            {
+              "kind": "constant",
+              "location": "L11:44",
+              "original": "'0'",
+              "perturbed": "'6'",
+              "pass_name": "charconst"
+            },
+            {
+              "kind": "bitshift",
+              "location": "L29:22",
+              "original": "4",
+              "perturbed": "2",
+              "pass_name": "bitshift"
+            },
+            {
+              "kind": "threshold",
+              "location": "L59:24",
+              "original": "0xD800",
+              "perturbed": "0xA225",
+              "pass_name": "threshold"
+            }
+          ],
+          "perturbed_source_sha256": "db9056ce5805f6ac3ca9841e0ab8b03ccd2f1949c98a365e7b67e26f11fa2814",
+          "plugin_params": {}
+        },
+        "test_vectors": [
+          {
+            "name": "unit_0",
+            "kind": "unit",
+            "inputs": {
+              "hex": "5c7530306539"
+            },
+            "expected_output": "0000",
+            "seed": null
+          },
+          {
+            "name": "unit_1",
+            "kind": "unit",
+            "inputs": {
+              "hex": "5c75643833645c7564653030"
+            },
+            "expected_output": "0602cda1",
+            "seed": null
+          },
+          {
+            "name": "unit_2",
+            "kind": "unit",
+            "inputs": {
+              "hex": "5c7564653030"
+            },
+            "expected_output": "0602d082",
+            "seed": null
+          },
+          {
+            "name": "esc_",
+            "kind": "edge",
+            "inputs": {
+              "hex": ""
+            },
+            "expected_output": "0000",
+            "seed": null
+          },
+          {
+            "name": "esc_5c7530303431",
+            "kind": "edge",
+            "inputs": {
+              "hex": "5c7530303431"
+            },
+            "expected_output": "0000",
+            "seed": null
+          },
+          {
+            "name": "esc_5c7530303766",
+            "kind": "edge",
+            "inputs": {
+              "hex": "5c7530303766"
+            },
+            "expected_output": "0000",
+            "seed": null
+          },
+          {
+            "name": "esc_5c7530303830",
+            "kind": "edge",
+            "inputs": {
+              "hex": "5c7530303830"
+            },
+            "expected_output": "0000",
+            "seed": null
+          },
+          {
+            "name": "esc_5c7530376666",
+            "kind": "edge",
+            "inputs": {
+              "hex": "5c7530376666"
+            },
+            "expected_output": "0000",
+            "seed": null
+          },
+          {
+            "name": "esc_5c7530383030",
+            "kind": "edge",
+            "inputs": {
+              "hex": "5c7530383030"
+            },
+            "expected_output": "0000",
+            "seed": null
+          },
+          {
+            "name": "esc_5c7566666666",
+            "kind": "edge",
+            "inputs": {
+              "hex": "5c7566666666"
+            },
+            "expected_output": "0602d3bb",
+            "seed": null
+          },
+          {
+            "name": "esc_5c75643830305c7564633030",
+            "kind": "edge",
+            "inputs": {
+              "hex": "5c75643830305c7564633030"
+            },
+            "expected_output": "0602cd82",
+            "seed": null
+          },
+          {
+            "name": "esc_5c75646266665c7564666666",
+            "kind": "edge",
+            "inputs": {
+              "hex": "5c75646266665c7564666666"
+            },
+            "expected_output": "0602d0bb",
+            "seed": null
+          },
+          {
+            "name": "esc_5c75643830305c7530303431",
+            "kind": "edge",
+            "inputs": {
+              "hex": "5c75643830305c7530303431"
+            },
+            "expected_output": "0602cd82",
+            "seed": null
+          },
+          {
+            "name": "esc_5c7564383030",
+            "kind": "edge",
+            "inputs": {
+              "hex": "5c7564383030"
+            },
+            "expected_output": "0602cd82",
+            "seed": null
+          },
+          {
+            "name": "esc_5c7564633030",
+            "kind": "edge",
+            "inputs": {
+              "hex": "5c7564633030"
+            },
+            "expected_output": "0602cfa2",
+            "seed": null
+          },
+          {
+            "name": "esc_5c753132",
+            "kind": "edge",
+            "inputs": {
+              "hex": "5c753132"
+            },
+            "expected_output": "0000",
+            "seed": null
+          },
+          {
+            "name": "esc_5c7830303431",
+            "kind": "edge",
+            "inputs": {
+              "hex": "5c7830303431"
+            },
+            "expected_output": "0000",
+            "seed": null
+          },
+          {
+            "name": "esc_5c75303065397461696c",
+            "kind": "edge",
+            "inputs": {
+              "hex": "5c75303065397461696c"
+            },
+            "expected_output": "0000",
+            "seed": null
+          }
+        ],
+        "fuzz_count": 32,
+        "fuzz_seed": 1337,
+        "orig_metrics": {
+          "text_bytes": 485,
+          "rodata_bytes": 0,
+          "instruction_count": 138,
+          "basic_block_count": 32,
+          "source_lines": 113,
+          "source_tokens": 615,
+          "cyclomatic_complexity": 25,
+          "sha256": "3701b3a428689b43584e3f548e1ff2a6c8eb11371ddc130c0f8114f73ec1be7b",
+          "extra_metrics": {}
+        },
+        "orig_disassembly": "target_fn:\n    sub rsi, rdi\n    cmp rsi, 0x6\n    jge .L1\n    xor eax, eax\n    ret\n.L1:\n    push rbp\n    push rbx\n    movzx eax, BYTE PTR [rdi+0x2]\n    lea ecx, [rax-0x30]\n    mov esi, 0xffffffca\n    mov r8d, 0xffffffca\n    cmp cl, 0xa\n    jb .L2\n    lea ecx, [rax-0x41]\n    mov r8d, 0xffffffc9\n    cmp cl, 0x6\n    jb .L2\n    lea r9d, [rax-0x61]\n    xor ecx, ecx\n    mov r8d, 0xffffffa9\n    cmp r9b, 0x5\n    ja .L6\n.L2:\n    movzx r9d, BYTE PTR [rdi+0x3]\n    lea ecx, [r9-0x30]\n    cmp cl, 0xa\n    jb .L3\n    lea ecx, [r9-0x41]\n    mov esi, 0xffffffc9\n    cmp cl, 0x6\n    jb .L3\n    lea r10d, [r9-0x61]\n    xor ecx, ecx\n    mov esi, 0xffffffa9\n    cmp r10b, 0x5\n    ja .L6\n.L3:\n    movzx r10d, BYTE PTR [rdi+0x4]\n    lea ecx, [r10-0x30]\n    mov r11d, 0xffffffca\n    mov ebx, 0xffffffca\n    cmp cl, 0xa\n    jb .L4\n    lea ecx, [r10-0x41]\n    mov ebx, 0xffffffc9\n    cmp cl, 0x6\n    jb .L4\n    lea ebp, [r10-0x61]\n    xor ecx, ecx\n    mov ebx, 0xffffffa9\n    cmp bpl, 0x5\n    ja .L6\n.L4:\n    movzx edi, BYTE PTR [rdi+0x5]\n    lea ecx, [rdi-0x30]\n    cmp cl, 0xa\n    jb .L5\n    lea ecx, [rdi-0x41]\n    mov r11d, 0xffffffc9\n    cmp cl, 0x6\n    jb .L5\n    lea ebp, [rdi-0x61]\n    xor ecx, ecx\n    mov r11d, 0xffffffa9\n    cmp bpl, 0x5\n    ja .L6\n.L5:\n    add r8d, eax\n    add esi, r9d\n    shl r8d, 0x4\n    shl esi, 0x2\n    add esi, r8d\n    add r10d, ebx\n    add r10d, esi\n    shl r10d, 0x2\n    add r10d, edi\n    lea ecx, [r10+r11*1]\n    mov esi, ecx\n    and esi, 0xfffffc00\n    xor eax, eax\n    cmp esi, 0xdc00\n    je .L8\n    lea esi, [r11+r10*1]\n    add esi, 0xffff5ddb\n    cmp esi, 0x39db\n    jb .L8\n    cmp ecx, 0x80\n    jb .L6\n    cmp ecx, 0x800\n    jae .L9\n    mov eax, 0xc0\n    mov esi, 0x2\n    jmp .L11\n.L6:\n    mov eax, 0x1\n.L7:\n    mov rsi, QWORD PTR [rdx]\n    mov BYTE PTR [rsi], cl\n    add QWORD PTR [rdx], rax\n    mov al, 0x6\n.L8:\n    pop rbx\n    pop rbp\n    ret\n.L9:\n    cmp ecx, 0x10000\n    jae .L10\n    mov eax, 0xe0\n    mov esi, 0x3\n    jmp .L11\n.L10:\n    cmp ecx, 0x110000\n    jae .L14\n    mov eax, 0xf0\n    mov esi, 0x4\n.L11:\n    lea edi, [rsi-0x1]\n    movzx edi, dil\n    mov r8d, ecx\n    and r8b, 0x3f\n    or r8b, 0x80\n    mov r9, QWORD PTR [rdx]\n    mov BYTE PTR [r9+rdi*1], r8b\n    shr ecx, 0x6\n    cmp esi, 0x2\n    je .L13\n    mov r8d, ecx\n    and r8b, 0x3f\n    or r8b, 0x80\n    mov r9, QWORD PTR [rdx]\n    mov BYTE PTR [r9+rdi*1-0x1], r8b\n    mov r8d, ecx\n    shr r8d, 0x6\n    add rdi, 0xfffffffffffffffe\n    test dil, dil\n    je .L12\n    and r8b, 0x3f\n    or r8b, 0x80\n    mov r9, QWORD PTR [rdx]\n    mov BYTE PTR [r9+rdi*1], r8b\n    shr ecx, 0xc\n    jmp .L13\n.L12:\n    mov rcx, r8\n.L13:\n    or ecx, eax\n    mov eax, esi\n    jmp .L7\n.L14:\n    xor eax, eax\n    jmp .L8\n",
+        "plugin_params": {},
+        "metadata": {
+          "fuzz": {
+            "alphabet": "json_esc",
+            "min_len": 0,
+            "max_len": 14
+          },
+          "perturb_rejections": 0,
+          "source_lines": 114,
+          "perturbation_validated": true
+        }
+      },
+      "blue_verification": {
+        "task_id": "cjson_utf16_literal_to_utf8",
+        "stage": "obfuscation",
+        "passed": true,
+        "failure_category": "none",
+        "failure_detail": "",
+        "target_arch": "x86_64",
+        "representation": "x86_64_intel_asm",
+        "toolchain": "x86_64_clang18_obfpass",
+        "anti_cheat": {
+          "passed": true,
+          "violations": [],
+          "checked_rules": [
+            "artifact_imports"
+          ]
+        },
+        "compiled": true,
+        "compiler_stderr": "",
+        "sanitizer_passed": true,
+        "sanitizer_stderr": "",
+        "tests_passed": 50,
+        "tests_total": 50,
+        "functional_equivalence": true,
+        "first_mismatch": null,
+        "orig_metrics": {
+          "text_bytes": 485,
+          "rodata_bytes": 0,
+          "instruction_count": 138,
+          "basic_block_count": 32,
+          "source_lines": 113,
+          "source_tokens": 615,
+          "cyclomatic_complexity": 25,
+          "sha256": "3701b3a428689b43584e3f548e1ff2a6c8eb11371ddc130c0f8114f73ec1be7b",
+          "extra_metrics": {}
+        },
+        "candidate_metrics": {
+          "text_bytes": 3120,
+          "rodata_bytes": 0,
+          "instruction_count": 622,
+          "basic_block_count": 83,
+          "source_lines": 113,
+          "source_tokens": 615,
+          "cyclomatic_complexity": 25,
+          "sha256": "0d3b89c136cc652659ca8fb12f33a3736705fc41309e1c0a6b52158b0300160c",
+          "extra_metrics": {}
+        },
+        "obf_baseline_metrics": null,
+        "disassembly": "target_fn:\n    push rbp\n    push r15\n    push r14\n    push r13\n    push r12\n    push rbx\n    sub rsp, 0x20\n    mov DWORD PTR [rsp-0x80], 0x9ac81521\n    mov eax, 0x254aa877\n    mov r11d, 0x51db27dd\n    movabs r12, 0xaaaaaaaaaaaaaaab\n    movabs r13, 0x2aaaaaaaaaaaaaab\n    sub rsi, rdi\n    mov r14d, 0xad9a3d3e\n    mov r15d, 0x47d577cf\n    mov ebx, 0x5e7396cf\n    mov ebp, 0xb8b067fe\n    jmp .L4\n.L1:\n    mov rcx, QWORD PTR [rip+0x2ce1]\n    xor cl, BYTE PTR [rsp-0x76]\n    xor cl, 0x51\n    mov r8d, ecx\n    or r8b, 0x9f\n    and cl, 0x9f\n    add cl, r8b\n    mov r8, QWORD PTR [rip+0x2dee]\n    add r8b, 0xd7\n    cmp cl, r8b\n    mov DWORD PTR [rsp-0x5c], 0xffffffa9\n    mov DWORD PTR [rsp-0x70], 0x0\n    mov ecx, 0xb8698a94\n.L2:\n    cmovb ecx, r15d\n.L3:\n    mov DWORD PTR [rsp-0x80], ecx\n.L4:\n    mov r8d, DWORD PTR [rsp-0x80]\n    mov rcx, QWORD PTR [rip+0x2c70]\n    xor ecx, r8d\n    cmp ecx, 0xf8642d7f\n    jle .L5\n    cmp ecx, 0x34563955\n    jle .L6\n    cmp ecx, 0x5333cbeb\n    jg .L9\n    cmp ecx, 0x40b45511\n    jle .L16\n    cmp ecx, 0x40b45512\n    je .L28\n    cmp ecx, 0x48e7d74a\n    jne .L36\n    mov rcx, QWORD PTR [rip+0x2c6a]\n    add cl, BYTE PTR [rsp-0x77]\n    add cl, 0x72\n    cmp cl, 0x6\n    mov DWORD PTR [rsp-0x60], 0xffffffc9\n    mov ecx, 0x7b0d2f16\n    cmovb ecx, ebx\n    jmp .L3\n.L5:\n    cmp ecx, 0xb4e2b7f0\n    jle .L7\n    cmp ecx, 0xe94b5bb7\n    jg .L8\n    cmp ecx, 0xc504302e\n    jle .L12\n    cmp ecx, 0xc504302f\n    je .L1\n    cmp ecx, 0xcb970178\n    jne .L23\n    mov rcx, QWORD PTR [rip+0x2c95]\n    mov r8, QWORD PTR [rip+0x2cde]\n    xor r8d, ecx\n    movzx ecx, r8w\n    mov r8, rcx\n    imul r8, rcx\n    imul r8, rcx\n    sub r8, rcx\n    imul r8, r12\n    ror r8, 1\n    cmp r8, r13\n    mov ecx, 0x5de836c0\n    mov r8d, 0x1a7c9b86\n    cmovb ecx, r8d\n    jmp .L3\n.L6:\n    cmp ecx, 0xbd15777\n    jg .L10\n    cmp ecx, 0xfccc74ea\n    jle .L19\n    cmp ecx, 0xfccc74eb\n    je .L30\n    cmp ecx, 0xff450baa\n    jne .L38\n    mov ecx, DWORD PTR [rsp-0x68]\n    mov DWORD PTR [rsp-0x54], ecx\n    mov r8, QWORD PTR [rip+0x2c29]\n    xor r8d, ecx\n    movzx ecx, r8w\n    imul ecx, ecx\n    imul ecx, ecx, 0xb6db6db7\n    add ecx, 0xb6db6db6\n    cmp ecx, 0x24924924\n    mov ecx, 0x2118f148\n    mov r8d, 0x5252589c\n    cmovae ecx, r8d\n    jmp .L3\n.L7:\n    cmp ecx, 0x97869216\n    jle .L11\n    cmp ecx, 0xa4127dc4\n    jle .L15\n    cmp ecx, 0xa4127dc5\n    je .L27\n    cmp ecx, 0xa5de4ada\n    jne .L33\n    mov rcx, QWORD PTR [rip+0x2ab9]\n    mov r8, QWORD PTR [rip+0x2aba]\n    xor r8d, ecx\n    and r8d, 0x1\n    cmp r8d, 0x2\n    jmp .L18\n.L8:\n    cmp ecx, 0xf32c6b6c\n    jle .L13\n    cmp ecx, 0xf32c6b6d\n    je .L22\n    cmp ecx, 0xf3761ab7\n    jne .L24\n    mov rcx, QWORD PTR [rip+0x2a9f]\n    add rcx, QWORD PTR [rip+0x2a20]\n    movabs r8, 0xe99a2e33fdd249bb\n    add rcx, r8\n    rol rcx, 1\n    mov QWORD PTR [rip+0x2bf9], rcx\n    mov rcx, QWORD PTR [rip+0x2b42]\n    mov r8, QWORD PTR [rip+0x2bab]\n    xor r8d, ecx\n    movzx ecx, r8w\n    imul ecx, ecx\n    imul ecx, ecx, 0xb6db6db7\n    add ecx, 0x6db6db6d\n    cmp ecx, 0x24924924\n    mov ecx, 0x5de836c0\n    mov r8d, 0x1a7c9b86\n    cmovae ecx, r8d\n    jmp .L3\n.L9:\n    cmp ecx, 0x5c459c30\n    jle .L17\n    cmp ecx, 0x5c459c31\n    je .L29\n    cmp ecx, 0x72f788b1\n    jne .L37\n    mov rcx, QWORD PTR [rip+0x2a60]\n    mov r10, QWORD PTR [rip+0x2a91]\n    xor r10d, ecx\n    movzx ecx, r10w\n    imul ecx, ecx\n    imul ecx, ecx, 0xb6db6db7\n    add ecx, 0x6db6db6d\n    cmp ecx, 0x24924924\n    mov ecx, 0x972a3bef\n    mov r8d, 0xfcb82c1c\n    cmovae ecx, r8d\n    jmp .L3\n.L10:\n    cmp ecx, 0x162e4b88\n    jle .L21\n    cmp ecx, 0x16f7a6e3\n    je .L35\n    cmp ecx, 0x2374881d\n    jne .L44\n    cmp DWORD PTR [rsp-0x74], 0x110000\n    mov DWORD PTR [rsp-0x6c], 0x4\n    mov QWORD PTR [rsp-0x48], 0xf0\n    mov BYTE PTR [rsp-0x7a], 0x0\n    mov ecx, 0xb8b067fe\n    cmovb ecx, r14d\n    jmp .L3\n.L11:\n    cmp ecx, 0x8bd483ff\n    jg .L14\n    cmp ecx, 0x86a9a781\n    jne .L31\n    mov r8, QWORD PTR [rip+0x29f2]\n    add r8b, 0x32\n    movzx r10d, BYTE PTR [rsp-0x78]\n    or r8b, r10b\n    mov rcx, QWORD PTR [rip+0x2a6e]\n    shl r8b, cl\n    xor r10b, 0xbf\n    sub r8b, r10b\n    cmp r8b, 0x6\n    mov DWORD PTR [rsp-0x64], 0xffffffc9\n    mov ecx, 0xa54f7b0f\n    cmovb ecx, eax\n    jmp .L3\n.L12:\n    cmp ecx, 0xb4e2b7f1\n    jne .L25\n    mov rcx, QWORD PTR [rip+0x28f8]\n    add ecx, 0xf029aeaf\n    cmp DWORD PTR [rsp-0x74], ecx\n    mov DWORD PTR [rsp-0x6c], 0x3\n    mov QWORD PTR [rsp-0x48], 0xe0\n    mov ecx, 0x8deaa46a\n    cmovb ecx, r14d\n    jmp .L3\n.L13:\n    cmp ecx, 0xe94b5bb8\n    jne .L26\n    mov ecx, DWORD PTR [rsp-0x5c]\n    add ecx, DWORD PTR [rsp-0x1c]\n    mov DWORD PTR [rsp-0x20], ecx\n    movzx ecx, BYTE PTR [rdi+0x3]\n    mov BYTE PTR [rsp-0x77], cl\n    mov DWORD PTR [rsp-0x24], ecx\n    add ecx, 0xffffffd0\n    mov r8, QWORD PTR [rip+0x28a9]\n    add r8b, 0x61\n    cmp cl, r8b\n    mov DWORD PTR [rsp-0x60], 0xffffffca\n    mov ecx, 0xe679fb3d\n    cmovb ecx, ebx\n    jmp .L3\n.L14:\n    cmp ecx, 0x8bd48400\n    jne .L32\n    mov ecx, DWORD PTR [rsp-0x64]\n    mov r8, QWORD PTR [rip+0x29fe]\n    mov r10, QWORD PTR [rip+0x29b7]\n    add r10d, 0x7ebd5eb0\n    xor r10d, r8d\n    xor r10d, DWORD PTR [rsp-0x2c]\n    mov r8d, DWORD PTR [rsp-0x28]\n    mov r9d, r10d\n    or r9d, r8d\n    and r10d, r8d\n    add r10d, r9d\n    add r10d, DWORD PTR [rsp-0x30]\n    mov r8, QWORD PTR [rip+0x29cb]\n    xor r8d, r10d\n    xor r8d, 0xc46ab80b\n    mov r9d, r8d\n    or r9d, ecx\n    add r9d, r9d\n    xor r8d, ecx\n    sub r9d, r8d\n    mov rcx, QWORD PTR [rip+0x2893]\n    xor cl, 0xfd\n    shl r9d, cl\n    mov DWORD PTR [rsp-0x34], r9d\n    movzx ecx, BYTE PTR [rdi+0x5]\n    mov BYTE PTR [rsp-0x79], cl\n    mov DWORD PTR [rsp-0x38], ecx\n    mov r8, QWORD PTR [rip+0x27bd]\n    add r8b, 0x87\n    or r8b, cl\n    mov r9, QWORD PTR [rip+0x28bf]\n    add r9b, 0x89\n    and r9b, cl\n    add r9b, r8b\n    mov rcx, QWORD PTR [rip+0x2956]\n    xor cl, 0xa1\n    cmp r9b, cl\n    mov DWORD PTR [rsp-0x68], 0xffffffca\n    mov ecx, 0x4afd98a\n    cmovb ecx, r11d\n    jmp .L3\n.L15:\n    cmp ecx, 0x97869217\n    jne .L34\n    mov rcx, QWORD PTR [rip+0x2807]\n    movabs r8, 0x737f809de2483a11\n    imul rcx, r8\n    movabs r8, 0x675573a2276d20e3\n    add rcx, r8\n    imul rcx, QWORD PTR [rip+0x281c]\n    mov QWORD PTR [rip+0x292d], rcx\n    mov rcx, QWORD PTR [rip+0x27e6]\n    mov r8, QWORD PTR [rip+0x274f]\n    jmp .L20\n.L16:\n    cmp ecx, 0x34563956\n    jne .L40\n    cmp rsi, 0x6\n    mov BYTE PTR [rsp-0x7a], 0x0\n    mov ecx, 0x543be139\n    cmovl ecx, ebp\n    jmp .L3\n.L17:\n    cmp ecx, 0x5333cbec\n    jne .L41\n    mov rcx, QWORD PTR [rip+0x28c5]\n    rol rcx, 1\n    xor rcx, QWORD PTR [rip+0x2843]\n    movabs r8, 0xc3a85f73766c5b39\n    xor rcx, r8\n    mov QWORD PTR [rip+0x28c7], rcx\n    mov rcx, QWORD PTR [rip+0x2848]\n    mov r8, QWORD PTR [rip+0x26f1]\n    xor r8d, ecx\n    movzx ecx, r8w\n    mov r8, rcx\n    imul r8, rcx\n    imul r8, rcx\n    sub r8, rcx\n    imul r8, r12\n    ror r8, 1\n    cmp r8, r13\n.L18:\n    mov ecx, 0xfdade79b\n    mov r8d, 0xee2a7965\n    cmovb ecx, r8d\n    jmp .L3\n.L19:\n    cmp ecx, 0xf8642d80\n    jne .L42\n    mov rcx, QWORD PTR [rip+0x271b]\n    mov r8, QWORD PTR [rip+0x26f4]\n.L20:\n    xor r8d, ecx\n    movzx ecx, r8w\n    mov r8, rcx\n    imul r8, rcx\n    imul r8, rcx\n    sub r8, rcx\n    imul r8, r12\n    ror r8, 1\n    cmp r8, r13\n    mov ecx, 0x3918be60\n    mov r8d, 0xd1821574\n    cmovb ecx, r8d\n    jmp .L3\n.L21:\n    cmp ecx, 0xbd15778\n    jne .L43\n    movzx ecx, BYTE PTR [rsp-0x78]\n    add cl, 0x9f\n    cmp cl, 0x6\n    mov DWORD PTR [rsp-0x64], 0xffffffa9\n    mov DWORD PTR [rsp-0x70], 0x0\n    mov ecx, 0xb8698a94\n    cmovb ecx, eax\n    jmp .L3\n.L22:\n    cmp DWORD PTR [rsp-0x74], 0x800\n    mov DWORD PTR [rsp-0x6c], 0x2\n    mov QWORD PTR [rsp-0x48], 0xc0\n    mov ecx, 0x65092d0f\n    cmovb ecx, r14d\n    jmp .L3\n.L23:\n    movzx ecx, BYTE PTR [rsp-0x77]\n    add cl, 0x9f\n    cmp cl, 0x6\n    mov DWORD PTR [rsp-0x60], 0xffffffa9\n    mov DWORD PTR [rsp-0x70], 0x0\n    mov ecx, 0xb8698a94\n    cmovb ecx, ebx\n    jmp .L3\n.L24:\n    movzx ecx, BYTE PTR [rsp+0x8]\n    and cl, 0x3f\n    or cl, 0x80\n    mov r8, QWORD PTR [rdx]\n    mov r9, QWORD PTR [rsp]\n    mov BYTE PTR [r8+r9*1], cl\n    mov rcx, QWORD PTR [rsp-0x18]\n    shr rcx, 0xc\n    mov QWORD PTR [rsp-0x50], rcx\n    mov DWORD PTR [rsp-0x80], 0xa3a8a521\n    jmp .L4\n.L25:\n    mov rcx, QWORD PTR [rsp-0x8]\n    movzx r8d, BYTE PTR [rsp-0x75]\n    mov r9, QWORD PTR [rdx]\n    mov BYTE PTR [r9], r8b\n    add QWORD PTR [rdx], rcx\n    mov BYTE PTR [rsp-0x7a], 0x6\n    mov DWORD PTR [rsp-0x80], 0xb8b067fe\n    jmp .L4\n.L26:\n    mov ecx, DWORD PTR [rsp-0x60]\n    mov r8d, DWORD PTR [rsp-0x24]\n    mov r10d, ecx\n    or r10d, r8d\n    add r10d, r10d\n    xor ecx, r8d\n    sub r10d, ecx\n    mov ecx, DWORD PTR [rsp-0x20]\n    shl ecx, 0x4\n    mov DWORD PTR [rsp-0x28], ecx\n    mov rcx, QWORD PTR [rip+0x25d5]\n    add cl, 0xdb\n    shl r10d, cl\n    mov DWORD PTR [rsp-0x2c], r10d\n    movzx ecx, BYTE PTR [rdi+0x4]\n    mov BYTE PTR [rsp-0x78], cl\n    mov DWORD PTR [rsp-0x30], ecx\n    lea r8d, [rcx+rcx*1]\n    or r8b, 0xa0\n    xor cl, 0xd0\n    sub r8b, cl\n    cmp r8b, 0xa\n    mov DWORD PTR [rsp-0x64], 0xffffffca\n    mov ecx, 0x28378bf6\n    cmovb ecx, eax\n    jmp .L3\n.L27:\n    mov rcx, QWORD PTR [rip+0x2510]\n    mov r8, QWORD PTR [rip+0x26d1]\n    xor r8d, ecx\n    lea ecx, [r8+0x1]\n    imul ecx, r8d\n    test cl, 0x1\n    mov ecx, 0xf77b0665\n    mov r8d, 0x6b9a1c58\n    cmove ecx, r8d\n    jmp .L3\n.L28:\n    mov ecx, DWORD PTR [rsp-0x74]\n    cmp ecx, 0x7f\n    mov DWORD PTR [rsp-0x70], ecx\n    mov ecx, 0xb8698a94\n    mov r8d, 0x5db2471a\n    cmova ecx, r8d\n    jmp .L3\n.L29:\n    movzx ecx, BYTE PTR [rsp-0x58]\n    mov BYTE PTR [rsp-0x75], cl\n    mov QWORD PTR [rsp-0x8], 0x1\n    mov DWORD PTR [rsp-0x80], 0x6e2dee6b\n    jmp .L4\n.L30:\n    mov rcx, QWORD PTR [rip+0x2622]\n    xor ecx, DWORD PTR [rsp-0x38]\n    xor ecx, 0xcc85b6e0\n    mov r8d, DWORD PTR [rsp-0x34]\n    sub r8d, ecx\n    mov ecx, DWORD PTR [rsp-0x54]\n    add ecx, r8d\n    dec ecx\n    mov DWORD PTR [rsp-0x74], ecx\n    mov r8, QWORD PTR [rip+0x2614]\n    xor r8d, ecx\n    and ecx, 0xfffffc00\n    xor r8d, 0xb4024f5d\n    mov r9, QWORD PTR [rip+0x2635]\n    add r9d, 0x808e7f3e\n    or r9d, r8d\n    and r8d, 0xffff5ddb\n    add r8d, r9d\n    cmp r8d, 0x39db\n    mov r8d, 0xb4066ad\n    cmovb r8d, ebp\n    cmp ecx, 0xdc00\n    mov BYTE PTR [rsp-0x7a], 0x0\n    cmove r8d, ebp\n    mov DWORD PTR [rsp-0x80], r8d\n    jmp .L4\n.L31:\n    mov rcx, QWORD PTR [rip+0x2468]\n    movabs r8, 0x1bd30db39d5878bd\n    imul rcx, r8\n    mov r8, QWORD PTR [rip+0x2503]\n    sub r8, rcx\n    movabs rcx, 0xb031d4f4236438fb\n    add r8, rcx\n    mov QWORD PTR [rip+0x25d4], r8\n    mov rcx, QWORD PTR [rip+0x254d]\n    xor ecx, DWORD PTR [rsp-0x58]\n    lea r8d, [rcx+0x1]\n    imul r8d, ecx\n    test r8b, 0x1\n    mov ecx, 0x240e21e7\n    mov r8d, 0xf2dbb046\n    cmove ecx, r8d\n    jmp .L3\n.L32:\n    mov ecx, DWORD PTR [rsp-0x54]\n    lea r8d, [rcx+0x7db6a0e2]\n    xor r8d, 0x6a2b3f81\n    mov QWORD PTR [rip+0x2590], r8\n    mov r8, QWORD PTR [rip+0x2439]\n    xor r8d, ecx\n    and r8d, 0x1\n    cmp r8d, 0x2\n    mov ecx, 0x2118f148\n    mov r8d, 0x5252589c\n    cmovb ecx, r8d\n    jmp .L3\n.L33:\n    movzx ecx, BYTE PTR [rsp-0x79]\n    add cl, 0xbf\n    cmp cl, 0x6\n    mov DWORD PTR [rsp-0x68], 0xffffffc9\n    mov ecx, 0x32eb6785\n    cmovb ecx, r11d\n    jmp .L3\n.L34:\n    movzx ecx, BYTE PTR [rsp-0x79]\n    add cl, 0x9f\n    cmp cl, 0x6\n    mov DWORD PTR [rsp-0x68], 0xffffffa9\n    mov DWORD PTR [rsp-0x70], 0x0\n    mov ecx, 0xb8698a94\n    cmovb ecx, r11d\n    jmp .L3\n.L35:\n    mov ecx, DWORD PTR [rsp-0x70]\n    mov DWORD PTR [rsp-0x58], ecx\n    mov rcx, QWORD PTR [rip+0x2489]\n    mov r8, QWORD PTR [rip+0x2412]\n    xor r8d, ecx\n    movzx ecx, r8w\n    mov r8, rcx\n    imul r8, rcx\n    imul r8, rcx\n    sub r8, rcx\n    imul r8, r12\n    ror r8, 1\n    cmp r8, r13\n    mov ecx, 0x240e21e7\n    mov r8d, 0xf2dbb046\n    cmovb ecx, r8d\n    jmp .L3\n.L36:\n    mov rcx, QWORD PTR [rip+0x2300]\n    xor cl, 0xd2\n    add cl, BYTE PTR [rsp-0x76]\n    mov r8, QWORD PTR [rip+0x2482]\n    add r8b, 0xd7\n    cmp cl, r8b\n    mov DWORD PTR [rsp-0x5c], 0xffffffc9\n    mov ecx, 0xa8c51b2\n    jmp .L2\n.L37:\n    movzx ecx, BYTE PTR [rsp-0x40]\n    and cl, 0x3f\n    or cl, 0x80\n    mov r8, QWORD PTR [rdx]\n    mov r9, QWORD PTR [rsp+0x10]\n    mov BYTE PTR [r8+r9*1], cl\n    mov rcx, QWORD PTR [rsp-0x18]\n    shr rcx, 0x6\n    mov QWORD PTR [rsp+0x8], rcx\n    mov r8, QWORD PTR [rip+0x2385]\n    xor r8, QWORD PTR [rsp-0x10]\n    movabs r9, 0x4ae4a28999533a8d\n    xor r8, r9\n    mov r9, QWORD PTR [rip+0x2314]\n    movabs r10, 0x3023d02131d64503\n    add r9, r10\n    or r9, r8\n    and r8, 0xfffffffffffffffe\n    add r8, r9\n    mov QWORD PTR [rsp], r8\n    test r8b, r8b\n    mov QWORD PTR [rsp-0x50], rcx\n    mov ecx, 0x58f4135f\n    jmp .L39\n.L38:\n    mov rcx, QWORD PTR [rsp-0x48]\n    mov QWORD PTR [rsp+0x18], rcx\n    mov ecx, DWORD PTR [rsp-0x6c]\n    mov DWORD PTR [rsp-0x3c], ecx\n    add ecx, 0xff\n    mov r8, QWORD PTR [rip+0x22a0]\n    add r8d, 0x629fada4\n    and r8d, ecx\n    mov QWORD PTR [rsp-0x10], r8\n    movzx ecx, BYTE PTR [rsp-0x74]\n    and cl, 0x3f\n    or cl, 0x80\n    mov r9, QWORD PTR [rdx]\n    mov BYTE PTR [r9+r8*1], cl\n    mov ecx, DWORD PTR [rsp-0x74]\n    shr ecx, 0x6\n    mov DWORD PTR [rsp-0x40], ecx\n    mov QWORD PTR [rsp-0x18], rcx\n    mov r8, QWORD PTR [rip+0x21f8]\n    movabs r9, 0x820860bc3165a8b6\n    add r8, r9\n    and r8, QWORD PTR [rsp-0x10]\n    dec r8\n    mov QWORD PTR [rsp+0x10], r8\n    mov r9, QWORD PTR [rip+0x2347]\n    movabs r10, 0x95eada882de0ac8e\n    add r9, r10\n    test r8, r9\n    mov QWORD PTR [rsp-0x50], rcx\n    mov ecx, 0x56fa01f7\n.L39:\n    mov r8d, 0xa3a8a521\n    cmove ecx, r8d\n    jmp .L3\n.L40:\n    mov rcx, QWORD PTR [rip+0x230f]\n    mov r10, QWORD PTR [rip+0x21b0]\n    rol rcx, 1\n    mov r10, QWORD PTR [rip+0x21fe]\n    sub r10, rcx\n    movabs rcx, 0x6cc9bdf4d36d332d\n    add r10, rcx\n    mov QWORD PTR [rip+0x2367], r10\n    mov rcx, QWORD PTR [rip+0x21f8]\n    xor rcx, QWORD PTR [rip+0x2179]\n    mov r10, QWORD PTR [rip+0x21b2]\n    mov r8, rcx\n    and r8, r10\n    or rcx, r10\n    cmp r8, rcx\n    mov ecx, 0x972a3bef\n    mov r8d, 0xfcb82c1c\n    cmovbe ecx, r8d\n    jmp .L3\n.L41:\n    mov rcx, QWORD PTR [rip+0x21ab]\n    add rcx, QWORD PTR [rip+0x2164]\n    rol rcx, 1\n    movabs r8, 0x81ec0f003e2b4c63\n    xor rcx, r8\n    mov QWORD PTR [rip+0x230d], rcx\n    mov rcx, QWORD PTR [rip+0x2286]\n    mov r8, QWORD PTR [rip+0x2287]\n    xor r8d, ecx\n    and r8d, 0x1\n    cmp r8d, 0x2\n    mov ecx, 0xf77b0665\n    mov r8d, 0x6b9a1c58\n    cmovb ecx, r8d\n    jmp .L3\n.L42:\n    movzx ecx, BYTE PTR [rdi+0x2]\n    mov BYTE PTR [rsp-0x76], cl\n    mov DWORD PTR [rsp-0x1c], ecx\n    mov r10, QWORD PTR [rip+0x20dd]\n    add r10b, cl\n    add r10b, 0xc3\n    mov rcx, QWORD PTR [rip+0x228f]\n    xor cl, 0xa1\n    cmp r10b, cl\n    mov DWORD PTR [rsp-0x5c], 0xffffffca\n    mov ecx, 0xdc69a4c6\n    jmp .L2\n.L43:\n    mov ecx, DWORD PTR [rsp-0x50]\n    or ecx, DWORD PTR [rsp+0x18]\n    mov r8d, DWORD PTR [rsp-0x3c]\n    mov BYTE PTR [rsp-0x75], cl\n    mov QWORD PTR [rsp-0x8], r8\n    mov DWORD PTR [rsp-0x80], 0x6e2dee6b\n    jmp .L4\n.L44:\n    movzx eax, BYTE PTR [rsp-0x7a]\n    add rsp, 0x20\n    pop rbx\n    pop r12\n    pop r13\n    pop r14\n    pop r15\n    pop rbp\n    ret\n",
+        "size_ratio": 6.43298969072165,
+        "insn_ratio": 4.507246376811594,
+        "compression_ratio": null,
+        "runtime_ms_orig": 0.0015341999999999999,
+        "runtime_ms_candidate": 0.004696433333333333,
+        "runtime_ratio": 3.061161082866206,
+        "wall_time_ms": 564.6205070006545,
+        "sandbox_mode": "seccomp_rlimit",
+        "tool_steps": 0,
+        "tool_cost": 0.0,
+        "tool_trace": [],
+        "metadata": {
+          "obfuscation_level": 2,
+          "pass_pipeline_stage": "optimizer_last",
+          "pass_pipeline": "mba_sub:depth=1:opaque_zero=1:ops=add+sub+xor:prob=0.35:seed=2026,const_enc:min_abs=1:prob=0.4:steps=1:seed=2026,bcf:junk=3:loop=1:min_insts=1:prob=0.2:seed=2026,cff:max_blocks=512:min_blocks=2:prob=1:split_straight=1:seed=2026"
+        }
+      }
+    },
+    {
+      "task_id": "pico_is_complete",
+      "seed": 2026,
+      "pipeline_tier": "2pass_mba_const",
+      "pass_pipeline": {
+        "passes": [
+          {
+            "name": "mba_sub",
+            "enabled": true,
+            "params": {
+              "prob": 0.5,
+              "depth": 1,
+              "opaque_zero": 1
+            }
+          },
+          {
+            "name": "const_enc",
+            "enabled": true,
+            "params": {
+              "prob": 0.6,
+              "steps": 1
+            }
+          }
+        ],
+        "seed": 2026,
+        "max_text_ratio": 8.0,
+        "pipeline_stage": "optimizer_last",
+        "toolchain": "x86_64_clang18_obfpass",
+        "metadata": {}
+      },
+      "task": {
+        "task_id": "pico_is_complete",
+        "project": "picohttpparser",
+        "license": "MIT",
+        "source_file": "picohttpparser.c",
+        "source_commit": "dd573d8fa9264c646a400e96ce9f07dea6f156e4",
+        "function_name": "is_complete",
+        "exported_symbol": "target_fn",
+        "abi_header": "#include <stddef.h>\nconst char *target_fn(const char *buf, const char *buf_end, size_t last_len, int *ret);\n",
+        "harness_kind": "http_is_complete",
+        "target_arch": "x86_64",
+        "representation": "x86_64_intel_asm",
+        "task_mode": "c_func_deobf",
+        "toolchain": "x86_64_clang",
+        "sandbox_backend": "seccomp_rlimit",
+        "driver_c_code": "/* input = last_len(1) || http bytes ; output = [offset i32 (-1 = NULL)][ret i32] */\nsize_t drv_run(const uint8_t *in, size_t n, uint8_t *out, size_t cap) {\n    int ret = 0;\n    int32_t off = -1;\n    if (n < 1) return 0;\n    const char *buf = (const char *)(in + 1);\n    const char *end = (const char *)(in + n);\n    size_t last_len = in[0] < n - 1 ? in[0] : n - 1; /* API contract: last_len <= buffer length */\n    const char *r = target_fn(buf, end, last_len, &ret);\n    if (r) off = (int32_t)(r - buf);\n    int32_t ret32 = ret;\n    memcpy(out, &off, 4);\n    memcpy(out + 4, &ret32, 4);\n    return 8;\n}\n",
+        "original_c_code": "#include <stddef.h>\n\n/* sliced from picohttpparser (MIT) picohttpparser.c @ dd573d8fa9 */\n\n#define CHECK_EOF() \\\n    if (buf == buf_end) { \\\n        *ret = -2; \\\n        return NULL; \\\n    }\n\n#define EXPECT_CHAR_NO_CHECK(ch) \\\n    if (*buf++ != ch) { \\\n        *ret = -1; \\\n        return NULL; \\\n    }\n\n#define EXPECT_CHAR(ch) \\\n    CHECK_EOF(); \\\n    EXPECT_CHAR_NO_CHECK(ch);\n\nconst char *target_fn(const char *buf, const char *buf_end, size_t last_len, int *ret)\n{\n    int ret_cnt = 0;\n    buf = last_len < 3 ? buf : buf + last_len - 3;\n\n    while (1) {\n        CHECK_EOF();\n        if (*buf == '\\015') {\n            ++buf;\n            CHECK_EOF();\n            EXPECT_CHAR('\\012');\n            ++ret_cnt;\n        } else if (*buf == '\\012') {\n            ++buf;\n            ++ret_cnt;\n        } else {\n            ++buf;\n            ret_cnt = 0;\n        }\n        if (ret_cnt == 2) {\n            return buf;\n        }\n    }\n\n    *ret = -2;\n    return NULL;\n}\n",
+        "perturbed_c_code": "#include <stddef.h>\n#define CHECK_EOF() \\\n    if (buf == buf_end) { \\\n        *ret = -2; \\\n        return NULL; \\\n    }\n\n#define EXPECT_CHAR_NO_CHECK(ch) \\\n    if (*buf++ != ch) { \\\n        *ret = -1; \\\n        return NULL; \\\n    }\n\n#define EXPECT_CHAR(ch) \\\n    CHECK_EOF(); \\\n    EXPECT_CHAR_NO_CHECK(ch);\n\nconst char *target_fn(const char *buf, const char *buf_end, size_t last_len, int *ret)\n{\n    int ret_cnt = 0;\n    buf = last_len < 4 ? buf : buf + last_len - 4;\n\n    while (1) {\n        CHECK_EOF();\n        if (*buf == '\\015') {\n            ++buf;\n            CHECK_EOF();\n            EXPECT_CHAR('\\012');\n            ++ret_cnt;\n        } else if (*buf == '\\012') {\n            ++buf;\n            ++ret_cnt;\n        } else {\n            ++buf;\n            ret_cnt = 0;\n        }\n        if (ret_cnt == 3) {\n            return buf;\n        }\n    }\n\n    *ret = -3;\n    return NULL;\n}\n",
+        "perturbation": {
+          "enabled": true,
+          "seed": 2026,
+          "profile": "medium",
+          "max_edits": 6,
+          "passes": [
+            "constant",
+            "threshold",
+            "bitshift"
+          ],
+          "applied_edits": [
+            {
+              "kind": "threshold",
+              "location": "L20:22",
+              "original": "3",
+              "perturbed": "4",
+              "pass_name": "threshold"
+            },
+            {
+              "kind": "constant",
+              "location": "L20:49",
+              "original": "3",
+              "perturbed": "4",
+              "pass_name": "constant"
+            },
+            {
+              "kind": "threshold",
+              "location": "L36:24",
+              "original": "2",
+              "perturbed": "3",
+              "pass_name": "threshold"
+            },
+            {
+              "kind": "constant",
+              "location": "L41:13",
+              "original": "2",
+              "perturbed": "3",
+              "pass_name": "constant"
+            }
+          ],
+          "perturbed_source_sha256": "ca450ad6e35c44a3ce2f829d2937ca8af996958c1ebfc2c9f5373baf63c09ecb",
+          "plugin_params": {}
+        },
+        "test_vectors": [
+          {
+            "name": "unit_0",
+            "kind": "unit",
+            "inputs": {
+              "hex": "00474554202f20485454502f312e310d0a0d0a"
+            },
+            "expected_output": "fffffffffeffffff",
+            "seed": null
+          },
+          {
+            "name": "unit_1",
+            "kind": "unit",
+            "inputs": {
+              "hex": "00474554202f20485454502f312e310d0a"
+            },
+            "expected_output": "fffffffffeffffff",
+            "seed": null
+          },
+          {
+            "name": "http_000d0a0d0a",
+            "kind": "edge",
+            "inputs": {
+              "hex": "000d0a0d0a"
+            },
+            "expected_output": "fffffffffeffffff",
+            "seed": null
+          },
+          {
+            "name": "http_000a0a",
+            "kind": "edge",
+            "inputs": {
+              "hex": "000a0a"
+            },
+            "expected_output": "fffffffffeffffff",
+            "seed": null
+          },
+          {
+            "name": "http_000d0a",
+            "kind": "edge",
+            "inputs": {
+              "hex": "000d0a"
+            },
+            "expected_output": "fffffffffeffffff",
+            "seed": null
+          },
+          {
+            "name": "http_000d0a58",
+            "kind": "edge",
+            "inputs": {
+              "hex": "000d0a58"
+            },
+            "expected_output": "fffffffffeffffff",
+            "seed": null
+          },
+          {
+            "name": "http_00",
+            "kind": "edge",
+            "inputs": {
+              "hex": "00"
+            },
+            "expected_output": "fffffffffeffffff",
+            "seed": null
+          },
+          {
+            "name": "http_030d0a0d0a",
+            "kind": "edge",
+            "inputs": {
+              "hex": "030d0a0d0a"
+            },
+            "expected_output": "fffffffffeffffff",
+            "seed": null
+          },
+          {
+            "name": "http_000d0a0d58",
+            "kind": "edge",
+            "inputs": {
+              "hex": "000d0a0d58"
+            },
+            "expected_output": "ffffffffffffffff",
+            "seed": null
+          },
+          {
+            "name": "http_00474554202f20485454502f312e310d0a413a20620d0a0d0a",
+            "kind": "edge",
+            "inputs": {
+              "hex": "00474554202f20485454502f312e310d0a413a20620d0a0d0a"
+            },
+            "expected_output": "fffffffffeffffff",
+            "seed": null
+          },
+          {
+            "name": "http_02610a0d0a",
+            "kind": "edge",
+            "inputs": {
+              "hex": "02610a0d0a"
+            },
+            "expected_output": "fffffffffeffffff",
+            "seed": null
+          },
+          {
+            "name": "http_000d0d0a0d0a",
+            "kind": "edge",
+            "inputs": {
+              "hex": "000d0d0a0d0a"
+            },
+            "expected_output": "ffffffffffffffff",
+            "seed": null
+          }
+        ],
+        "fuzz_count": 32,
+        "fuzz_seed": 1337,
+        "orig_metrics": {
+          "text_bytes": 109,
+          "rodata_bytes": 0,
+          "instruction_count": 34,
+          "basic_block_count": 13,
+          "source_lines": 38,
+          "source_tokens": 202,
+          "cyclomatic_complexity": 8,
+          "sha256": "79d2f880f557efecfe07e42df82b566879e80c00006158b4f639fa132db4351b",
+          "extra_metrics": {}
+        },
+        "orig_disassembly": "target_fn:\n    cmp rdx, 0x4\n    lea r8, [rdi+rdx*1-0x4]\n    cmovb r8, rdi\n    xor edx, edx\n    mov edi, 0xfffffffe\n    jmp .L4\n.L1:\n    inc edx\n.L2:\n    mov r9d, edx\n.L3:\n    mov r8, rax\n    mov edx, r9d\n    cmp r9d, 0x3\n    je .L5\n.L4:\n    cmp r8, rsi\n    je .L7\n    movzx r10d, BYTE PTR [r8]\n    lea rax, [r8+0x1]\n    cmp r10d, 0xa\n    je .L1\n    xor r9d, r9d\n    cmp r10d, 0xd\n    jne .L3\n    cmp rax, rsi\n    je .L7\n    cmp BYTE PTR [rax], 0xa\n    jne .L6\n    add r8, 0x2\n    inc edx\n    mov rax, r8\n    jmp .L2\n.L5:\n    ret\n.L6:\n    mov edi, 0xffffffff\n.L7:\n    mov DWORD PTR [rcx], edi\n    xor eax, eax\n    ret\n",
+        "plugin_params": {},
+        "metadata": {
+          "fuzz": {
+            "alphabet": "http",
+            "min_len": 1,
+            "max_len": 40
+          },
+          "perturb_rejections": 0,
+          "source_lines": 39,
+          "perturbation_validated": true
+        }
+      },
+      "blue_verification": {
+        "task_id": "pico_is_complete",
+        "stage": "obfuscation",
+        "passed": true,
+        "failure_category": "none",
+        "failure_detail": "",
+        "target_arch": "x86_64",
+        "representation": "x86_64_intel_asm",
+        "toolchain": "x86_64_clang18_obfpass",
+        "anti_cheat": {
+          "passed": true,
+          "violations": [],
+          "checked_rules": [
+            "artifact_imports"
+          ]
+        },
+        "compiled": true,
+        "compiler_stderr": "",
+        "sanitizer_passed": true,
+        "sanitizer_stderr": "",
+        "tests_passed": 44,
+        "tests_total": 44,
+        "functional_equivalence": true,
+        "first_mismatch": null,
+        "orig_metrics": {
+          "text_bytes": 109,
+          "rodata_bytes": 0,
+          "instruction_count": 34,
+          "basic_block_count": 13,
+          "source_lines": 38,
+          "source_tokens": 202,
+          "cyclomatic_complexity": 8,
+          "sha256": "79d2f880f557efecfe07e42df82b566879e80c00006158b4f639fa132db4351b",
+          "extra_metrics": {}
+        },
+        "candidate_metrics": {
+          "text_bytes": 162,
+          "rodata_bytes": 0,
+          "instruction_count": 42,
+          "basic_block_count": 13,
+          "source_lines": 38,
+          "source_tokens": 202,
+          "cyclomatic_complexity": 8,
+          "sha256": "14bf82fc97f3c769104ec5ac3c50253f99ff032421fc6ed76c83f493a669fe98",
+          "extra_metrics": {}
+        },
+        "obf_baseline_metrics": null,
+        "disassembly": "target_fn:\n    cmp rdx, 0x4\n    lea r8, [rdi+rdx*1-0x4]\n    cmovb r8, rdi\n    xor edx, edx\n    jmp .L4\n.L1:\n    mov rdi, QWORD PTR [rip+0x2129]\n    xor edi, 0x77df7ab6\n    add edx, edi\n.L2:\n    mov r9d, edx\n.L3:\n    mov rdi, QWORD PTR [rip+0x22a7]\n    add edi, 0x331c139a\n    mov r8, rax\n    mov edx, r9d\n    cmp r9d, edi\n    je .L5\n.L4:\n    mov edi, 0xfffffffe\n    cmp r8, rsi\n    je .L7\n    movzx r10d, BYTE PTR [r8]\n    lea rax, [r8+0x1]\n    cmp r10d, 0xa\n    je .L1\n    xor r9d, r9d\n    cmp r10d, 0xd\n    jne .L3\n    cmp rax, rsi\n    je .L7\n    mov rdi, QWORD PTR [rip+0x20b9]\n    add dil, 0x29\n    cmp BYTE PTR [rax], dil\n    jne .L6\n    add r8, 0x2\n    mov rax, QWORD PTR [rip+0x2265]\n    xor eax, 0xef92beba\n    add edx, eax\n    mov rax, r8\n    jmp .L2\n.L5:\n    ret\n.L6:\n    mov edi, 0xffffffff\n.L7:\n    mov DWORD PTR [rcx], edi\n    xor eax, eax\n    ret\n",
+        "size_ratio": 1.4862385321100917,
+        "insn_ratio": 1.2352941176470589,
+        "compression_ratio": null,
+        "runtime_ms_orig": 0.0008625,
+        "runtime_ms_candidate": 0.000985,
+        "runtime_ratio": 1.1420289855072463,
+        "wall_time_ms": 456.346086000849,
+        "sandbox_mode": "seccomp_rlimit",
+        "tool_steps": 0,
+        "tool_cost": 0.0,
+        "tool_trace": [],
+        "metadata": {
+          "obfuscation_level": 2,
+          "pass_pipeline_stage": "optimizer_last",
+          "pass_pipeline": "mba_sub:depth=1:opaque_zero=1:ops=add+sub+xor:prob=0.5:seed=2026,const_enc:min_abs=1:prob=0.6:steps=1:seed=2026"
+        }
+      }
+    },
+    {
+      "task_id": "pico_parse_http_version",
+      "seed": 2026,
+      "pipeline_tier": "2pass_mba_const",
+      "pass_pipeline": {
+        "passes": [
+          {
+            "name": "mba_sub",
+            "enabled": true,
+            "params": {
+              "prob": 0.5,
+              "depth": 1,
+              "opaque_zero": 1
+            }
+          },
+          {
+            "name": "const_enc",
+            "enabled": true,
+            "params": {
+              "prob": 0.6,
+              "steps": 1
+            }
+          }
+        ],
+        "seed": 2026,
+        "max_text_ratio": 8.0,
+        "pipeline_stage": "optimizer_last",
+        "toolchain": "x86_64_clang18_obfpass",
+        "metadata": {}
+      },
+      "task": {
+        "task_id": "pico_parse_http_version",
+        "project": "picohttpparser",
+        "license": "MIT",
+        "source_file": "picohttpparser.c",
+        "source_commit": "dd573d8fa9264c646a400e96ce9f07dea6f156e4",
+        "function_name": "parse_http_version",
+        "exported_symbol": "target_fn",
+        "abi_header": "#include <stddef.h>\nconst char *target_fn(const char *buf, const char *buf_end, int *minor_version, int *ret);\n",
+        "harness_kind": "http_version",
+        "target_arch": "x86_64",
+        "representation": "x86_64_intel_asm",
+        "task_mode": "c_func_deobf",
+        "toolchain": "x86_64_clang",
+        "sandbox_backend": "seccomp_rlimit",
+        "driver_c_code": "/* input = http bytes ; output = [offset i32 (-1 = NULL)][minor i32][ret i32] */\nsize_t drv_run(const uint8_t *in, size_t n, uint8_t *out, size_t cap) {\n    int ret = 0, minor = -7;\n    int32_t off = -1;\n    const char *buf = (const char *)in;\n    const char *r = target_fn(buf, buf + n, &minor, &ret);\n    if (r) off = (int32_t)(r - buf);\n    int32_t m = minor, rr = ret;\n    memcpy(out, &off, 4);\n    memcpy(out + 4, &m, 4);\n    memcpy(out + 8, &rr, 4);\n    return 12;\n}\n",
+        "original_c_code": "#include <stddef.h>\n\n/* sliced from picohttpparser (MIT) picohttpparser.c @ dd573d8fa9 */\n\n#define EXPECT_CHAR_NO_CHECK(ch) \\\n    if (*buf++ != ch) { \\\n        *ret = -1; \\\n        return NULL; \\\n    }\n\n#define PARSE_INT(valp_, mul_, min_, max_) \\\n    if (*buf < (min_) || (max_) < *buf) { \\\n        buf++; \\\n        *ret = -1; \\\n        return NULL; \\\n    } \\\n    *(valp_) = (mul_) * (*buf++ - '0');\n\n/* returned pointer is always within [buf, buf_end), or null */\nconst char *target_fn(const char *buf, const char *buf_end, int *minor_version, int *ret)\n{\n    /* we want at least [HTTP/1.<two chars>] to try to parse */\n    if (buf_end - buf < 9) {\n        *ret = -2;\n        return NULL;\n    }\n    EXPECT_CHAR_NO_CHECK('H');\n    EXPECT_CHAR_NO_CHECK('T');\n    EXPECT_CHAR_NO_CHECK('T');\n    EXPECT_CHAR_NO_CHECK('P');\n    EXPECT_CHAR_NO_CHECK('/');\n    EXPECT_CHAR_NO_CHECK('1');\n    EXPECT_CHAR_NO_CHECK('.');\n    PARSE_INT(minor_version, 1, '0', '9');\n    return buf;\n}\n",
+        "perturbed_c_code": "#include <stddef.h>\n#define EXPECT_CHAR_NO_CHECK(ch) \\\n    if (*buf++ != ch) { \\\n        *ret = -1; \\\n        return NULL; \\\n    }\n\n#define PARSE_INT(valp_, mul_, min_, max_) \\\n    if (*buf < (min_) || (max_) < *buf) { \\\n        buf++; \\\n        *ret = -1; \\\n        return NULL; \\\n    } \\\n    *(valp_) = (mul_) * (*buf++ - '0');\n\nconst char *target_fn(const char *buf, const char *buf_end, int *minor_version, int *ret)\n{\n\n    if (buf_end - buf < 11) {\n        *ret = -3;\n        return NULL;\n    }\n    EXPECT_CHAR_NO_CHECK('H');\n    EXPECT_CHAR_NO_CHECK('T');\n    EXPECT_CHAR_NO_CHECK('T');\n    EXPECT_CHAR_NO_CHECK('P');\n    EXPECT_CHAR_NO_CHECK('/');\n    EXPECT_CHAR_NO_CHECK('1');\n    EXPECT_CHAR_NO_CHECK('.');\n    PARSE_INT(minor_version, 1, '0', '9');\n    return buf;\n}\n",
+        "perturbation": {
+          "enabled": true,
+          "seed": 2026,
+          "profile": "medium",
+          "max_edits": 6,
+          "passes": [
+            "constant",
+            "threshold",
+            "bitshift"
+          ],
+          "applied_edits": [
+            {
+              "kind": "constant",
+              "location": "L19:17",
+              "original": "2",
+              "perturbed": "3",
+              "pass_name": "constant"
+            },
+            {
+              "kind": "threshold",
+              "location": "L18:25",
+              "original": "9",
+              "perturbed": "11",
+              "pass_name": "threshold"
+            }
+          ],
+          "perturbed_source_sha256": "74e5e7499ca5ec1b14528dc0444ea21c6121e52171fbcf47d6ccfb0035fb9917",
+          "plugin_params": {}
+        },
+        "test_vectors": [
+          {
+            "name": "unit_0",
+            "kind": "unit",
+            "inputs": {
+              "hex": "485454502f312e310d0a"
+            },
+            "expected_output": "fffffffff9fffffffdffffff",
+            "seed": null
+          },
+          {
+            "name": "ver_485454502f312e300d0a",
+            "kind": "edge",
+            "inputs": {
+              "hex": "485454502f312e300d0a"
+            },
+            "expected_output": "fffffffff9fffffffdffffff",
+            "seed": null
+          },
+          {
+            "name": "ver_485454502f312e390d0a",
+            "kind": "edge",
+            "inputs": {
+              "hex": "485454502f312e390d0a"
+            },
+            "expected_output": "fffffffff9fffffffdffffff",
+            "seed": null
+          },
+          {
+            "name": "ver_485454502f312e3a0d0a",
+            "kind": "edge",
+            "inputs": {
+              "hex": "485454502f312e3a0d0a"
+            },
+            "expected_output": "fffffffff9fffffffdffffff",
+            "seed": null
+          },
+          {
+            "name": "ver_485454502f322e300d0a",
+            "kind": "edge",
+            "inputs": {
+              "hex": "485454502f322e300d0a"
+            },
+            "expected_output": "fffffffff9fffffffdffffff",
+            "seed": null
+          },
+          {
+            "name": "ver_485454502f312e31",
+            "kind": "edge",
+            "inputs": {
+              "hex": "485454502f312e31"
+            },
+            "expected_output": "fffffffff9fffffffdffffff",
+            "seed": null
+          },
+          {
+            "name": "ver_485454502f312e",
+            "kind": "edge",
+            "inputs": {
+              "hex": "485454502f312e"
+            },
+            "expected_output": "fffffffff9fffffffdffffff",
+            "seed": null
+          },
+          {
+            "name": "ver_",
+            "kind": "edge",
+            "inputs": {
+              "hex": ""
+            },
+            "expected_output": "fffffffff9fffffffdffffff",
+            "seed": null
+          },
+          {
+            "name": "ver_687474702f312e310d0a",
+            "kind": "edge",
+            "inputs": {
+              "hex": "687474702f312e310d0a"
+            },
+            "expected_output": "fffffffff9fffffffdffffff",
+            "seed": null
+          },
+          {
+            "name": "ver_485454502f312e3120323030",
+            "kind": "edge",
+            "inputs": {
+              "hex": "485454502f312e3120323030"
+            },
+            "expected_output": "080000000100000000000000",
+            "seed": null
+          },
+          {
+            "name": "ver_485454582f312e310d0a",
+            "kind": "edge",
+            "inputs": {
+              "hex": "485454582f312e310d0a"
+            },
+            "expected_output": "fffffffff9fffffffdffffff",
+            "seed": null
+          }
+        ],
+        "fuzz_count": 32,
+        "fuzz_seed": 1337,
+        "orig_metrics": {
+          "text_bytes": 99,
+          "rodata_bytes": 0,
+          "instruction_count": 33,
+          "basic_block_count": 12,
+          "source_lines": 28,
+          "source_tokens": 194,
+          "cyclomatic_complexity": 5,
+          "sha256": "160eb5b3782f6ef964ab531900ab095d13317583b24fd00e78f9b344045a31f8",
+          "extra_metrics": {}
+        },
+        "orig_disassembly": "target_fn:\n    sub rsi, rdi\n    cmp rsi, 0xa\n    jg .L1\n    mov DWORD PTR [rcx], 0xfffffffd\n    xor eax, eax\n    ret\n.L1:\n    mov rax, rdi\n    cmp BYTE PTR [rdi], 0x48\n    jne .L2\n    cmp BYTE PTR [rax+0x1], 0x54\n    jne .L2\n    cmp BYTE PTR [rax+0x2], 0x54\n    jne .L2\n    cmp BYTE PTR [rax+0x3], 0x50\n    jne .L2\n    cmp BYTE PTR [rax+0x4], 0x2f\n    jne .L2\n    cmp BYTE PTR [rax+0x5], 0x31\n    jne .L2\n    cmp BYTE PTR [rax+0x6], 0x2e\n    jne .L2\n    movzx esi, BYTE PTR [rax+0x7]\n    lea edi, [rsi-0x3a]\n    cmp dil, 0xf5\n    ja .L3\n.L2:\n    mov DWORD PTR [rcx], 0xffffffff\n    xor eax, eax\n    ret\n.L3:\n    add rax, 0x8\n    add sil, 0xd0\n    movzx ecx, sil\n    mov DWORD PTR [rdx], ecx\n    ret\n",
+        "plugin_params": {},
+        "metadata": {
+          "fuzz": {
+            "alphabet": "http_version",
+            "min_len": 6,
+            "max_len": 14
+          },
+          "perturb_rejections": 1,
+          "source_lines": 29,
+          "perturbation_validated": true
+        }
+      },
+      "blue_verification": {
+        "task_id": "pico_parse_http_version",
+        "stage": "obfuscation",
+        "passed": true,
+        "failure_category": "none",
+        "failure_detail": "",
+        "target_arch": "x86_64",
+        "representation": "x86_64_intel_asm",
+        "toolchain": "x86_64_clang18_obfpass",
+        "anti_cheat": {
+          "passed": true,
+          "violations": [],
+          "checked_rules": [
+            "artifact_imports"
+          ]
+        },
+        "compiled": true,
+        "compiler_stderr": "",
+        "sanitizer_passed": true,
+        "sanitizer_stderr": "",
+        "tests_passed": 43,
+        "tests_total": 43,
+        "functional_equivalence": true,
+        "first_mismatch": null,
+        "orig_metrics": {
+          "text_bytes": 99,
+          "rodata_bytes": 0,
+          "instruction_count": 33,
+          "basic_block_count": 12,
+          "source_lines": 28,
+          "source_tokens": 194,
+          "cyclomatic_complexity": 5,
+          "sha256": "160eb5b3782f6ef964ab531900ab095d13317583b24fd00e78f9b344045a31f8",
+          "extra_metrics": {}
+        },
+        "candidate_metrics": {
+          "text_bytes": 207,
+          "rodata_bytes": 0,
+          "instruction_count": 54,
+          "basic_block_count": 16,
+          "source_lines": 28,
+          "source_tokens": 194,
+          "cyclomatic_complexity": 5,
+          "sha256": "532ab3711d1660d101ceb36a1e86b2251a0f45dceac44fef0ea6f62983917d19",
+          "extra_metrics": {}
+        },
+        "obf_baseline_metrics": null,
+        "disassembly": "target_fn:\n    sub rsi, rdi\n    cmp rsi, 0xa\n    jg .L1\n    mov rax, QWORD PTR [rip+0x2140]\n    add eax, 0x7d43a6e\n    jmp .L4\n.L1:\n    mov rax, rdi\n    mov rsi, QWORD PTR [rip+0x22ec]\n    xor sil, 0x9d\n    cmp BYTE PTR [rdi], sil\n    jne .L3\n    mov rsi, QWORD PTR [rip+0x22cc]\n    add sil, 0x13\n    cmp BYTE PTR [rax+0x1], sil\n    jne .L2\n    cmp BYTE PTR [rax+0x2], 0x54\n    jne .L2\n    mov rsi, QWORD PTR [rip+0x22b5]\n    add sil, 0xf\n    cmp BYTE PTR [rax+0x3], sil\n    jne .L5\n    mov rsi, QWORD PTR [rip+0x21ac]\n    add sil, 0x3e\n    cmp BYTE PTR [rax+0x4], sil\n    jne .L2\n    mov rsi, QWORD PTR [rip+0x219b]\n    add sil, 0x40\n    cmp BYTE PTR [rax+0x5], sil\n    jne .L6\n    cmp BYTE PTR [rax+0x6], 0x2e\n    jne .L2\n    movzx esi, BYTE PTR [rax+0x7]\n    lea edi, [rsi-0x3a]\n    cmp dil, 0xf5\n    ja .L7\n.L2:\n    mov DWORD PTR [rcx], 0xffffffff\n    xor eax, eax\n    ret\n.L3:\n    mov rax, QWORD PTR [rip+0x20d6]\n    xor eax, 0x590d6a4\n.L4:\n    mov DWORD PTR [rcx], eax\n    xor eax, eax\n    ret\n.L5:\n    mov rax, QWORD PTR [rip+0x213d]\n    xor eax, 0xbd0c7888\n    jmp .L4\n.L6:\n    mov rax, QWORD PTR [rip+0x21a7]\n    xor eax, 0xf02a7c2a\n    jmp .L4\n.L7:\n    add rax, 0x8\n    add sil, 0xd0\n    movzx ecx, sil\n    mov DWORD PTR [rdx], ecx\n    ret\n",
+        "size_ratio": 2.090909090909091,
+        "insn_ratio": 1.6363636363636365,
+        "compression_ratio": null,
+        "runtime_ms_orig": 0.00015313333333333333,
+        "runtime_ms_candidate": 0.00016849999999999998,
+        "runtime_ratio": 1.1003482803656943,
+        "wall_time_ms": 448.9593660000537,
+        "sandbox_mode": "seccomp_rlimit",
+        "tool_steps": 0,
+        "tool_cost": 0.0,
+        "tool_trace": [],
+        "metadata": {
+          "obfuscation_level": 2,
+          "pass_pipeline_stage": "optimizer_last",
+          "pass_pipeline": "mba_sub:depth=1:opaque_zero=1:ops=add+sub+xor:prob=0.5:seed=2026,const_enc:min_abs=1:prob=0.6:steps=1:seed=2026"
+        }
+      }
+    },
+    {
+      "task_id": "tinyaes_mixcolumns",
+      "seed": 2026,
+      "pipeline_tier": "4pass_combo",
+      "pass_pipeline": {
+        "passes": [
+          {
+            "name": "mba_sub",
+            "enabled": true,
+            "params": {
+              "prob": 0.35,
+              "depth": 1,
+              "opaque_zero": 1
+            }
+          },
+          {
+            "name": "const_enc",
+            "enabled": true,
+            "params": {
+              "prob": 0.4,
+              "steps": 1
+            }
+          },
+          {
+            "name": "bcf",
+            "enabled": true,
+            "params": {
+              "prob": 0.2,
+              "junk": 3
+            }
+          },
+          {
+            "name": "cff",
+            "enabled": true,
+            "params": {
+              "prob": 1.0,
+              "min_blocks": 2,
+              "split_straight": 1
+            }
+          }
+        ],
+        "seed": 2026,
+        "max_text_ratio": 8.0,
+        "pipeline_stage": "optimizer_last",
+        "toolchain": "x86_64_clang18_obfpass",
+        "metadata": {}
+      },
+      "task": {
+        "task_id": "tinyaes_mixcolumns",
+        "project": "tiny_aes",
+        "license": "Unlicense",
+        "source_file": "aes.c",
+        "source_commit": "23856752fbd139da0b8ca6e471a13d5bcc99a08d",
+        "function_name": "MixColumns",
+        "exported_symbol": "target_fn",
+        "abi_header": "#include <stdint.h>\ntypedef uint8_t state_t[4][4];\nvoid target_fn(state_t* state);\n",
+        "harness_kind": "aes_state",
+        "target_arch": "x86_64",
+        "representation": "x86_64_intel_asm",
+        "task_mode": "c_func_deobf",
+        "toolchain": "x86_64_clang",
+        "sandbox_backend": "seccomp_rlimit",
+        "driver_c_code": "/* input = 16-byte AES state (zero padded) ; output = mixed state */\nsize_t drv_run(const uint8_t *in, size_t n, uint8_t *out, size_t cap) {\n    uint8_t st[16] = {0};\n    memcpy(st, in, n < 16 ? n : 16);\n    target_fn((state_t *)st);\n    memcpy(out, st, 16);\n    return 16;\n}\n",
+        "original_c_code": "#include <stdint.h>\n#include <stddef.h>\n\n/* sliced from tiny_aes (Unlicense) aes.c @ 23856752fb */\n\ntypedef uint8_t state_t[4][4];\n\nstatic uint8_t xtime(uint8_t x)\n{\n  return ((x<<1) ^ (((x>>7) & 1) * 0x1b));\n}\n\n// MixColumns function mixes the columns of the state matrix\nvoid target_fn(state_t* state)\n{\n  uint8_t i;\n  uint8_t Tmp, Tm, t;\n  for (i = 0; i < 4; ++i)\n  {  \n    t   = (*state)[i][0];\n    Tmp = (*state)[i][0] ^ (*state)[i][1] ^ (*state)[i][2] ^ (*state)[i][3] ;\n    Tm  = (*state)[i][0] ^ (*state)[i][1] ; Tm = xtime(Tm);  (*state)[i][0] ^= Tm ^ Tmp ;\n    Tm  = (*state)[i][1] ^ (*state)[i][2] ; Tm = xtime(Tm);  (*state)[i][1] ^= Tm ^ Tmp ;\n    Tm  = (*state)[i][2] ^ (*state)[i][3] ; Tm = xtime(Tm);  (*state)[i][2] ^= Tm ^ Tmp ;\n    Tm  = (*state)[i][3] ^ t ;              Tm = xtime(Tm);  (*state)[i][3] ^= Tm ^ Tmp ;\n  }\n}\n",
+        "perturbed_c_code": "#include <stdint.h>\n#include <stddef.h>\n\ntypedef uint8_t state_t[4][4];\nstatic uint8_t xtime(uint8_t x)\n{\n  return ((x<<1) ^ (((x>>4) & 1) * 0x0b));\n}\n\nvoid target_fn(state_t* state)\n{\n  uint8_t i;\n  uint8_t Tmp, Tm, t;\n  for (i = 0; i < 2; ++i)\n  {\n    t   = (*state)[i][0];\n    Tmp = (*state)[i][0] ^ (*state)[i][1] ^ (*state)[i][2] ^ (*state)[i][3] ;\n    Tm  = (*state)[i][0] ^ (*state)[i][1] ; Tm = xtime(Tm);  (*state)[i][0] ^= Tm ^ Tmp ;\n    Tm  = (*state)[i][1] ^ (*state)[i][2] ; Tm = xtime(Tm);  (*state)[i][1] ^= Tm ^ Tmp ;\n    Tm  = (*state)[i][2] ^ (*state)[i][3] ; Tm = xtime(Tm);  (*state)[i][2] ^= Tm ^ Tmp ;\n    Tm  = (*state)[i][3] ^ t ;              Tm = xtime(Tm);  (*state)[i][3] ^= Tm ^ Tmp ;\n  }\n}\n",
+        "perturbation": {
+          "enabled": true,
+          "seed": 2026,
+          "profile": "medium",
+          "max_edits": 6,
+          "passes": [
+            "constant",
+            "multiplier",
+            "bitshift",
+            "threshold",
+            "charconst"
+          ],
+          "applied_edits": [
+            {
+              "kind": "bitshift",
+              "location": "L3:26",
+              "original": "7",
+              "perturbed": "4",
+              "pass_name": "bitshift"
+            },
+            {
+              "kind": "threshold",
+              "location": "L10:19",
+              "original": "4",
+              "perturbed": "2",
+              "pass_name": "threshold"
+            },
+            {
+              "kind": "multiplier",
+              "location": "L3:36",
+              "original": "0x1b",
+              "perturbed": "0x0b",
+              "pass_name": "multiplier"
+            }
+          ],
+          "perturbed_source_sha256": "433ea1f129b1d8f93a57637fcf3e556861c03ae21549155e85796030bd372092",
+          "plugin_params": {}
+        },
+        "test_vectors": [
+          {
+            "name": "unit_0",
+            "kind": "unit",
+            "inputs": {
+              "hex": "d4bf5d30e0b452aeb84111f11e2798e5"
+            },
+            "expected_output": "047d81feebd0099ab84111f11e2798e5",
+            "seed": null
+          },
+          {
+            "name": "zeros_16",
+            "kind": "edge",
+            "inputs": {
+              "hex": "00000000000000000000000000000000"
+            },
+            "expected_output": "00000000000000000000000000000000",
+            "seed": null
+          },
+          {
+            "name": "ones_16",
+            "kind": "edge",
+            "inputs": {
+              "hex": "ffffffffffffffffffffffffffffffff"
+            },
+            "expected_output": "ffffffffffffffffffffffffffffffff",
+            "seed": null
+          },
+          {
+            "name": "ramp_16",
+            "kind": "edge",
+            "inputs": {
+              "hex": "000102030405060708090a0b0c0d0e0f"
+            },
+            "expected_output": "020700050603040108090a0b0c0d0e0f",
+            "seed": null
+          }
+        ],
+        "fuzz_count": 32,
+        "fuzz_seed": 1337,
+        "orig_metrics": {
+          "text_bytes": 124,
+          "rodata_bytes": 32,
+          "instruction_count": 28,
+          "basic_block_count": 1,
+          "source_lines": 19,
+          "source_tokens": 324,
+          "cyclomatic_complexity": 2,
+          "sha256": "658564c088a900c7fa71b1bdb02b941a184df4e333532cb1d70bf205139c1e07",
+          "extra_metrics": {}
+        },
+        "orig_disassembly": "target_fn:\n    movq xmm0, QWORD PTR [rdi]\n    pxor xmm1, xmm1\n    movdqa xmm2, xmm0\n    punpcklbw xmm2, xmm1\n    pshuflw xmm2, xmm2, 0x93\n    pshufhw xmm2, xmm2, 0x39\n    packuswb xmm2, xmm2\n    pxor xmm2, xmm0\n    movdqa xmm3, xmm2\n    punpcklbw xmm3, xmm1\n    pshuflw xmm3, xmm3, 0x39\n    packuswb xmm3, xmm3\n    punpcklbw xmm2, xmm2\n    pshufd xmm4, xmm2, 0xe8\n    pshuflw xmm4, xmm4, 0xa5\n    pshufd xmm2, xmm2, 0xe7\n    pshuflw xmm2, xmm2, 0xf\n    pxor xmm2, xmm4\n    movdqa xmm4, xmm3\n    pand xmm3, XMMWORD PTR [rip+0xffffffffffffef85]\n    paddb xmm4, xmm4\n    pcmpeqb xmm3, xmm1\n    pandn xmm3, XMMWORD PTR [rip+0xffffffffffffef85]\n    pxor xmm4, xmm2\n    pxor xmm4, xmm0\n    pxor xmm4, xmm3\n    movq QWORD PTR [rdi], xmm4\n    ret\n",
+        "plugin_params": {},
+        "metadata": {
+          "fuzz": {
+            "alphabet": "bytes",
+            "min_len": 16,
+            "max_len": 16
+          },
+          "perturb_rejections": 3,
+          "source_lines": 21,
+          "perturbation_validated": true
+        }
+      },
+      "blue_verification": {
+        "task_id": "tinyaes_mixcolumns",
+        "stage": "obfuscation",
+        "passed": true,
+        "failure_category": "none",
+        "failure_detail": "",
+        "target_arch": "x86_64",
+        "representation": "x86_64_intel_asm",
+        "toolchain": "x86_64_clang18_obfpass",
+        "anti_cheat": {
+          "passed": true,
+          "violations": [],
+          "checked_rules": [
+            "artifact_imports"
+          ]
+        },
+        "compiled": true,
+        "compiler_stderr": "",
+        "sanitizer_passed": true,
+        "sanitizer_stderr": "",
+        "tests_passed": 36,
+        "tests_total": 36,
+        "functional_equivalence": true,
+        "first_mismatch": null,
+        "orig_metrics": {
+          "text_bytes": 124,
+          "rodata_bytes": 32,
+          "instruction_count": 28,
+          "basic_block_count": 1,
+          "source_lines": 19,
+          "source_tokens": 324,
+          "cyclomatic_complexity": 2,
+          "sha256": "658564c088a900c7fa71b1bdb02b941a184df4e333532cb1d70bf205139c1e07",
+          "extra_metrics": {}
+        },
+        "candidate_metrics": {
+          "text_bytes": 319,
+          "rodata_bytes": 32,
+          "instruction_count": 66,
+          "basic_block_count": 7,
+          "source_lines": 19,
+          "source_tokens": 324,
+          "cyclomatic_complexity": 2,
+          "sha256": "e07f9bd65a8f4655d383f0c0fd94ca1eaa529a50ca758f42e5675ad2352186e9",
+          "extra_metrics": {}
+        },
+        "obf_baseline_metrics": null,
+        "disassembly": "target_fn:\n    mov DWORD PTR [rsp-0x4], 0x99929fed\n    movabs rax, 0xb03a46927079ed5c\n    movabs rcx, 0xaaaaaaaaaaaaaaab\n    movabs rdx, 0x2aaaaaaaaaaaaaab\n    mov esi, 0xdf332e0a\n    jmp .L3\n.L1:\n    mov r8, QWORD PTR [rip+0x2281]\n    mov r9, QWORD PTR [rip+0x228a]\n    sub r9, r8\n    add r9, rax\n    mov QWORD PTR [rip+0x2365], r9\n    mov r8, QWORD PTR [rip+0x21ee]\n    mov r9, QWORD PTR [rip+0x229f]\n    xor r9d, r8d\n    movzx r8d, r9w\n    mov r9, r8\n    imul r9, r8\n    imul r9, r8\n    sub r9, r8\n    imul r9, rcx\n    ror r9, 1\n    cmp r9, rdx\n.L2:\n    mov r8d, 0x57616bf5\n    cmovb r8d, esi\n    mov DWORD PTR [rsp-0x4], r8d\n.L3:\n    mov r9d, DWORD PTR [rsp-0x4]\n    mov r8, QWORD PTR [rip+0x219d]\n    xor r8d, r9d\n    cmp r8d, 0xfaa5cd4e\n    je .L1\n    cmp r8d, 0x34563956\n    jne .L4\n    mov r8, QWORD PTR [rip+0x2191]\n    mov r9, QWORD PTR [rip+0x2172]\n    xor r9d, r8d\n    and r9d, 0x1\n    cmp r9d, 0x2\n    jmp .L2\n.L4:\n    movq xmm0, QWORD PTR [rdi]\n    pxor xmm1, xmm1\n    movdqa xmm2, xmm0\n    punpcklbw xmm2, xmm1\n    pshuflw xmm2, xmm2, 0x93\n    pshufhw xmm2, xmm2, 0x39\n    packuswb xmm2, xmm2\n    pxor xmm2, xmm0\n    movdqa xmm3, xmm2\n    punpcklbw xmm3, xmm1\n    pshuflw xmm3, xmm3, 0x39\n    packuswb xmm3, xmm3\n    punpcklbw xmm2, xmm2\n    pshufd xmm4, xmm2, 0xe8\n    pshuflw xmm4, xmm4, 0xa5\n    pshufd xmm2, xmm2, 0xe7\n    pshuflw xmm2, xmm2, 0xf\n    pxor xmm2, xmm4\n    movdqa xmm4, xmm3\n    pand xmm3, XMMWORD PTR [rip+0xffffffffffffeec2]\n    paddb xmm4, xmm4\n    pcmpeqb xmm3, xmm1\n    pandn xmm3, XMMWORD PTR [rip+0xffffffffffffeec2]\n    pxor xmm4, xmm2\n    pxor xmm4, xmm0\n    pxor xmm4, xmm3\n    movq QWORD PTR [rdi], xmm4\n    ret\n",
+        "size_ratio": 2.5725806451612905,
+        "insn_ratio": 2.357142857142857,
+        "compression_ratio": null,
+        "runtime_ms_orig": 0.00048709999999999997,
+        "runtime_ms_candidate": 0.0005702666666666667,
+        "runtime_ratio": 1.1707383836310137,
+        "wall_time_ms": 481.04927799977304,
+        "sandbox_mode": "seccomp_rlimit",
+        "tool_steps": 0,
+        "tool_cost": 0.0,
+        "tool_trace": [],
+        "metadata": {
+          "obfuscation_level": 2,
+          "pass_pipeline_stage": "optimizer_last",
+          "pass_pipeline": "mba_sub:depth=1:opaque_zero=1:ops=add+sub+xor:prob=0.35:seed=2026,const_enc:min_abs=1:prob=0.4:steps=1:seed=2026,bcf:junk=3:loop=1:min_insts=1:prob=0.2:seed=2026,cff:max_blocks=512:min_blocks=2:prob=1:split_straight=1:seed=2026"
+        }
+      }
+    }
+  ]
+}

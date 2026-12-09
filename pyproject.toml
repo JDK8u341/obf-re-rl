@@ -75,7 +75,7 @@ obf-re-rl = "obf_re_rl.orchestrator.loop:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-"obf_re_rl.corpus" = ["manifest.yaml", "vendor/**/*"]
+"obf_re_rl.corpus" = ["*.yaml", "*.json", "vendor/**/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

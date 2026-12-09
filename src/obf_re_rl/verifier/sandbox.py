@@ -51,9 +51,13 @@ from . import compiler as cc
 
 RUNNER_MAIN_C = r"""
 /* ---- generic runner main (trusted) ---- */
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include <dlfcn.h>
 #include <errno.h>
+#include <pthread.h>
+#include <sched.h>
 #include <stdio.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
@@ -68,13 +72,17 @@ RUNNER_MAIN_C = r"""
 #ifndef SECCOMP_RET_KILL_PROCESS
 #define SECCOMP_RET_KILL_PROCESS 0x80000000U
 #endif
+#ifndef CLONE_THREAD
+#define CLONE_THREAD 0x00010000U
+#endif
 #define OUT_CAP 65536
 #define MAX_FRAMES 100000
 
 #define BPF_ALLOW() BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW)
 #define BPF_KILL() BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS)
+#define BPF_ERRNO(e) BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ((e) & SECCOMP_RET_DATA))
 
-static int install_filter(const int *nrs, int n, int allowlist) {
+static int install_filter(const int *nrs, int n, int allowlist, int allow_threads) {
     struct sock_filter f[256];
     int k = 0;
     f[k++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, arch));
@@ -83,6 +91,29 @@ static int install_filter(const int *nrs, int n, int allowlist) {
     f[k++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr));
     f[k++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, 0x40000000, 0, 1); /* x32 ABI */
     f[k++] = (struct sock_filter)BPF_KILL();
+    if (!allowlist) {
+#ifdef SYS_clone3
+        if (allow_threads) {
+            /* Force glibc clone3 -> clone fallback so clone flags are inspected below */
+            f[k++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_clone3, 0, 1);
+            f[k++] = (struct sock_filter)BPF_ERRNO(ENOSYS);
+        } else {
+            f[k++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_clone3, 0, 1);
+            f[k++] = (struct sock_filter)BPF_KILL();
+        }
+#endif
+        if (allow_threads) {
+            /* Allow clone ONLY when CLONE_THREAD is set; kill process fork attempts */
+            f[k++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_clone, 0, 4);
+            f[k++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0]));
+            f[k++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, CLONE_THREAD, 1, 0);
+            f[k++] = (struct sock_filter)BPF_KILL();
+            f[k++] = (struct sock_filter)BPF_ALLOW();
+        } else {
+            f[k++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_clone, 0, 1);
+            f[k++] = (struct sock_filter)BPF_KILL();
+        }
+    }
     for (int i = 0; i < n; i++) {
         f[k++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (unsigned)nrs[i], 0, 1);
         f[k++] = allowlist ? (struct sock_filter)BPF_ALLOW() : (struct sock_filter)BPF_KILL();
@@ -106,6 +137,9 @@ static const int ALLOW_SYSCALLS[] = {
     SYS_read, SYS_write, SYS_close, SYS_mmap, SYS_munmap, SYS_mremap, SYS_brk, SYS_mprotect,
     SYS_madvise, SYS_futex, SYS_clock_gettime, SYS_gettimeofday, SYS_exit, SYS_exit_group,
     SYS_rt_sigreturn, SYS_sched_yield, SYS_getrandom, SYS_rt_sigprocmask, SYS_nanosleep,
+#ifdef SYS_rseq
+    SYS_rseq,
+#endif
 };
 
 static void die(int code, const char *msg) {
@@ -146,19 +180,80 @@ static void set_rl(int res, rlim_t v) {
     if (setrlimit(res, &rl) != 0) die(97, "runner: setrlimit failed\n");
 }
 
+typedef struct {
+    int tid;
+    int nframes;
+    int reps;
+    int apply_stage2;
+    uint8_t **frames;
+    const uint32_t *lens;
+    pthread_barrier_t *barrier;
+    uint8_t **out_bufs;
+    uint32_t *out_lens;
+    int alloc_err;
+    int mismatch;
+} mt_worker_arg_t;
+
+static void *mt_worker(void *vp) {
+    mt_worker_arg_t *a = (mt_worker_arg_t *)vp;
+    uint8_t *scratch = (uint8_t *)calloc(1, OUT_CAP);
+    if (!scratch) a->alloc_err = 1;
+    if (a->apply_stage2 &&
+        install_filter(ALLOW_SYSCALLS, (int)(sizeof(ALLOW_SYSCALLS) / sizeof(int)), 1, 0) != 0) {
+        die(95, "runner: seccomp stage2 unavailable in worker\n");
+    }
+    pthread_barrier_wait(a->barrier);
+    if (a->alloc_err) return NULL;
+    size_t prev_ol = 0;
+    for (int r = 0; r < a->reps; r++) {
+        for (int i = 0; i < a->nframes; i++) {
+            int idx = (i + a->tid) % a->nframes;
+            if (prev_ol) memset(scratch, 0, prev_ol);
+            size_t ol = drv_run(a->frames[idx], a->lens[idx], scratch, OUT_CAP);
+            if (ol > OUT_CAP) ol = OUT_CAP;
+            prev_ol = ol;
+            if (r == 0) {
+                uint8_t *copy = (uint8_t *)malloc(ol ? ol : 1);
+                if (!copy) {
+                    a->alloc_err = 1;
+                    free(scratch);
+                    return NULL;
+                }
+                if (ol) memcpy(copy, scratch, ol);
+                a->out_bufs[idx] = copy;
+                a->out_lens[idx] = (uint32_t)ol;
+            } else {
+                if ((uint32_t)ol != a->out_lens[idx] ||
+                    (ol && memcmp(a->out_bufs[idx], scratch, ol) != 0)) {
+                    a->mismatch = 1;
+                }
+            }
+        }
+    }
+    free(scratch);
+    return NULL;
+}
+
 int main(int argc, char **argv) {
     const char *so = NULL;
-    int san = 0, no_seccomp = 0, bench = 0;
+    int san = 0, no_seccomp = 0, bench = 0, threads = 1, reps = 1;
     long cpu = 5, mem_mb = 512;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--san")) san = 1;
         else if (!strcmp(argv[i], "--no-seccomp")) no_seccomp = 1;
         else if (!strcmp(argv[i], "--bench") && i + 1 < argc) bench = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--threads") && i + 1 < argc) threads = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--reps") && i + 1 < argc) reps = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--cpu") && i + 1 < argc) cpu = atol(argv[++i]);
         else if (!strcmp(argv[i], "--mem") && i + 1 < argc) mem_mb = atol(argv[++i]);
         else so = argv[i];
     }
     if (!so) die(99, "runner: missing so path\n");
+    if (threads < 1) threads = 1;
+    if (threads > 16) threads = 16;
+    if (reps < 1) reps = 1;
+    if (reps > 1000) reps = 1000;
+    int mt = (threads > 1 && bench == 0);
 
     /* read every input frame BEFORE locking down */
     uint8_t **frames = (uint8_t **)calloc(MAX_FRAMES, sizeof(uint8_t *));
@@ -181,7 +276,7 @@ int main(int argc, char **argv) {
     prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
     set_rl(RLIMIT_CORE, 0);
     set_rl(RLIMIT_FSIZE, 0);
-    set_rl(RLIMIT_NPROC, 0);
+    if (!mt) set_rl(RLIMIT_NPROC, 0);
     {
         struct rlimit cl = {(rlim_t)cpu, (rlim_t)cpu + 1};
         setrlimit(RLIMIT_CPU, &cl);
@@ -190,7 +285,7 @@ int main(int argc, char **argv) {
         set_rl(RLIMIT_AS, (rlim_t)mem_mb << 20);
         set_rl(RLIMIT_NOFILE, 16);
     }
-    if (!no_seccomp && install_filter(DENY_SYSCALLS, (int)(sizeof(DENY_SYSCALLS) / sizeof(int)), 0) != 0)
+    if (!no_seccomp && install_filter(DENY_SYSCALLS, (int)(sizeof(DENY_SYSCALLS) / sizeof(int)), 0, mt) != 0)
         die(95, "runner: seccomp stage1 unavailable\n");
 
     void *h = dlopen(so, RTLD_NOW | RTLD_LOCAL);
@@ -199,9 +294,53 @@ int main(int argc, char **argv) {
     if (!sym) die(93, "runner: target_fn missing\n");
     g_fn_ptr = (__typeof__(g_fn_ptr))sym;
 
-    if (!san && !no_seccomp &&
-        install_filter(ALLOW_SYSCALLS, (int)(sizeof(ALLOW_SYSCALLS) / sizeof(int)), 1) != 0)
+    if (!mt && !san && !no_seccomp &&
+        install_filter(ALLOW_SYSCALLS, (int)(sizeof(ALLOW_SYSCALLS) / sizeof(int)), 1, 0) != 0)
         die(95, "runner: seccomp stage2 unavailable\n");
+
+    if (mt) {
+        if (nframes == 0) _exit(0);
+        pthread_t tids[16];
+        mt_worker_arg_t args[16];
+        pthread_barrier_t barrier;
+        if (pthread_barrier_init(&barrier, NULL, (unsigned)threads) != 0)
+            die(91, "runner: pthread_barrier_init failed\n");
+        for (int t = 0; t < threads; t++) {
+            memset(&args[t], 0, sizeof(args[t]));
+            args[t].tid = t;
+            args[t].nframes = nframes;
+            args[t].reps = reps;
+            args[t].apply_stage2 = (!san && !no_seccomp);
+            args[t].frames = frames;
+            args[t].lens = lens;
+            args[t].barrier = &barrier;
+            args[t].out_bufs = (uint8_t **)calloc((size_t)nframes, sizeof(uint8_t *));
+            args[t].out_lens = (uint32_t *)calloc((size_t)nframes, sizeof(uint32_t));
+            if (!args[t].out_bufs || !args[t].out_lens) die(92, "runner: out of memory\n");
+        }
+        for (int t = 0; t < threads; t++) {
+            if (pthread_create(&tids[t], NULL, mt_worker, &args[t]) != 0)
+                die(91, "runner: pthread_create failed\n");
+        }
+        for (int t = 0; t < threads; t++) pthread_join(tids[t], NULL);
+        for (int t = 0; t < threads; t++) {
+            if (args[t].alloc_err) die(92, "runner: worker allocation failed\n");
+            if (args[t].mismatch) die(89, "runner: multi-threaded non-deterministic output across reps\n");
+        }
+        for (int t = 1; t < threads; t++) {
+            for (int i = 0; i < nframes; i++) {
+                if (args[t].out_lens[i] != args[0].out_lens[i] ||
+                    (args[0].out_lens[i] && memcmp(args[t].out_bufs[i], args[0].out_bufs[i], args[0].out_lens[i]) != 0)) {
+                    die(89, "runner: multi-threaded non-deterministic output across threads\n");
+                }
+            }
+        }
+        for (int i = 0; i < nframes; i++) {
+            uint32_t l32 = args[0].out_lens[i];
+            if (write_full(1, &l32, 4) != 0 || (l32 && write_full(1, args[0].out_bufs[i], l32) != 0)) _exit(92);
+        }
+        _exit(0);
+    }
 
     uint8_t *out = (uint8_t *)malloc(OUT_CAP);
     memset(out, 0, OUT_CAP);
@@ -217,17 +356,47 @@ int main(int argc, char **argv) {
         write_full(1, &dt, 8);
         _exit(0);
     }
+    if (reps == 1) {
+        for (int i = 0; i < nframes; i++) {
+            size_t ol = drv_run(frames[i], lens[i], out, OUT_CAP);
+            if (ol > OUT_CAP) ol = OUT_CAP;
+            uint32_t l32 = (uint32_t)ol;
+            if (write_full(1, &l32, 4) != 0 || write_full(1, out, ol) != 0) _exit(92);
+        }
+        _exit(0);
+    }
+    if (nframes == 0) _exit(0);
+    uint8_t **st_bufs = (uint8_t **)calloc((size_t)nframes, sizeof(uint8_t *));
+    uint32_t *st_lens = (uint32_t *)calloc((size_t)nframes, sizeof(uint32_t));
+    if (!st_bufs || !st_lens) die(92, "runner: out of memory\n");
+    for (int r = 0; r < reps; r++) {
+        for (int i = 0; i < nframes; i++) {
+            memset(out, 0, OUT_CAP);
+            size_t ol = drv_run(frames[i], lens[i], out, OUT_CAP);
+            if (ol > OUT_CAP) ol = OUT_CAP;
+            if (r == 0) {
+                uint8_t *copy = (uint8_t *)malloc(ol ? ol : 1);
+                if (!copy) die(92, "runner: out of memory\n");
+                if (ol) memcpy(copy, out, ol);
+                st_bufs[i] = copy;
+                st_lens[i] = (uint32_t)ol;
+            } else if ((uint32_t)ol != st_lens[i] || (ol && memcmp(st_bufs[i], out, ol) != 0)) {
+                die(89, "runner: non-deterministic output across reps\n");
+            }
+        }
+    }
     for (int i = 0; i < nframes; i++) {
-        size_t ol = drv_run(frames[i], lens[i], out, OUT_CAP);
-        if (ol > OUT_CAP) ol = OUT_CAP;
-        uint32_t l32 = (uint32_t)ol;
-        if (write_full(1, &l32, 4) != 0 || write_full(1, out, ol) != 0) _exit(92);
+        uint32_t l32 = st_lens[i];
+        if (write_full(1, &l32, 4) != 0 || (l32 && write_full(1, st_bufs[i], l32) != 0)) _exit(92);
     }
     _exit(0);
 }
 """
 
 RUNNER_PRELUDE = r"""
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -251,10 +420,23 @@ def runner_source(abi_header: str, driver_c: str) -> str:
     )
 
 
-def build_runner(abi_header: str, driver_c: str, *, sanitize: bool = False, timeout: float = 60.0) -> Path:
+def build_runner(
+    abi_header: str,
+    driver_c: str,
+    *,
+    sanitize: bool = False,
+    sanitizer: str | None = None,
+    timeout: float = 60.0,
+) -> Path:
     """Compile (or fetch from cache) the runner executable for a task driver."""
+    mode = sanitizer if sanitizer is not None else ("asan_ubsan" if sanitize else "none")
+    if not isinstance(mode, str) or mode not in ("none", "asan_ubsan", "tsan"):
+        raise ValueError(
+            f"unsupported sanitizer mode: {mode!r} (expected 'none', 'asan_ubsan', or 'tsan')"
+        )
     src = runner_source(abi_header, driver_c)
-    key = cc.sha256_text("runner-v3", src, "san" if sanitize else "plain")
+    cache_tag = {"none": "plain", "asan_ubsan": "san", "tsan": "tsan"}[mode]
+    key = cc.sha256_text("runner-v4", src, cache_tag)
     hit = cc.cache_lookup(key, "runner")
     if hit:
         return hit
@@ -263,12 +445,17 @@ def build_runner(abi_header: str, driver_c: str, *, sanitize: bool = False, time
         d = Path(td)
         (d / "runner.c").write_text(src, encoding="utf-8")
         flags = ["-O1", "-w", "-std=gnu11", "-fno-stack-protector"]
-        if sanitize:
+        if mode == "asan_ubsan":
             flags += ["-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-fno-omit-frame-pointer"]
-        else:
-            flags += ["-static-pie"] if False else []
+        elif mode == "tsan":
+            flags += ["-fsanitize=thread", "-fno-omit-frame-pointer"]
         out = d / "runner"
-        p = cc.run_tool([clang, *flags, "-o", str(out), str(d / "runner.c"), "-ldl"], cwd=d, timeout=timeout, mem_mb=4096)
+        p = cc.run_tool(
+            [clang, *flags, "-o", str(out), str(d / "runner.c"), "-ldl", "-lpthread"],
+            cwd=d,
+            timeout=timeout,
+            mem_mb=4096,
+        )
         if p.returncode != 0:
             raise cc.ToolError(f"runner build failed: {p.stderr[-2000:]}")
         return cc.cache_store(key, "runner", out)
@@ -308,8 +495,20 @@ class SandboxBackend(ABC):
     name = "abstract"
 
     @abstractmethod
-    def run(self, so_path: Path, runner: Path, inputs: list[bytes], *, timeout: float = 5.0,
-            bench_reps: int = 0, sanitize: bool = False, mem_mb: int = 512) -> SandboxResult: ...
+    def run(
+        self,
+        so_path: Path,
+        runner: Path,
+        inputs: list[bytes],
+        *,
+        timeout: float = 5.0,
+        bench_reps: int = 0,
+        sanitize: bool = False,
+        mem_mb: int = 512,
+        threads: int = 1,
+        reps: int = 1,
+        tsan: bool = False,
+    ) -> SandboxResult: ...
 
     def describe(self) -> str:
         return self.name
@@ -326,8 +525,27 @@ class SeccompRlimitSandbox(SandboxBackend):
     def describe(self) -> str:
         return "seccomp_rlimit" + ("(DEGRADED: seccomp disabled)" if self.no_seccomp else "")
 
-    def run(self, so_path: Path, runner: Path, inputs: list[bytes], *, timeout: float = 5.0,
-            bench_reps: int = 0, sanitize: bool = False, mem_mb: int = 512) -> SandboxResult:
+    def run(
+        self,
+        so_path: Path,
+        runner: Path,
+        inputs: list[bytes],
+        *,
+        timeout: float = 5.0,
+        bench_reps: int = 0,
+        sanitize: bool = False,
+        mem_mb: int = 512,
+        threads: int = 1,
+        reps: int = 1,
+        tsan: bool = False,
+    ) -> SandboxResult:
+        eff_threads = max(1, min(16, int(threads)))
+        eff_reps = max(1, min(1000, int(reps)))
+        cpu_limit = (
+            max(1, int(timeout) + 1)
+            if eff_threads <= 1
+            else max(1, int(timeout * eff_threads) + 2)
+        )
         payload = b"".join(struct.pack("<I", len(b)) + b for b in inputs) + struct.pack("<I", 0xFFFFFFFF)
         # fresh private dir; the candidate .so is copied in so only ITS path is ever visible
         with tempfile.TemporaryDirectory(prefix="sbx_") as td:
@@ -336,20 +554,28 @@ class SeccompRlimitSandbox(SandboxBackend):
             cand = d / "libcand.so"
             shutil.copy2(so_path, cand)
             cand.chmod(0o755)
-            cmd = [str(runner), "--cpu", str(max(1, int(timeout) + 1)), "--mem", str(mem_mb)]
-            if sanitize:
+            cmd = [str(runner), "--cpu", str(cpu_limit), "--mem", str(mem_mb)]
+            if sanitize or tsan:
                 cmd.append("--san")
             if self.no_seccomp:
                 cmd.append("--no-seccomp")
             if bench_reps:
                 cmd += ["--bench", str(bench_reps)]
+            if eff_threads > 1:
+                cmd += ["--threads", str(eff_threads)]
+            if eff_reps > 1:
+                cmd += ["--reps", str(eff_reps)]
             cmd.append(str(cand))
-            env = {
-                "LC_ALL": "C",
-                "ASAN_OPTIONS": "detect_leaks=0:abort_on_error=0:exitcode=86:allocator_may_return_null=1:"
-                                "hard_rss_limit_mb=1536:symbolize=0:handle_segv=1:detect_stack_use_after_return=0",
-                "UBSAN_OPTIONS": "print_stacktrace=0:halt_on_error=1:exitcode=87",
-            }
+            env: dict[str, str] = {"LC_ALL": "C"}
+            if tsan:
+                env["TSAN_OPTIONS"] = "halt_on_error=1:exitcode=88:second_deadlock_stack=1:symbolize=0"
+            else:
+                env["ASAN_OPTIONS"] = (
+                    "detect_leaks=0:abort_on_error=0:exitcode=86:allocator_may_return_null=1:"
+                    "hard_rss_limit_mb=1536:symbolize=0:handle_segv=1:detect_stack_use_after_return=0"
+                )
+                env["UBSAN_OPTIONS"] = "print_stacktrace=0:halt_on_error=1:exitcode=87"
+                env["TSAN_OPTIONS"] = "halt_on_error=1:exitcode=88:second_deadlock_stack=1:symbolize=0"
             t0 = time.perf_counter()
             try:
                 proc = subprocess.Popen(
@@ -406,9 +632,28 @@ class SeccompRlimitSandbox(SandboxBackend):
             res.status = "crash"
             res.detail = f"sanitizer abort on vector {done}"
             return res
-        if rc in (92, 93, 94, 95, 96, 97, 98, 99):
-            msgs = {92: "output pipe closed", 93: "target_fn missing", 94: "dlopen failed", 95: "seccomp unavailable",
-                    96: "bad input framing", 97: "setrlimit failed", 98: "cannot drop privileges", 99: "runner usage"}
+        if rc == 88:
+            res.status = "crash"
+            res.detail = "ThreadSanitizer abort (data race or deadlock)"
+            return res
+        if rc == 89:
+            res.status = "crash"
+            res.detail = "non-deterministic output across threads/reps"
+            return res
+        if rc in (91, 92, 93, 94, 95, 96, 97, 98, 99):
+            msgs = {
+                91: "thread creation failed",
+                92: "runner out of memory"
+                if ("out of memory" in err_s or "allocation failed" in err_s)
+                else "output pipe closed",
+                93: "target_fn missing",
+                94: "dlopen failed",
+                95: "seccomp unavailable",
+                96: "bad input framing",
+                97: "setrlimit failed",
+                98: "cannot drop privileges",
+                99: "runner usage",
+            }
             res.status = "sandbox_unavailable" if rc in (95, 97, 98) else ("load_error" if rc in (93, 94) else "internal_error")
             res.detail = f"{msgs[rc]}: {err_s.strip()[:300]}"
             return res
@@ -429,6 +674,13 @@ def get_sandbox(name: str = "seccomp_rlimit") -> SandboxBackend:
 
 def sanitizer_summary(stderr: str, limit: int = 600) -> str:
     """Keep only sanitizer diagnostics so candidate stdout/stderr can't exfiltrate data."""
-    keep = [ln for ln in stderr.splitlines() if "ERROR: AddressSanitizer" in ln or "runtime error" in ln
-            or ln.startswith("SUMMARY:")]
+    keep = [
+        ln
+        for ln in stderr.splitlines()
+        if "ERROR: AddressSanitizer" in ln
+        or "WARNING: ThreadSanitizer" in ln
+        or "ERROR: ThreadSanitizer" in ln
+        or "runtime error" in ln
+        or ln.startswith("SUMMARY:")
+    ]
     return "\n".join(keep)[:limit]

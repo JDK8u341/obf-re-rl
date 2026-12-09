@@ -100,6 +100,7 @@ from obf_re_rl.protocol import (
     VerifyObfuscationResponse,
 )
 from obf_re_rl.registry import PROMPT_STRATEGY_REGISTRY, WORKFLOW_REGISTRY
+from obf_re_rl.verifier.red_tools import MAX_VECTORS_PER_PROBE
 
 
 def _make_colab_usage_stdout(
@@ -1806,11 +1807,13 @@ def test_docker_red_tool_sandbox_adversarial_red_team_suite(
             )
             assert not r_inj.ok
 
-        # 4. probe_emulate budget enforcement (budget=2) + max vectors per call (9 > 8)
+        # 4. probe_emulate budget enforcement (budget=2) + max vectors per call (MAX_VECTORS_PER_PROBE + 1)
         sample_hex = task.test_vectors[0].inputs["hex"]
         r_too_many = vc.call_red_tool(
             RedToolCallRequest(
-                session_id=sid, tool_name="probe_emulate", arguments={"inputs": [sample_hex] * 9}
+                session_id=sid,
+                tool_name="probe_emulate",
+                arguments={"inputs": [sample_hex] * (MAX_VECTORS_PER_PROBE + 1)},
             )
         )
         assert not r_too_many.ok and r_too_many.remaining_probes == 1

@@ -1,4 +1,5 @@
-# Economical NVIDIA T4 (16GB VRAM, Turing sm_75, ~1.9 CU/hr) profile for obf-re-rl.
+# Economical NVIDIA T4 (16GB VRAM, Turing sm_75, ~1.32 CU/hr observed Dec 8, 2026; deprecated for RL) profile for obf-re-rl.
+# Note: Observed CU/hr rates are account- and date-specific point-in-time observations (NOT Google Colab SLA guarantees).
 #
 # Best for:
 #   - Low-cost CU probing and 4-bit NF4 inference on <=4.5B open-weight models
@@ -20,14 +21,14 @@ hardware:
   preferred_dtype: float16
   default_quantization: nf4
   high_mem: false
-  estimated_cu_per_hour: 1.9
+  estimated_cu_per_hour: 1.32
   max_cu_budget: 10.0
   max_batch_size: 4
   max_context_tokens: 4096
   recommended_param_range_b: [1.5, 4.5]
   metadata:
     architecture: Turing_sm75
-    notes: "No native BF16 or FlashAttention-2; use FP16 + 4-bit NF4 for <=4.5B probing."
+    notes: "Observed Dec 8, 2026: 1.32 CU/hr (point-in-time non-SLA observation, NOT a Google Colab SLA guarantee); deprecated for RL; no native BF16 or FlashAttention-2; use FP16 + 4-bit NF4 for <=4.5B probing."
 
 blue_model:
   model_id: Qwen/Qwen3-4B-Thinking-2507
@@ -68,7 +69,7 @@ verifier:
   sandbox_backend: seccomp_rlimit
 
 colab:
-  colab_bin: /home/antigravity/.local/bin/colab
+  colab_bin: colab
   execution_mode: managed
   keep_session_alive: false
   engine: transformers

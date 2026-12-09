@@ -1,9 +1,10 @@
 # Model Survey, Verification Audit & Colab Compute Economics (`obf-re-rl`)
 
 > **Author**: Senior Model & Compute Economics Auditor (`@model-auditor`)  
-> **Target Repository**: `/home/antigravity/obf-re-rl`  
+> **Target Repository**: `JDK8u341/obf-re-rl`  
 > **Audit Date**: December 7, 2026 (Live-verified against Hugging Face Hub API, `config.json`, and `chat_template.jinja`)  
 > **Scope**: Fact-checked late-2026 open-weight LLM survey (1.5B–9B primary sweet spot + 12B–14B stretch) for **x86-64 Binary Obfuscation ↔ Static Reverse Engineering GRPO self-play**, paired with exact VRAM/KV-cache math, T4 vs L4 vs A100 hardware economics, and a concrete **< 10 CU Multi-Model Probing Plan**.
+> **Historical Baseline Note (Updated Dec 8, 2026)**: Pre-probe estimates below are preserved for historical traceability; live Wave 1+2 empirical outcomes (`G4`/`L4`/`A100`/`T4`) and the reconciled `2,446.03 CU` Dual-Monster campaign plan are published in [`docs/probe_results.md`](probe_results.md), [`docs/roadmap.md`](roadmap.md), and [`docs/evidence/cu_ledger.json`](evidence/cu_ledger.json).
 
 ---
 
@@ -201,7 +202,7 @@ Every Hugging Face repository ID cited in this survey was directly verified on *
 | **NVIDIA A100-40GB** | Ampere (`sm_80`) | **39.5 GiB** (40 GB) | **1,555 GB/s** (HBM2) | **312 TFLOPS** | **YES** | **YES** | **~12.0 CU/hr** *(5.3–13.0)* | ~208 hrs |
 | **NVIDIA A100-80GB** | Ampere (`sm_80`) | **79.2 GiB** (80 GB) | **1,935 GB/s** (HBM2e) | **312 TFLOPS** | **YES** | **YES** | **~15.0 CU/hr** *(7.0–15.0)* | ~166 hrs |
 
-*\*Colab burn rates fluctuate dynamically with demand and surged in late 2026 (measured ranges shown in parentheses). We budget conservatively at **1.9 / 4.5 / 12.0 / 15.0 CU/hr** matching `configs/default_*.yaml` and `HardwareProfile.estimated_cu_per_hour`, verified live before every run via `colab usage` (0 CU).*
+*\*Non-SLA Observation Disclaimer*: Colab burn rates and the `2,500.00 CU` starting balance are **account- and date-specific point-in-time observations**, **NOT Google Colab SLA guarantees**, and fluctuate dynamically with regional demand. Pre-probe conservative estimates (`1.9 / 4.5 / 12.0 / 15.0 CU/hr`) were superseded by Dec 8, 2026 live observed rates (`G4: 12.35`, `A100-80GB: 13.10`, `L4: 2.73`, `T4: 1.32 CU/hr`) recorded in [`docs/evidence/cu_ledger.json`](evidence/cu_ledger.json) and verified live before every run via `colab usage` (0 CU).
 
 ### 4.2 T4 Turing (`sm_75`) Hardware Gotchas vs. L4 Ada (`sm_89`)
 
@@ -278,7 +279,7 @@ where $B = G$ concurrent rollouts, $S \in \{4096, 8192\}$ total sequence length 
 
 ### 5.3 Verified YAML Model Matrix (`ModelSpec` + `HardwareProfile` Schema-Compliant)
 
-Drop-in entries matching [`src/obf_re_rl/protocol.py`](file:///home/antigravity/obf-re-rl/src/obf_re_rl/protocol.py) (`extra="forbid"`):
+Drop-in entries matching [`src/obf_re_rl/protocol.py`](../src/obf_re_rl/protocol.py) (`extra="forbid"`):
 
 ```yaml
 # Example probe matrix aligned with HardwareProfile & ModelSpec in protocol.py
@@ -401,37 +402,36 @@ probe_candidates:
     extra_engine_args: {enable_prefix_caching: true}
 ```
 
-### 5.4 Step-by-Step Probing Commands (Execute Only When Ready to Spend CU)
+### 5.4 Step-by-Step Probing Commands (Updated for Default Port `8787` & Live `probe` Subcommand)
+
+*(Note: Updated from early draft port `8080` / `--mode probe_red` to match the live verifier default `127.0.0.1:8787` and `obf-re-rl probe` / `agentic-probe` CLI documented in [`README.md`](../README.md).)*
 
 ```bash
 # Step 0 (0 CU): Start local Docker verifier & verify CU balance + mock dry run
 docker compose -f docker/docker-compose.yml up --build -d verifier
-curl -s http://127.0.0.1:8080/health | jq .
+curl -s http://127.0.0.1:8787/health | jq .
 colab usage   # Read-only balance check (0 CU)
 
-# Step 1 (Wave A - T4 cheap 4B probes, ~0.82 CU total)
-python3 -m obf_re_rl.orchestrator.loop \
-  --config configs/default_t4.yaml --backend colab --mode probe_red \
-  --model Qwen/Qwen3-4B-Thinking-2507 --verifier-url http://127.0.0.1:8080 --episodes 8
+# Step 1 (Wave A - T4 cheap 4B probes)
+python3 -m obf_re_rl.orchestrator.loop probe \
+  --config configs/default_t4.yaml --backend colab \
+  --red-model Qwen/Qwen3-4B-Thinking-2507 --verifier-url http://127.0.0.1:8787 --num-tasks 7
 
-python3 -m obf_re_rl.orchestrator.loop \
-  --config configs/default_t4.yaml --backend colab --mode probe_red \
-  --model XHToken/Spark-X2.6-4B --verifier-url http://127.0.0.1:8080 --episodes 8
+python3 -m obf_re_rl.orchestrator.loop probe \
+  --config configs/default_t4.yaml --backend colab \
+  --red-model XHToken/Spark-X2.6-4B --verifier-url http://127.0.0.1:8787 --num-tasks 7
 
-# Step 2 (Wave A - L4 BF16 4B-8B probes, ~3.76 CU total; run probe_red + probe_blue)
+# Step 2 (Wave A - L4 BF16 4B-8B probes)
 for MODEL in \
   "Qwen/Qwen3.5-4B" \
   "deepseek-ai/DeepSeek-R1-0528-Qwen3-8B" \
   "ByteDance-Seed/Seed-Coder-8B-Reasoning-bf16" \
   "Qwen/Qwen2.5-Coder-7B-Instruct" \
   "AutoDecompiler/AutoDecompiler-6.7B-e2e"; do
-  python3 -m obf_re_rl.orchestrator.loop \
-    --config configs/default_l4.yaml --backend colab --mode probe_red \
-    --model "$MODEL" --verifier-url http://127.0.0.1:8080 --episodes 8
+  python3 -m obf_re_rl.orchestrator.loop probe \
+    --config configs/default_l4.yaml --backend colab \
+    --red-model "$MODEL" --verifier-url http://127.0.0.1:8787 --num-tasks 7
 done
-
-# Step 3 (Wave B - Top 2 finalists: 16-task G=4 + 1x decoupled grpo_step.py smoke on L4, ~1.87 CU)
-# Promotes the highest-scoring RL-ready base model into Phase-2 asymmetric GRPO warm-up.
 ```
 
 ### 5.5 Quantitative Pass/Fail Gating Metrics (Wave A → Wave B → Phase 2)

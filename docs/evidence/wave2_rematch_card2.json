@@ -1,0 +1,45 @@
+{
+  "worker": "rematch-q38-final",
+  "session_name": "rematch-q38",
+  "colab_config": "<REDACTED_COLAB_CFG>",
+  "model_id": "Qwen/Qwen3.8-27B",
+  "benchmark_pack": "docs/evidence/probe_pack_v2.json",
+  "started_at_utc": "2026-12-08T10:51:48.919413+00:00",
+  "hard_balance_floor_cu": 2430.0,
+  "hard_wall_cap_min": 55.0,
+  "status": "error",
+  "campaign_initial_balance_cu": 2448.92,
+  "colab_usage_start": {
+    "ok": true,
+    "balance_cu": 2446.03,
+    "usage_rate_per_hr": 0.0,
+    "active_assignments": 0,
+    "raw": "Current balance: 2446.03 compute units\nUsage rate: 0.00/hr\nActive assignments: 0"
+  },
+  "error": "KeyboardInterrupt: signal_15",
+  "abort_reason": [],
+  "traceback": "Traceback (most recent call last):\n  File \"<REDACTED_SCRATCH_SCRIPT>\", line 1524, in main\n    proc = run_colab_cmd(new_args, timeout=prov_timeout)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"<REDACTED_SCRATCH_SCRIPT>\", line 328, in run_colab_cmd\n    proc = subprocess.run(\n           ^^^^^^^^^^^^^^^\n  File \"/opt/pyenv/versions/3.12.16/lib/python3.12/subprocess.py\", line 550, in run\n    stdout, stderr = process.communicate(input, timeout=timeout)\n                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/opt/pyenv/versions/3.12.16/lib/python3.12/subprocess.py\", line 1209, in communicate\n    stdout, stderr = self._communicate(input, endtime, timeout)\n                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/opt/pyenv/versions/3.12.16/lib/python3.12/subprocess.py\", line 2115, in _communicate\n    ready = selector.select(timeout)\n            ^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/opt/pyenv/versions/3.12.16/lib/python3.12/selectors.py\", line 415, in select\n    fd_event_list = self._selector.poll(timeout)\n                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"<REDACTED_SCRATCH_SCRIPT>\", line 1450, in _sig_handler\n    raise KeyboardInterrupt(f\"signal_{signum}\")\nKeyboardInterrupt: signal_15\n",
+  "completed_at_utc": "2026-12-08T10:52:36.803030+00:00",
+  "total_card_wall_sec": 47.88,
+  "colab_usage_end": {
+    "ok": true,
+    "balance_cu": 2446.03,
+    "usage_rate_per_hr": 0.0,
+    "active_assignments": 0,
+    "raw": "Current balance: 2446.03 compute units\nUsage rate: 0.00/hr\nActive assignments: 0"
+  },
+  "account_cu_delta_observed": 0.0,
+  "vram_samples": [],
+  "teardown": {
+    "stop_attempts": [
+      {
+        "attempt": 1,
+        "rc": 1,
+        "out": "[colab] Session 'rematch-q38' not found."
+      }
+    ],
+    "sessions_after_stop": "[colab] No active sessions found on server.",
+    "rematch_q38_cleanly_stopped": true,
+    "rematch_2_cleanly_stopped": true
+  }
+}

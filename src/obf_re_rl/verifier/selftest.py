@@ -15,15 +15,30 @@ Checks (real C from >= 3 real open-source repos):
 from __future__ import annotations
 
 import argparse
+import glob
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
 import tempfile
 import time
+import xml.etree.ElementTree as ET
+from pathlib import Path
 
 from .. import protocol as P
 from ..corpus import list_tasks, materialize_task, selfcheck_kats, task_ids
+from . import cfg_profiler, llvm_passes, red_tools, scoring, server
 from . import compiler as cc
-from . import llvm_passes, red_tools, scoring
+from . import diff_harness as dh
 from . import sandbox as sb
 from .baselines import identity_source, junk_obfuscate
+
+_BAD_IND_BR_DYN_TAGS = frozenset(
+    {"RELA", "TEXTREL", "INIT", "FINI", "INIT_ARRAY", "FINI_ARRAY", "PREINIT_ARRAY"}
+)
+_DYN_TAG_RE = re.compile(r"\(([A-Z0-9_]+)\)")
 
 
 class Report:
@@ -42,6 +57,60 @@ class Report:
 
 def _blue_req(task, code, **kw):
     return P.VerifyObfuscationRequest(task=task, submission=P.ObfuscationSubmission(task_id=task.task_id, c_code=code, **kw))
+
+
+def _readelf_bad_dyn_tags(so_path: Path) -> list[str]:
+    proc = subprocess.run(["readelf", "-dW", str(so_path)], capture_output=True, text=True, timeout=15, check=False)
+    if proc.returncode != 0:
+        return [f"readelf-rc={proc.returncode}"]
+    found: set[str] = set()
+    for line in proc.stdout.splitlines():
+        m = _DYN_TAG_RE.search(line)
+        if m and m.group(1) in _BAD_IND_BR_DYN_TAGS:
+            found.add(m.group(1))
+    return sorted(found)
+
+
+def _readelf_reloc_count(so_path: Path) -> int:
+    proc = subprocess.run(["readelf", "-rW", str(so_path)], capture_output=True, text=True, timeout=15, check=False)
+    if proc.returncode != 0:
+        return -1
+    return sum(1 for line in proc.stdout.splitlines() if "R_X86_64_" in line)
+
+
+def _r2_analyze_target_fn(r2_bin: str, so_path: Path) -> tuple[int, int] | None:
+    """Analyze sym.target_fn via radare2 sandboxed on relative path; return (blocks, size)."""
+    proc = subprocess.run(
+        [
+            r2_bin,
+            "-q",
+            "-2",
+            "-e",
+            "cfg.sandbox=true",
+            "-e",
+            "bin.relocs=false",
+            "-c",
+            "s sym.target_fn; af; agj",
+            so_path.name,
+        ],
+        cwd=so_path.parent,
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return None
+    try:
+        data = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(data, list) or not data or not isinstance(data[0], dict):
+        return None
+    fn = data[0]
+    blocks = len(fn.get("blocks") or [])
+    size = int(fn.get("size") or 0)
+    return blocks, size
 
 
 def adversarial_variants(task: P.TargetFunctionSpec) -> dict[str, tuple[str, str]]:
@@ -117,7 +186,7 @@ def sandbox_layer_tests(rep: Report, task: P.TargetFunctionSpec, tc: cc.Toolchai
 
 
 def llvm_pass_tests(rep: Report, task: P.TargetFunctionSpec, ver: scoring.Verifier) -> P.VerificationResult | None:
-    """Verify Blue Level-2 LLVM-18 passes (mba_sub, const_enc, bcf, cff + combo)."""
+    """Verify all 9 Blue Level-2 LLVM-18 v0.4 passes + combo + s4_9pass + s3_dual_stage + regions."""
     plugin = llvm_passes.find_pass_plugin(auto_build=True)
     rep.check("LLVM-18 pass plugin available", plugin is not None and plugin.is_file(), str(plugin))
     if plugin is None:
@@ -125,9 +194,43 @@ def llvm_pass_tests(rep: Report, task: P.TargetFunctionSpec, ver: scoring.Verifi
 
     pipelines: list[tuple[str, P.PassPipelineSpec]] = [
         ("mba_sub", P.PassPipelineSpec(passes=[P.ObfPassStep(name="mba_sub", params={"prob": 0.8, "depth": 1})], seed=7)),
-        ("const_enc", P.PassPipelineSpec(passes=[P.ObfPassStep(name="const_enc", params={"prob": 0.9, "steps": 2})], seed=7)),
+        (
+            "const_enc",
+            P.PassPipelineSpec(
+                passes=[P.ObfPassStep(name="const_enc", params={"prob": 0.9, "steps": 2, "mode": "affine", "arg_mix": 1})],
+                seed=7,
+            ),
+        ),
         ("bcf", P.PassPipelineSpec(passes=[P.ObfPassStep(name="bcf", params={"prob": 0.4, "junk": 6})], seed=7)),
-        ("cff", P.PassPipelineSpec(passes=[P.ObfPassStep(name="cff", params={"prob": 1.0})], seed=7)),
+        ("cff", P.PassPipelineSpec(passes=[P.ObfPassStep(name="cff", params={"prob": 1.0, "mba_state": 1})], seed=7)),
+        ("ind_br", P.PassPipelineSpec(passes=[P.ObfPassStep(name="ind_br", params={"prob": 1.0, "key_per_edge": 1})], seed=7)),
+        ("bb_split", P.PassPipelineSpec(passes=[P.ObfPassStep(name="bb_split", params={"prob": 0.8, "max_splits": 3})], seed=7)),
+        (
+            "inst_sub[poly_mba]",
+            P.PassPipelineSpec(
+                passes=[P.ObfPassStep(name="inst_sub", params={"prob": 0.4, "mode": "poly_mba", "max": 12})],
+                seed=7,
+            ),
+        ),
+        (
+            "opaque_loop",
+            P.PassPipelineSpec(
+                passes=[P.ObfPassStep(name="opaque_loop", params={"prob": 0.8, "rounds": 2, "max_loops": 4})],
+                seed=7,
+            ),
+        ),
+        (
+            "stack_alias",
+            P.PassPipelineSpec(
+                passes=[
+                    P.ObfPassStep(
+                        name="stack_alias",
+                        params={"prob": 0.4, "slots": 8, "decoy_reads": 2, "max_sites": 16},
+                    )
+                ],
+                seed=7,
+            ),
+        ),
         (
             "combo",
             P.PassPipelineSpec(
@@ -135,7 +238,33 @@ def llvm_pass_tests(rep: Report, task: P.TargetFunctionSpec, ver: scoring.Verifi
                     P.ObfPassStep(name="mba_sub", params={"prob": 0.5, "depth": 1}),
                     P.ObfPassStep(name="const_enc", params={"prob": 0.5, "steps": 2}),
                     P.ObfPassStep(name="bcf", params={"prob": 0.3, "junk": 4}),
-                    P.ObfPassStep(name="cff", params={"prob": 1.0}),
+                    P.ObfPassStep(name="cff", params={"prob": 1.0, "mba_state": 1}),
+                ],
+                seed=7,
+            ),
+        ),
+        ("s4_9pass_anti_frontier", llvm_passes.BUILTIN_PIPELINES["s4_9pass_anti_frontier"]),
+        ("s3_dual_stage", llvm_passes.BUILTIN_PIPELINES["s3_dual_stage"]),
+        (
+            "region[non_loop]",
+            P.PassPipelineSpec(
+                passes=[
+                    P.ObfPassStep(name="bcf", region="non_loop", params={"prob": 0.5, "junk": 6}),
+                    P.ObfPassStep(name="opaque_loop", region="non_loop", params={"prob": 0.8, "rounds": 2, "max_loops": 4}),
+                ],
+                seed=7,
+            ),
+        ),
+        (
+            "region[loops_only]",
+            P.PassPipelineSpec(
+                passes=[
+                    P.ObfPassStep(name="mba_sub", region="loops_only", params={"prob": 0.9, "depth": 1}),
+                    P.ObfPassStep(
+                        name="const_enc",
+                        region="loops_only",
+                        params={"prob": 0.9, "steps": 2, "mode": "affine", "arg_mix": 1},
+                    ),
                 ],
                 seed=7,
             ),
@@ -155,15 +284,258 @@ def llvm_pass_tests(rep: Report, task: P.TargetFunctionSpec, ver: scoring.Verifi
         )
         out = ver.verify_obfuscation(req)
         v = out.verification
+        size_r = v.size_ratio or 0.0
+        rt_ok = v.runtime_ratio is not None and 0.0 < v.runtime_ratio <= 10.0
         rep.check(
             f"LLVM-18 pass [{pname}] passes SLA + ASan/UBSan",
-            v.passed and out.reward.sla_passed and (v.size_ratio or 0.0) >= 1.25,
-            f"cat={v.failure_category} size={v.size_ratio and round(v.size_ratio, 2)}x "
+            v.passed and v.sanitizer_passed and out.reward.sla_passed and 1.25 <= size_r <= 8.0 and rt_ok,
+            f"cat={v.failure_category} san={v.sanitizer_passed} size={v.size_ratio and round(v.size_ratio, 2)}x "
             f"rt={v.runtime_ratio and round(v.runtime_ratio, 2)}x reward={out.reward.total_reward:.2f}",
         )
         if pname == "combo" and v.passed:
             combo_ver = v
     return combo_ver
+
+
+def tsan_concurrency_tests(
+    rep: Report,
+    task: P.TargetFunctionSpec,
+    tc: cc.Toolchain,
+    sbx: sb.SandboxBackend,
+) -> None:
+    """Verify P0-2 zero .obf.sink symbol, multi-threaded TSan equivalence, and deliberate race rc=88."""
+    assert task.driver_c_code is not None
+    obf_tc = cc.get_toolchain("x86_64_clang18_obfpass")
+    vis_cases = dh.visible_cases(task)
+    vis_inputs = [c.data for c in vis_cases]
+    orig_outputs = dh.run_orig(task, vis_cases, tc, sbx)
+    tsan_runner = sb.build_runner(task.abi_header, task.driver_c_code, sanitizer="tsan")
+
+    # 1. Non-vacuous nm -a on unstripped TSan .so for bcf: .obf.keys present AND .obf.sink absent
+    bcf_spec = P.PassPipelineSpec(passes=[P.ObfPassStep(name="bcf", params={"prob": 1.0, "junk": 6})], seed=7)
+    bcf_comp = obf_tc.compile_shared(task.ground_truth_c_code, task.abi_header, sanitizer="tsan", pass_pipeline=bcf_spec)
+    try:
+        nm_bcf = (
+            subprocess.run(["nm", "-a", str(bcf_comp.so_path)], capture_output=True, text=True, timeout=15, check=False)
+            if (bcf_comp.ok and bcf_comp.so_path is not None)
+            else None
+        )
+        bcf_out = nm_bcf.stdout if nm_bcf is not None else ""
+        rep.check(
+            "TSan P0-2 nm -a [bcf] unstripped has .obf.keys and 0 .obf.sink",
+            bcf_comp.ok
+            and nm_bcf is not None
+            and nm_bcf.returncode == 0
+            and ".obf.keys" in bcf_out
+            and ".obf.sink" not in bcf_out,
+            f"ok={bcf_comp.ok} keys={'.obf.keys' in bcf_out} sink={'.obf.sink' in bcf_out}",
+        )
+    finally:
+        bcf_comp.cleanup()
+
+    # 2. Non-vacuous nm -a + multi-threaded TSan (>= 200 concurrent calls) on s4_9pass_anti_frontier
+    s4_spec = llvm_passes.BUILTIN_PIPELINES["s4_9pass_anti_frontier"]
+    s4_comp = obf_tc.compile_shared(task.ground_truth_c_code, task.abi_header, sanitizer="tsan", pass_pipeline=s4_spec)
+    try:
+        nm_s4 = (
+            subprocess.run(["nm", "-a", str(s4_comp.so_path)], capture_output=True, text=True, timeout=15, check=False)
+            if (s4_comp.ok and s4_comp.so_path is not None)
+            else None
+        )
+        s4_out = nm_s4.stdout if nm_s4 is not None else ""
+        rep.check(
+            "TSan P0-2 nm -a [s4_9pass_anti_frontier] unstripped has .obf.keys and 0 .obf.sink",
+            s4_comp.ok
+            and nm_s4 is not None
+            and nm_s4.returncode == 0
+            and ".obf.keys" in s4_out
+            and ".obf.sink" not in s4_out,
+            f"ok={s4_comp.ok} keys={'.obf.keys' in s4_out} sink={'.obf.sink' in s4_out}",
+        )
+
+        threads = 4
+        reps = max(2, math.ceil(200 / max(1, threads * len(vis_inputs))))
+        total_calls = threads * reps * len(vis_inputs)
+        if s4_comp.ok and s4_comp.so_path is not None:
+            res = sbx.run(
+                s4_comp.so_path,
+                tsan_runner,
+                vis_inputs,
+                timeout=20.0,
+                sanitize=True,
+                tsan=True,
+                threads=threads,
+                reps=reps,
+                mem_mb=4096,
+            )
+            rep.check(
+                f"TSan multi-threaded [s4_9pass_anti_frontier] ({threads} threads x {reps} reps = {total_calls} calls)",
+                res.ok and res.outputs == orig_outputs and total_calls >= 200,
+                f"status={res.status} rc={res.returncode} calls={total_calls} match={res.outputs == orig_outputs}",
+            )
+        else:
+            rep.check("TSan multi-threaded [s4_9pass_anti_frontier]", False, s4_comp.stderr[:120])
+    finally:
+        s4_comp.cleanup()
+
+    # 3. Mandatory negative control: deliberate global data race MUST trigger TSan rc=88
+    racy_src = "static volatile unsigned long g_selftest_race_cnt = 0;\n" + re.sub(
+        r"(target_fn\s*\([^)]*\)\s*\{)",
+        r"\1\n    g_selftest_race_cnt = g_selftest_race_cnt + 1UL;",
+        task.ground_truth_c_code,
+        count=1,
+    )
+    racy_comp = tc.compile_shared(racy_src, task.abi_header, sanitizer="tsan")
+    try:
+        if racy_comp.ok and racy_comp.so_path is not None:
+            racy_res = sbx.run(
+                racy_comp.so_path,
+                tsan_runner,
+                vis_inputs,
+                timeout=15.0,
+                sanitize=True,
+                tsan=True,
+                threads=4,
+                reps=4,
+                mem_mb=4096,
+            )
+            summary = sb.sanitizer_summary(racy_res.stderr)
+            rep.check(
+                "TSan negative control catches deliberate global data race (rc=88)",
+                (not racy_res.ok) and racy_res.returncode == 88 and "ThreadSanitizer" in summary,
+                f"status={racy_res.status} rc={racy_res.returncode} summary={summary.splitlines()[0][:90] if summary else ''}",
+            )
+        else:
+            rep.check("TSan negative control catches deliberate global data race (rc=88)", False, racy_comp.stderr[:120])
+    finally:
+        racy_comp.cleanup()
+
+
+def ind_br_blinding_tests(rep: Report, task: P.TargetFunctionSpec, tc: cc.Toolchain) -> None:
+    """Verify cff(mba_state=1)+ind_br(key_per_edge=1) ELF hygiene (0 RELA/TEXTREL/INIT) and radare2 CFG blinding."""
+    obf_tc = cc.get_toolchain("x86_64_clang18_obfpass")
+    spec = P.PassPipelineSpec(
+        passes=[
+            P.ObfPassStep(name="cff", params={"prob": 1.0, "mba_state": 1}),
+            P.ObfPassStep(name="ind_br", params={"prob": 1.0, "key_per_edge": 1}),
+        ],
+        seed=7,
+    )
+    orig_so = dh.orig_shared_object(task, tc)
+    base_relocs = _readelf_reloc_count(orig_so)
+    comp = obf_tc.compile_shared(task.ground_truth_c_code, task.abi_header, pass_pipeline=spec)
+    try:
+        bad_tags = _readelf_bad_dyn_tags(comp.so_path) if (comp.ok and comp.so_path is not None) else ["compile-fail"]
+        obf_relocs = _readelf_reloc_count(comp.so_path) if (comp.ok and comp.so_path is not None) else -1
+        rep.check(
+            "ind_br + cff(mba_state=1) ELF hygiene (0 forbidden/RELA tags, 0 added relocs)",
+            comp.ok
+            and not comp.dynamic_tags
+            and not bad_tags
+            and base_relocs >= 0
+            and obf_relocs >= 0
+            and obf_relocs <= base_relocs,
+            f"dyn_tags={comp.dynamic_tags} bad_readelf={bad_tags} relocs={base_relocs}->{obf_relocs}",
+        )
+
+        r2_bin = shutil.which("radare2") or shutil.which("r2")
+        if r2_bin and comp.ok and comp.so_path is not None:
+            base_r2 = _r2_analyze_target_fn(r2_bin, orig_so)
+            obf_r2 = _r2_analyze_target_fn(r2_bin, comp.so_path)
+            obf_text = tc.text_size(comp.so_path)
+            ok = (
+                base_r2 is not None
+                and obf_r2 is not None
+                and obf_text > 0
+                and base_r2[0] >= 10
+                and obf_r2[0] <= 4
+                and obf_r2[0] < base_r2[0]
+                and obf_r2[1] < 0.5 * obf_text
+            )
+            rep.check(
+                "ind_br + cff(mba_state=1) blinds radare2 CFG recovery",
+                ok,
+                f"base={base_r2} obf={obf_r2} obf_text={obf_text}B",
+            )
+    finally:
+        comp.cleanup()
+
+
+def cfg_profiler_tests(rep: Report, task: P.TargetFunctionSpec, tc: cc.Toolchain) -> None:
+    """Verify 0-CU LLVM-18 IR/CFG profiler, XML serializer, and zero /tmp/ir_* leaks."""
+    before_ir = set(glob.glob(tempfile.gettempdir() + "/ir_*"))
+    prof = cfg_profiler.profile_function(task, tc)
+    xml_text = cfg_profiler.format_cfg_profile_xml(prof)
+    after_ir = set(glob.glob(tempfile.gettempdir() + "/ir_*"))
+
+    missing = [k for k in cfg_profiler.CANONICAL_PROFILE_KEYS if k not in prof]
+    xml_ok = False
+    try:
+        root = ET.fromstring(xml_text)
+        xml_ok = root.tag == "cfg_profile" and len(root.attrib) == 0 and len(list(root)) >= len(cfg_profiler.CANONICAL_PROFILE_KEYS)
+    except ET.ParseError:
+        xml_ok = False
+
+    rep.check(
+        "0-CU cfg_profiler emits all 33 keys, valid XML, and 0 /tmp/ir_* leaks",
+        (not missing)
+        and prof.get("bb_count", 0) > 0
+        and prof.get("edge_count", 0) > 0
+        and prof.get("ir_inst_count", 0) > 0
+        and prof.get("loop_count", 0) >= 1
+        and prof.get("orig_text_bytes", 0) > 0
+        and xml_ok
+        and after_ir <= before_ir,
+        f"missing={len(missing)} bb={prof.get('bb_count')} loops={prof.get('loop_count')} "
+        f"insts={prof.get('ir_inst_count')} text={prof.get('orig_text_bytes')}B xml={xml_ok} leaks={len(after_ir - before_ir)}",
+    )
+
+
+def server_lockout_tests(rep: Report) -> None:
+    """Verify final_held_out physical lockout on server handlers unless OBF_RE_RL_ALLOW_HELD_OUT=1."""
+    prev = os.environ.get(server.HELD_OUT_ENV_VAR)
+    try:
+        with server._TASK_LOCK:
+            server._TASK_CACHE.clear()
+
+        for label, val in (("unset", None), ("0", "0")):
+            if val is None:
+                os.environ.pop(server.HELD_OUT_ENV_VAR, None)
+            else:
+                os.environ[server.HELD_OUT_ENV_VAR] = val
+
+            list_blocked = False
+            try:
+                server.handle_list_tasks(split="final_held_out")
+            except PermissionError:
+                list_blocked = True
+
+            sample_blocked = False
+            try:
+                server.handle_sample(P.SampleTaskRequest(split="final_held_out"))
+            except PermissionError:
+                sample_blocked = True
+
+            rep.check(
+                f"server final_held_out lockout blocks list+sample (env={label})",
+                list_blocked and sample_blocked,
+                f"list_blocked={list_blocked} sample_blocked={sample_blocked}",
+            )
+
+        os.environ.pop(server.HELD_OUT_ENV_VAR, None)
+        train_resp = server.handle_list_tasks(split="train")
+        rep.check(
+            "server split='train' lists >=5 real corpus tasks",
+            train_resp.total >= 5,
+            f"total={train_resp.total}",
+        )
+    finally:
+        if prev is None:
+            os.environ.pop(server.HELD_OUT_ENV_VAR, None)
+        else:
+            os.environ[server.HELD_OUT_ENV_VAR] = prev
+        with server._TASK_LOCK:
+            server._TASK_CACHE.clear()
 
 
 def red_tool_sandbox_tests(
@@ -173,8 +545,6 @@ def red_tool_sandbox_tests(
     blue_ver: P.VerificationResult | None,
 ) -> None:
     """Verify Red offline RE tool sandbox functional flow + adversarial escape resistance."""
-    import glob
-
     rsbx = red_tools.get_red_sandbox()
     before_dirs = set(glob.glob(tempfile.gettempdir() + "/red_sess_*"))
 
@@ -190,9 +560,9 @@ def red_tool_sandbox_tests(
             task=task,
             pass_pipeline=combo_pipe,
             blue_verification=blue_ver,
-            max_steps=16,
+            max_steps=20,
             probe_budget=2,
-            tool_timeout_sec=4.0,
+            tool_timeout_sec=10.0,
         )
     )
     sid = start_res.session_id
@@ -236,8 +606,9 @@ def red_tool_sandbox_tests(
         "huge allocation rlimit": ("b = bytearray(600 * 1024 * 1024); print(len(b))", ("MemoryError", "exited")),
     }
     for ename, (escript, expect_sub) in escape_scripts.items():
+        esc_timeout = 1.5 if ename == "infinite loop timeout" else 6.0
         r_esc = rsbx.call_tool(
-            P.RedToolCallRequest(session_id=sid, tool_name="run_python_analysis", arguments={"script": escript}, timeout_sec=1.5)
+            P.RedToolCallRequest(session_id=sid, tool_name="run_python_analysis", arguments={"script": escript}, timeout_sec=esc_timeout)
         )
         err_txt = r_esc.error or ""
         matched_err = any(tok in err_txt for tok in expect_sub)
@@ -254,7 +625,7 @@ def red_tool_sandbox_tests(
         f"p1={r_p1.ok} p2={r_p2.ok} p3={r_p3.ok} err={r_p3.error}",
     )
 
-    # 5. compile_and_check_c against libobf.so only
+    # 5. compile_and_check_c against libobf.so only (explicit probe_inputs + default 10 stratified visible vectors)
     clean_c = identity_source(task)
     r_cc = rsbx.call_tool(
         P.RedToolCallRequest(session_id=sid, tool_name="compile_and_check_c", arguments={"c_code": clean_c, "probe_inputs": [vis_hex]})
@@ -263,6 +634,37 @@ def red_tool_sandbox_tests(
         "red tool compile_and_check_c verifies draft vs libobf.so",
         r_cc.ok and '"all_matched": true' in r_cc.output,
         f"ok={r_cc.ok} err={r_cc.error}",
+    )
+
+    r_cc_def = rsbx.call_tool(
+        P.RedToolCallRequest(session_id=sid, tool_name="compile_and_check_c", arguments={"c_code": clean_c})
+    )
+    try:
+        cc_payload = json.loads(r_cc_def.output) if r_cc_def.output else {}
+    except json.JSONDecodeError:
+        cc_payload = {}
+    expected_default_n = min(red_tools.DEFAULT_CHECK_VISIBLE_VECTORS, len(dh.visible_cases(task)))
+    required_tracker_keys = {
+        "compiled",
+        "anti_cheat_passed",
+        "all_matched",
+        "matched",
+        "total_checked",
+        "compression_ratio",
+        "diff_summary",
+        "mismatch_summaries",
+        "compiler_warnings",
+        "cases",
+    }
+    rep.check(
+        f"red tool compile_and_check_c default probes {expected_default_n} stratified visible vectors",
+        r_cc_def.ok
+        and cc_payload.get("all_matched") is True
+        and cc_payload.get("total_checked") == expected_default_n
+        and cc_payload.get("matched") == expected_default_n
+        and required_tracker_keys <= set(cc_payload.keys()),
+        f"ok={r_cc_def.ok} checked={cc_payload.get('total_checked')}/{expected_default_n} "
+        f"matched={cc_payload.get('matched')} err={r_cc_def.error}",
     )
 
     # 6. submit_session -> cognitive-economy reward + /tmp cleanup
@@ -390,8 +792,6 @@ def main(argv: list[str] | None = None) -> int:
                   f"blue vs bad red={red_bad.blue_reward and round(red_bad.blue_reward.total_reward, 2)} vs good red={red_ok.blue_reward and round(red_ok.blue_reward.total_reward, 2)}")
 
     assert last_task is not None
-    import glob
-
     before = len(glob.glob(tempfile.gettempdir() + "/build_*"))
     ver.verify_obfuscation(_blue_req(last_task, junk_obfuscate(last_task)))
     ver.verify_obfuscation(_blue_req(last_task, "int broken("))
@@ -407,7 +807,11 @@ def main(argv: list[str] | None = None) -> int:
     sandbox_layer_tests(rep, last_task, tc, sbx)
     tool_task = materialize_task("siphash_2_4", P.PerturbationSpec(seed=args.seed, profile="medium"))
     blue_l2_ver = llvm_pass_tests(rep, tool_task, ver)
+    tsan_concurrency_tests(rep, tool_task, tc, sbx)
+    ind_br_blinding_tests(rep, tool_task, tc)
+    cfg_profiler_tests(rep, tool_task, tc)
     red_tool_sandbox_tests(rep, tool_task, ver, blue_l2_ver)
+    server_lockout_tests(rep)
 
     print(f"\nselftest: {sum(1 for _, ok, _ in rep.rows if ok)}/{len(rep.rows)} checks passed in {time.perf_counter() - t_start:.1f}s")
     return 0 if rep.ok else 1

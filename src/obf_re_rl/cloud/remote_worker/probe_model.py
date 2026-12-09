@@ -198,10 +198,37 @@ def sanitize_vllm_kwargs(
                 )
                 cleaned["max_num_seqs"] = HYBRID_MAMBA_MAX_NUM_SEQS
 
-    # Strip non-LLM.__init__ server-only CLI args (e.g. reasoning_parser/tool_call_parser)
-    # that belong to vLLM's OpenAI API server rather than offline LLM().
-    for server_only_key in ("reasoning_parser", "tool_call_parser"):
+    # Strip non-LLM.__init__ server-only CLI args that belong to vLLM's OpenAI API
+    # server rather than offline LLM() (vLLM v0.34+ LLM.__init__(**kwargs) forwards
+    # unknown keys straight into EngineArgs).
+    for server_only_key in (
+        "reasoning_parser",
+        "tool_call_parser",
+        "served_model_name",
+        "guided_decoding_backend",
+    ):
         cleaned.pop(server_only_key, None)
+
+    if "speculative_config" in cleaned:
+        raw_spec = cleaned["speculative_config"]
+        if raw_spec is None or (isinstance(raw_spec, str) and not raw_spec.strip()):
+            cleaned.pop("speculative_config", None)
+        elif isinstance(raw_spec, str):
+            try:
+                parsed_spec = json.loads(raw_spec)
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"Invalid speculative_config JSON: {exc}") from exc
+            if not isinstance(parsed_spec, dict) or not parsed_spec:
+                raise ValueError("speculative_config must be a non-empty JSON object.")
+            cleaned["speculative_config"] = parsed_spec
+        elif isinstance(raw_spec, dict):
+            if not raw_spec:
+                raise ValueError("speculative_config must be a non-empty JSON object.")
+            cleaned["speculative_config"] = dict(raw_spec)
+        else:
+            raise ValueError(
+                f"speculative_config must be a JSON string or dict, got {type(raw_spec).__name__}."
+            )
 
     return cleaned
 
@@ -864,7 +891,12 @@ class LoadedModelSession:
             if self.lora_path:
                 from vllm.lora.request import LoRARequest  # type: ignore[import-not-found]
 
-                self.lora_req = LoRARequest("obf_re_rl_adapter", 1, self.lora_path)
+                lora_name = str(
+                    self.model_cfg.get("lora_module_name")
+                    or self.model_cfg.get("served_model_name")
+                    or "obf_re_rl_adapter"
+                )
+                self.lora_req = LoRARequest(lora_name, 1, self.lora_path)
             print(
                 f"[probe_model] vLLM loaded {self.model_id} in {time.perf_counter() - t0:.1f}s "
                 f"(dtype={dtype}, max_model_len={max_len}, "
@@ -964,6 +996,8 @@ class LoadedModelSession:
                 )
                 for req in group_reqs
             ]
+            sp_sig = inspect.signature(SamplingParams)
+            sp_params = set(sp_sig.parameters)
             sampling_params = []
             for prompt_text, req, (bf_tokens, _ans_tokens) in zip(
                 prompts, group_reqs, bf_configs, strict=True
@@ -975,21 +1009,51 @@ class LoadedModelSession:
                     if (bf_tokens is not None and bf_tokens > 0)
                     else fitted_req_max
                 )
-                sampling_params.append(
-                    SamplingParams(
-                        temperature=float(req.get("temperature", 0.7)),
-                        top_p=float(req.get("top_p", 0.95)),
-                        max_tokens=stage1_max,
-                        n=int(req.get("n", 1)),
-                        seed=req.get("seed"),
-                        stop=req.get("stop") or None,
-                    )
-                )
+                sp_kwargs: dict[str, Any] = {
+                    "temperature": float(req.get("temperature", 0.7)),
+                    "top_p": float(req.get("top_p", 0.95)),
+                    "max_tokens": stage1_max,
+                    "n": int(req.get("n", 1)),
+                    "seed": req.get("seed"),
+                    "stop": req.get("stop") or None,
+                }
+                plugin_params = req.get("plugin_params") or {}
+                if isinstance(plugin_params, dict):
+                    raw_lp = plugin_params.get("logprobs")
+                    raw_top_lp = plugin_params.get("top_logprobs")
+                    if (raw_lp or raw_top_lp is not None) and "logprobs" in sp_params:
+                        if raw_top_lp is not None:
+                            sp_kwargs["logprobs"] = max(1, int(raw_top_lp))
+                        elif raw_lp is True:
+                            sp_kwargs["logprobs"] = 1
+                        elif isinstance(raw_lp, int) and raw_lp > 0:
+                            sp_kwargs["logprobs"] = int(raw_lp)
+                    if "structured_outputs" in plugin_params and "structured_outputs" in sp_params:
+                        sp_kwargs["structured_outputs"] = plugin_params["structured_outputs"]
+                    elif "guided_json" in plugin_params:
+                        if "structured_outputs" in sp_params:
+                            sp_kwargs["structured_outputs"] = {"json": plugin_params["guided_json"]}
+                        elif "guided_decoding" in sp_params:
+                            sp_kwargs["guided_decoding"] = {"json": plugin_params["guided_json"]}
+                sampling_params.append(SamplingParams(**sp_kwargs))
             t0 = time.perf_counter()
             gen_kwargs: dict[str, Any] = {}
             if self.lora_req is not None:
                 gen_kwargs["lora_request"] = self.lora_req
             outputs = self.llm.generate(prompts, sampling_params, **gen_kwargs)
+
+            def _serialize_cand_logprobs(raw_lps: Any) -> list[dict[str, Any]] | None:
+                if not raw_lps:
+                    return None
+                serialized: list[dict[str, Any]] = []
+                for pos in raw_lps:
+                    if isinstance(pos, dict):
+                        entry: dict[str, Any] = {}
+                        for tid, lp_obj in pos.items():
+                            lp_val = getattr(lp_obj, "logprob", lp_obj)
+                            entry[str(tid)] = float(lp_val)
+                        serialized.append(entry)
+                return serialized or None
 
             stage1_results: list[list[dict[str, Any]]] = [
                 [
@@ -997,6 +1061,7 @@ class LoadedModelSession:
                         "text": cand.text,
                         "num_tokens": len(cand.token_ids),
                         "finish_reason": str(cand.finish_reason or "stop"),
+                        "logprobs": _serialize_cand_logprobs(getattr(cand, "logprobs", None)),
                     }
                     for cand in out.outputs
                 ]
@@ -1062,18 +1127,22 @@ class LoadedModelSession:
                 completions: list[str] = []
                 traces: list[str | None] = []
                 reasons: list[str] = []
+                cand_lps: list[Any] = []
                 comp_toks = 0
                 for cand in req_cands:
                     trace, cleaned = split_thinking(str(cand["text"]))
                     completions.append(cleaned)
                     traces.append(trace)
                     reasons.append(str(cand.get("finish_reason") or "stop"))
+                    cand_lps.append(cand.get("logprobs"))
                     comp_toks += int(cand["num_tokens"])
                 prompt_toks = len(out.prompt_token_ids) if out.prompt_token_ids else 0
                 resp_meta: dict[str, Any] = {}
                 if bf_tokens is not None and bf_tokens > 0:
                     resp_meta["budget_forcing_tokens"] = bf_tokens
                     resp_meta["budget_forced_candidates"] = forced_cnt
+                if any(lp is not None for lp in cand_lps):
+                    resp_meta["logprobs"] = cand_lps
                 responses.append(
                     {
                         "request_id": req["request_id"],
@@ -1487,8 +1556,40 @@ class MicroBatchCoalescer:
                 ev.set()
 
 
-def _discover_vllm_url_models(urls: list[str], api_key: str) -> dict[str, list[str]]:
+def _format_openai_tool_calls_xml(tool_calls: list[Any]) -> str:
+    """Serialize native OpenAI ``message.tool_calls`` into ``<tool_call>`` blocks."""
+    blocks: list[str] = []
+    for tc in tool_calls:
+        if not isinstance(tc, dict):
+            continue
+        fn = tc.get("function") if isinstance(tc.get("function"), dict) else tc
+        name = str(fn.get("name") or "").strip()
+        if not name:
+            continue
+        raw_args = fn.get("arguments", {})
+        if isinstance(raw_args, str):
+            try:
+                parsed_args: Any = json.loads(raw_args)
+            except json.JSONDecodeError:
+                parsed_args = raw_args
+        else:
+            parsed_args = raw_args
+        blocks.append(
+            "<tool_call>"
+            + json.dumps({"name": name, "arguments": parsed_args}, ensure_ascii=False)
+            + "</tool_call>"
+        )
+    return "\n".join(blocks)
+
+
+def _discover_vllm_url_models(
+    urls: list[str],
+    api_key: str,
+    *,
+    urlopen_fn: Callable[..., Any] | None = None,
+) -> dict[str, list[str]]:
     """Query ``/models`` on local vLLM instances so multi-model requests route cleanly."""
+    open_url = urlopen_fn if urlopen_fn is not None else urllib.request.urlopen
     model_to_urls: dict[str, list[str]] = defaultdict(list)
     headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
     for base in urls:
@@ -1497,7 +1598,7 @@ def _discover_vllm_url_models(urls: list[str], api_key: str) -> dict[str, list[s
             norm = f"{norm}/v1"
         try:
             req = urllib.request.Request(f"{norm}/models", headers=headers)
-            with urllib.request.urlopen(req, timeout=5.0) as resp:
+            with open_url(req, timeout=5.0) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
             for item in data.get("data", []):
                 mid = str(item.get("id", ""))
@@ -1515,13 +1616,16 @@ def run_proxy_vllm_batch(
     api_key: str = "EMPTY",
     gpu_tier: str = "",
     timeout_sec: float = 600.0,
+    urlopen_fn: Callable[..., Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Dispatch a concurrent batch of ``InferenceRequest`` dicts to local hot vLLM server(s).
 
     Enables zero-reload, zero-public-port continuous batching inside a persistent Colab
     session running 1..N ``serve_vllm.py --daemon`` instances on ``127.0.0.1:8000..``.
-    Routes heterogeneous models to their matching port and round-robins identical replicas.
+    Routes heterogeneous models and LoRA module aliases to their matching port and
+    round-robins identical replicas.
     """
+    open_url = urlopen_fn if urlopen_fn is not None else urllib.request.urlopen
     norm_urls = [
         (u.rstrip("/") if u.rstrip("/").endswith("/v1") else f"{u.rstrip('/')}/v1")
         for u in proxy_urls
@@ -1530,25 +1634,33 @@ def run_proxy_vllm_batch(
     if not norm_urls:
         raise ValueError("run_proxy_vllm_batch requires at least one vLLM endpoint URL.")
 
-    model_map = _discover_vllm_url_models(norm_urls, api_key)
+    model_map = _discover_vllm_url_models(norm_urls, api_key, urlopen_fn=open_url)
     rr_counters: dict[str, int] = defaultdict(int)
     rr_lock = threading.Lock()
 
-    def _pick_url(model_id: str) -> str:
-        candidates = model_map.get(model_id) or norm_urls
+    def _pick_url(target_model: str, fallback_model: str = "") -> str:
+        candidates = (
+            model_map.get(target_model)
+            or (model_map.get(fallback_model) if fallback_model else None)
+            or norm_urls
+        )
+        rr_key = target_model or fallback_model
         with rr_lock:
-            idx = rr_counters[model_id] % len(candidates)
-            rr_counters[model_id] += 1
+            idx = rr_counters[rr_key] % len(candidates)
+            rr_counters[rr_key] += 1
         return candidates[idx]
 
     def _call_one(req: dict[str, Any]) -> dict[str, Any]:
         mcfg = req.get("model") or {}
         mid = str(mcfg.get("model_id", ""))
-        base = _pick_url(mid)
+        served_name = str(
+            mcfg.get("lora_module_name") or mcfg.get("served_model_name") or mid
+        )
+        base = _pick_url(served_name, fallback_model=mid)
         use_chat = bool(req.get("messages"))
         endpoint = f"{base}/chat/completions" if use_chat else f"{base}/completions"
         payload: dict[str, Any] = {
-            "model": mid,
+            "model": served_name,
             "temperature": float(req.get("temperature", 0.7)),
             "top_p": float(req.get("top_p", 0.95)),
             "max_tokens": int(req.get("max_tokens", 16384)),
@@ -1565,6 +1677,16 @@ def run_proxy_vllm_batch(
         plugin_params = req.get("plugin_params") or {}
         if isinstance(plugin_params, dict):
             payload.update(plugin_params)
+        if use_chat:
+            if "top_logprobs" in payload and "logprobs" not in payload:
+                payload["logprobs"] = True
+            if isinstance(payload.get("logprobs"), int) and not isinstance(
+                payload.get("logprobs"), bool
+            ):
+                top_n = int(payload["logprobs"])
+                payload["logprobs"] = top_n > 0
+                if top_n > 0:
+                    payload.setdefault("top_logprobs", top_n)
 
         headers = {
             "Content-Type": "application/json",
@@ -1578,23 +1700,34 @@ def run_proxy_vllm_batch(
             method="POST",
         )
         t0 = time.perf_counter()
-        with urllib.request.urlopen(http_req, timeout=max(1.0, req_timeout)) as resp:
+        with open_url(http_req, timeout=max(1.0, req_timeout)) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
         completions: list[str] = []
         traces: list[str | None] = []
         reasons: list[str] = []
+        choice_logprobs: list[Any] = []
+        choice_tool_calls: list[Any] = []
         for choice in data.get("choices") or []:
             reasons.append(str(choice.get("finish_reason") or "stop"))
+            choice_logprobs.append(choice.get("logprobs"))
             if isinstance(choice.get("message"), dict):
                 msg = choice["message"]
                 raw_content = str(msg.get("content") or "")
                 native_reasoning = msg.get("reasoning_content") or msg.get("reasoning")
                 parsed_trace, cleaned = split_thinking(raw_content)
+                raw_tcs = msg.get("tool_calls")
+                if isinstance(raw_tcs, list) and raw_tcs:
+                    choice_tool_calls.append(raw_tcs)
+                    if not cleaned.strip():
+                        cleaned = _format_openai_tool_calls_xml(raw_tcs)
+                else:
+                    choice_tool_calls.append(None)
                 traces.append(str(native_reasoning).strip() if native_reasoning else parsed_trace)
                 completions.append(cleaned)
             else:
+                choice_tool_calls.append(None)
                 parsed_trace, cleaned = split_thinking(str(choice.get("text") or ""))
                 traces.append(parsed_trace)
                 completions.append(cleaned)
@@ -1603,10 +1736,19 @@ def run_proxy_vllm_batch(
         prompt_toks = int(usage.get("prompt_tokens") or 0)
         comp_toks = int(usage.get("completion_tokens") or 0)
         tps = (comp_toks / (elapsed_ms / 1000.0)) if elapsed_ms > 0 else 0.0
+        resp_meta: dict[str, Any] = {
+            "proxy_endpoint": base,
+            "requested_model": served_name,
+            "base_model_id": mid,
+        }
+        if any(lp is not None for lp in choice_logprobs):
+            resp_meta["logprobs"] = choice_logprobs
+        if any(tc is not None for tc in choice_tool_calls):
+            resp_meta["tool_calls"] = choice_tool_calls
         return {
             "request_id": req["request_id"],
             "task_id": req.get("task_id", ""),
-            "model_id": str(data.get("model") or mid),
+            "model_id": str(data.get("model") or served_name),
             "completions": completions,
             "reasoning_traces": traces,
             "finish_reasons": reasons,
@@ -1619,7 +1761,7 @@ def run_proxy_vllm_batch(
             "gpu_tier": gpu_tier or "G4",
             "estimated_cu_used": 0.0,
             "error": None,
-            "metadata": {"proxy_endpoint": base},
+            "metadata": resp_meta,
         }
 
     max_workers = max(1, min(64, len(requests)))

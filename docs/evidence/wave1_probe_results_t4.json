@@ -1,0 +1,115 @@
+{
+  "worker_id": "probe-t4",
+  "gpu_tier": "T4",
+  "colab_config": "<REDACTED_COLAB_CFG>",
+  "session_name": "probe-t4",
+  "probe_pack_version": "probe_pack_v2",
+  "started_at": "2026-12-08T01:08:13.878930+00:00",
+  "finished_at": null,
+  "budget_cap_cu": 4.5,
+  "wall_cap_minutes": 80,
+  "colab_usage_before": {
+    "current_balance": 2500.0,
+    "usage_rate_per_hour": 0.0,
+    "active_assignments": 0,
+    "raw": "Current balance: 2500.00 compute units\nUsage rate: 0.00/hr\nActive assignments: 0"
+  },
+  "colab_usage_after": null,
+  "remote_env": {
+    "python": "3.13.16",
+    "torch": "2.14.1+cu130",
+    "cuda_available": true,
+    "cuda_version": "13.0",
+    "device_name": "Tesla T4",
+    "vram_gb": 14.56,
+    "compute_capability": [
+      7,
+      5
+    ],
+    "supports_bf16": false,
+    "transformers": "4.57.6",
+    "bitsandbytes": "0.50.2",
+    "accelerate": "1.16.0",
+    "vllm": null,
+    "disk_content_free_gb": 235.33,
+    "disk_root_free_gb": 235.33,
+    "nvidia_smi": "Tesla T4, 15360 MiB, 580.82.07"
+  },
+  "total_colab_runtime_sec": 1642.06,
+  "estimated_cu_used": 0.8666,
+  "models": [
+    {
+      "model_id": "Qwen/Qwen3-4B-Thinking-2507",
+      "short_name": "Qwen3-4B-Thinking-2507",
+      "prompt_strategy": "qwen3",
+      "quantization": "nf4",
+      "dtype": "float16",
+      "trust_remote_code": false,
+      "chat_template_kwargs": {
+        "enable_thinking": true
+      },
+      "status": "error",
+      "load_info": {
+        "model_id": "Qwen/Qwen3-4B-Thinking-2507",
+        "engine": "transformers",
+        "quantization": "nf4",
+        "dtype": "float16",
+        "trust_remote_code": false,
+        "model_class": "Qwen3ForCausalLM",
+        "load_time_sec": 356.74,
+        "vram_after_load_gb": 2.492,
+        "peak_load_vram_gb": 3.746,
+        "eos_token_ids": [
+          151645,
+          151643
+        ],
+        "pad_token_id": 151643,
+        "notes": [
+          "attn_implementation=sdpa"
+        ]
+      },
+      "load_time_sec": 356.74,
+      "peak_vram_gb": null,
+      "mean_tokens_per_sec": null,
+      "static_red": null,
+      "agentic_red": null,
+      "blue_l2": null,
+      "elapsed_sec": 1573.33,
+      "estimated_cu": 0.8304,
+      "error": "RuntimeError: Colab command failed (rc=1): <COLAB_BIN> --config <REDACTED_COLAB_CFG> exec -s probe-t4 --timeout 1200\nSTDOUT:\n\nSTDERR:\n│\n│   330 │   │   │   output_hook(msg)                                           │\n│   331 │   │   │   if (                                                       │\n│   332 │   │   │   │   msg[\"header\"][\"msg_type\"] == \"status\"                  │\n│                                                                              │\n│ <COLAB_CLI_SITE> │\n│ -packages/colab_cli/runtime.py:310 in next_message                           │\n│                                                                              │\n│   307 │   │   │   │   if deadline is not None:                               │\n│   308 │   │   │   │   │   left = deadline - time.monotonic()                 │\n│   309 │   │   │   │   │   if left <= 0:                                      │\n│ ❱ 310 │   │   │   │   │   │   raise TimeoutError(                            │\n│   311 │   │   │   │   │   │   │   f\"Timeout waiting for {waiting_for}: no    │\n│       message from \"                                                         │\n│   312 │   │   │   │   │   │   │   f\"the kernel for {timeout:g}s. Use         │\n│       --timeout to allow \"                                                   │\n│   313 │   │   │   │   │   │   │   \"longer silences.\"                         │\n╰──────────────────────────────────────────────────────────────────────────────╯\nTimeoutError: Timeout waiting for output: no message from the kernel for 1200s. \nUse --timeout to allow longer silences.\n",
+      "notes": [
+        "attn_implementation=sdpa"
+      ]
+    }
+  ],
+  "comparison_table": [
+    {
+      "model_id": "Qwen/Qwen3-4B-Thinking-2507",
+      "status": "error",
+      "load_time_sec": 356.74,
+      "peak_vram_gb": null,
+      "mean_tps": null,
+      "static_compile": null,
+      "static_pass1": null,
+      "static_pass2": null,
+      "static_func_pass1": null,
+      "static_comp_med": null,
+      "static_think_trunc": null,
+      "static_rew_mean": null,
+      "static_rew_std": null,
+      "agentic_tool_parse": null,
+      "agentic_sla_pass": null,
+      "agentic_func_pass": null,
+      "agentic_rew_mean": null,
+      "agentic_comp_med": null,
+      "tool_gain_sla_vs_p1": null,
+      "tool_gain_rew": null,
+      "blue_l2_json_parse": null,
+      "blue_l2_sla_pass": null,
+      "blue_l2_text_exp": null,
+      "blue_l2_rew_mean": null,
+      "elapsed_sec": 1573.33,
+      "estimated_cu": 0.8304
+    }
+  ]
+}

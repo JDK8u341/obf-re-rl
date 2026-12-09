@@ -1,0 +1,221 @@
+# Phase 3D — Production 3-Mode Heuristic Adversarial Toolchain & Blind Evaluation Profile (<= 400.0 CU Cap).
+# Note: Observed Dec 8, 2026 CU/hr rates (G4: 12.35, L4: 2.73) are account- and date-specific
+# point-in-time observations, NOT Google Colab SLA guarantees.
+#
+# Supports all 3 production operational modes:
+#   1. Standard Reverse Engineering (`obf-re-rl re` / `deobfuscate`)
+#   2. Standard Obfuscation (`obf-re-rl obfuscate --mode standard`)
+#   3. Boost / Hybrid Adversarial Obfuscation (`obf-re-rl obfuscate --mode boost|adversarial|hybrid`)
+# Safe default `probe.split: val` with `exclude_splits: [final_held_out]`. One-time blind
+# `final_held_out` gauntlet requires explicit CLI `--split final_held_out` AND `OBF_RE_RL_ALLOW_HELD_OUT=1`.
+
+profile_name: phase3d_eval_toolchain
+workflow: agentic_re_probe
+backend: colab
+
+hardware:
+  name: colab_g4_96gb_phase3d
+  gpu_tier: G4
+  backend_kind: colab
+  vram_gb: 96.0
+  supports_bf16: true
+  supports_fp8: true
+  preferred_dtype: bfloat16
+  default_quantization: none
+  high_mem: true
+  fallback_gpu_tier: A100_80GB
+  estimated_cu_per_hour: 12.35
+  max_cu_budget: 400.0
+  max_batch_size: 32
+  max_context_tokens: 131072
+  instances_per_gpu: 1
+  recommended_param_range_b: [24.0, 36.0]
+  metadata:
+    architecture: Blackwell_sm120
+    phase: M7_phase_3d
+    notes: "Observed Dec 8, 2026: 12.35 CU/hr on G4 96GB (point-in-time non-SLA observation, NOT a Google Colab SLA guarantee). Production 3-Mode Toolchain & blind eval profile (<= 400.0 CU)."
+
+blue_model:
+  model_id: Qwen/Qwen3-Coder-30B-A3B-Instruct
+  display_name: OBF-BLUE-MONSTER
+  family: qwen3_coder_moe
+  params_b: 30.53
+  active_params_b: 3.3
+  architecture: moe
+  dtype: bfloat16
+  quantization: none
+  max_model_len: 131072
+  supports_thinking: false
+  prompt_strategy: qwen3_coder
+  trust_remote_code: false
+  extra_engine_args:
+    enable_prefix_caching: true
+    kv_cache_dtype: auto
+    max_num_seqs: 64
+
+red_model:
+  model_id: Qwen/Qwen3.6-35B-A3B
+  display_name: OBF-RED-MONSTER
+  family: qwen3_6_moe
+  params_b: 35.95
+  active_params_b: 3.0
+  architecture: moe
+  dtype: bfloat16
+  quantization: none
+  max_model_len: 65536
+  supports_thinking: true
+  thinking_mode: medium
+  prompt_strategy: qwen3_coder
+  trust_remote_code: false
+  extra_engine_args:
+    language_model_only: true
+    enable_prefix_caching: true
+    kv_cache_dtype: auto
+    max_num_seqs: 32
+
+verifier:
+  base_url: http://127.0.0.1:8787
+  timeout_sec: 120.0
+  enable_sanitizers: true
+  verify_timeout_sec: 5.0
+  toolchain: x86_64_clang18_obfpass
+  sandbox_backend: seccomp_rlimit
+
+colab:
+  colab_bin: colab
+  worker_id: g4_phase3d
+  fallback_gpu_tier: A100_80GB
+  execution_mode: managed
+  keep_session_alive: true
+  engine: vllm
+  trainer_engine: peft
+  min_balance_cu: 50.0
+  timeout_sec: 1800.0
+  gpu_memory_utilization: 0.90
+  instances_per_gpu: 1
+  vllm_base_port: 8000
+  use_persistent_vllm_server: true
+  max_num_seqs: 32
+  enable_prefix_caching: true
+  session_prefix: obf-re-rl-p3d
+  remote_work_dir: /content/obf_re_rl
+  reuse_session_for_training: false
+  vram_release_threshold_mib: 500
+  use_vllm_sleep_mode: false
+  max_503_retries: 2
+
+openai_compat:
+  base_url: http://127.0.0.1:8000/v1
+  api_key_env: OPENAI_API_KEY
+  timeout_sec: 300.0
+  max_retries: 3
+  retry_backoff_sec: 1.0
+  max_concurrency: 28
+
+generation:
+  temperature: 0.2
+  top_p: 0.95
+  max_tokens: 16384
+  seed: 2026
+
+perturbation:
+  enabled: true
+  seed: 2026
+  profile: heavy
+  max_edits: 8
+
+grpo:
+  enabled: false
+  trainer_backend: noop
+  algorithm: sapo
+  checkpoint_dir: artifacts/eval_phase3d_unused
+  hall_of_fame_dir: artifacts/eval_phase3d_hof_unused
+
+agentic:
+  max_steps: 32
+  probe_budget: 64
+  tool_timeout_sec: 15.0
+  session_ttl_sec: 1800.0
+  submit_grace_sec: 30.0
+  grace_period_finalize_sec: 45.0
+  urgent_warning_sec: 60.0
+  urgent_warning_pct: 0.25
+  time_budget_policy:
+    easy_sec: 240.0
+    medium_sec: 420.0
+    hard_sec: 600.0
+    extreme_sec: 900.0
+    submit_grace_sec: 30.0
+  enable_context_compaction: true
+  compact_trigger_ratio: 0.75
+  compact_stage_b_ratio: 0.65
+  compact_keep_recent_turns: 2
+  max_concurrent_episodes: 28
+  context_safety_margin_tokens: 1024
+  min_turn_max_tokens: 512
+  blue_mode: hybrid
+  prune_prior_thoughts: false
+  max_tool_output_chars: 16384
+  output_dir: artifacts/eval_phase3d
+  default_pass_pipeline:
+    toolchain: x86_64_clang18_obfpass
+    pipeline_stage: optimizer_last
+    seed: 2026
+    max_text_ratio: 8.0
+    passes:
+      - name: bb_split
+        enabled: true
+        params: {prob: 0.4, max_splits: 2, min_insts: 4, shuffle: 1, opaque_guard: 1, max_blocks: 128}
+      - name: stack_alias
+        enabled: true
+        params: {prob: 0.45, slots: 8, decoy_reads: 2, max_sites: 48}
+      - name: opaque_loop
+        enabled: true
+        region: non_loop
+        params: {prob: 0.25, rounds: 2, max_loops: 2, allow_nested: 0}
+      - name: bcf
+        enabled: true
+        params: {prob: 0.25, junk: 4, loop: 1}
+      - name: cff
+        enabled: true
+        params: {prob: 1.0, min_blocks: 2, max_blocks: 256, split_straight: 1, mba_state: 1}
+      - name: mba_sub
+        enabled: true
+        params: {prob: 0.35, depth: 1, opaque_zero: 1}
+      - name: inst_sub
+        enabled: true
+        params: {prob: 0.4, mode: poly_mba}
+      - name: const_enc
+        enabled: true
+        params: {prob: 0.6, steps: 2, mode: affine, arg_mix: 1}
+      - name: ind_br
+        enabled: true
+        params: {prob: 0.6, targets: all, key_per_edge: 1, max_sites: 64}
+
+probe:
+  roles: [blue, red]
+  split: val
+  exclude_splits: [final_held_out]
+  num_tasks: 14
+  samples_per_task: 1
+  fuzz_count: 100
+  output_dir: artifacts/probe_phase3d
+
+plugin_params:
+  toolchain:
+    default_boost_rounds: 3
+    candidates_per_round: 2
+    min_rounds: 1
+    allow_hybrid_c_ir: true
+    early_exit_blinding_threshold: 0.80
+    total_wall_budget_sec: 600.0
+    require_tsan: true
+    use_xgrammar_json_schema: true
+
+metadata:
+  campaign_phase: M7_phase_3d
+  budget_cap_cu: 400.0
+  provenance_tiers:
+    - direct_local_open_weight
+    - direct_proprietary_api
+    - published_literature_anchor

@@ -1,0 +1,1275 @@
+{
+  "worker": "probe-l4-a",
+  "arm": "L4_Arm_A",
+  "gpu_tier": "L4",
+  "colab_config": "<REDACTED_COLAB_CFG>",
+  "session_name": "probe-l4-a",
+  "probe_pack_version": "probe_pack_v2",
+  "started_at_utc": "2026-12-08T01:39:12.930089+00:00",
+  "usage_before": {
+    "balance_cu": 2497.15,
+    "usage_rate_cu_per_hr": 15.08,
+    "active_assignments": 2,
+    "raw": "Current balance: 2497.15 compute units\nUsage rate: 15.08/hr\nActive assignments: 2"
+  },
+  "remote_env": {
+    "python": "3.13.16",
+    "gpu": {
+      "cuda_available": true,
+      "device_name": "NVIDIA L4",
+      "vram_gb": 22.03,
+      "compute_capability": [
+        8,
+        9
+      ],
+      "supports_bf16": true,
+      "allocated_gb": 0.0
+    },
+    "disk_root_free_gb": 231.46,
+    "disk_content_free_gb": 231.46,
+    "packages": {
+      "torch": "2.14.0+cu130",
+      "transformers": "5.22.2",
+      "vllm": "0.34.0",
+      "bitsandbytes": "0.50.2",
+      "peft": "0.22.0",
+      "accelerate": "1.16.0",
+      "triton": "3.8.0",
+      "flash_attn": null,
+      "kernels": null,
+      "huggingface_hub": "2.6.0",
+      "httpx": "0.29.0",
+      "pydantic": "2.14.4"
+    }
+  },
+  "models": {
+    "deepseek-ai/DeepSeek-R1-0528-Qwen3-8B": {
+      "model_id": "deepseek-ai/DeepSeek-R1-0528-Qwen3-8B",
+      "display_name": "DeepSeek-R1-0528-Qwen3-8B",
+      "prompt_strategy": "deepseek_r1",
+      "loaded": true,
+      "load_status": {
+        "ok": true,
+        "model_id": "deepseek-ai/DeepSeek-R1-0528-Qwen3-8B",
+        "engine_used": "vllm",
+        "quant_used": "none",
+        "dtype_used": "bfloat16",
+        "max_model_len": 12288,
+        "load_time_sec": 276.68,
+        "vram_after_load_gb": 18.332,
+        "attempt_log": [
+          {
+            "mode": {
+              "engine": "vllm",
+              "dtype": "bfloat16",
+              "quantization": "none",
+              "max_model_len": 12288,
+              "gpu_memory_utilization": 0.88,
+              "enable_prefix_caching": true
+            },
+            "ok": true
+          }
+        ],
+        "disk_free_gb": 216.04
+      },
+      "static_red": {
+        "tasks": 7,
+        "n_per_task": 2,
+        "total_completions": 14,
+        "compile_rate": 0.0,
+        "pass_at_1": 0.0,
+        "pass_at_1_sample0": 0.0,
+        "pass_at_2": 0.0,
+        "sla_pass_rate": 0.0,
+        "median_compression_ratio": null,
+        "median_compression_ratio_passing": null,
+        "thinking_truncation_rate": 1.0,
+        "reward_mean": -1.0,
+        "reward_std": 0.0,
+        "tokens_per_sec": 44.35,
+        "total_completion_tokens": 41952,
+        "peak_vram_gb": 19.707,
+        "wall_sec": 951.97,
+        "per_task": [
+          {
+            "task_id": "miniz_adler32",
+            "prompt_tokens": 7716,
+            "prompt_truncated": false,
+            "completion_tokens": 6144,
+            "passed_count": 0,
+            "n": 2,
+            "mean_reward": -1.0,
+            "samples": [
+              {
+                "sample_idx": 0,
+                "compiled": false,
+                "passed": false,
+                "functional_equivalence": false,
+                "sla_passed": false,
+                "failure_category": "compile_error",
+                "failure_detail": "empty submission",
+                "tests_passed": 0,
+                "tests_total": 0,
+                "compression_ratio": null,
+                "reward": -1.0,
+                "finish_reason": "length",
+                "thinking_truncated": true,
+                "c_code_len": 0
+              },
+              {
+                "sample_idx": 1,
+                "compiled": false,
+                "passed": false,
+                "functional_equivalence": false,
+                "sla_passed": false,
+                "failure_category": "compile_error",
+                "failure_detail": "empty submission",
+                "tests_passed": 0,
+                "tests_total": 0,
+                "compression_ratio": null,
+                "reward": -1.0,
+                "finish_reason": "length",
+                "thinking_truncated": true,
+                "c_code_len": 0
+              }
+            ]
+          },
+          {
+            "task_id": "siphash_2_4",
+            "prompt_tokens": 9712,
+            "prompt_truncated": true,
+            "completion_tokens": 5088,
+            "passed_count": 0,
+            "n": 2,
+            "mean_reward": -1.0,
+            "samples": [
+              {
+                "sample_idx": 0,
+                "compiled": false,
+                "passed": false,
+                "functional_equivalence": false,
+                "sla_passed": false,
+                "failure_category": "compile_error",
+                "failure_detail": "empty submission",
+                "tests_passed": 0,
+                "tests_total": 0,
+                "compression_ratio": null,
+                "reward": -1.0,
+                "finish_reason": "length",
+                "thinking_truncated": true,
+                "c_code_len": 0
+              },
+              {
+                "sample_idx": 1,
+                "compiled": false,
+                "passed": false,
+                "functional_equivalence": false,
+                "sla_passed": false,
+                "failure_category": "compile_error",
+                "failure_detail": "empty submission",
+                "tests_passed": 0,
+                "tests_total": 0,
+                "compression_ratio": null,
+                "reward": -1.0,
+                "finish_reason": "length",
+                "thinking_truncated": true,
+                "c_code_len": 0
+              }
+            ]
+          },
+          {
+            "task_id": "cjson_parse_hex4",
+            "prompt_tokens": 1759,
+            "prompt_truncated": false,
+            "completion_tokens": 6144,
+            "passed_count": 0,
+            "n": 2,
+            "mean_reward": -1.0,
+            "samples": [
+              {
+                "sample_idx": 0,
+                "compiled": false,
+                "passed": false,
+                "functional_equivalence": false,
+                "sla_passed": false,
+                "failure_category": "compile_error",
+                "failure_detail": "empty submission",
+                "tests_passed": 0,
+                "tests_total": 0,
+                "compression_ratio": null,
+                "reward": -1.0,
+                "finish_reason": "length",
+                "thinking_truncated": true,
+                "c_code_len": 0
+              },
+              {
+                "sample_idx": 1,
+                "compiled": false,
+                "passed": false,
+                "functional_equivalence": false,
+                "sla_passed": false,
+                "failure_category": "compile_error",
+                "failure_detail": "empty submission",
+                "tests_passed": 0,
+                "tests_total": 0,
+                "compression_ratio": null,
+                "reward": -1.0,
+                "finish_reason": "length",
+                "thinking_truncated": true,
+                "c_code_len": 0
+              }
+            ]
+          },
+          {
+            "task_id": "cjson_utf16_literal_to_utf8",
+            "prompt_tokens": 8488,
+            "prompt_truncated": false,
+            "completion_tokens": 6144,
+            "passed_count": 0,
+            "n": 2,
+            "mean_reward": -1.0,
+            "samples": [
+              {
+                "sample_idx": 0,
+                "compiled": false,
+                "passed": false,
+                "functional_equivalence": false,
+                "sla_passed": false,
+                "failure_category": "compile_error",
+                "failure_detail": "empty submission",
+                "tests_passed": 0,
+                "tests_total": 0,
+                "compression_ratio": null,
+                "reward": -1.0,
+                "finish_reason": "length",
+                "thinking_truncated": true,
+                "c_code_len": 0
+              },
+              {
+                "sample_idx": 1,
+                "compiled": false,
+                "passed": false,
+                "functional_equivalence": false,
+                "sla_passed": false,
+                "failure_category": "compile_error",
+                "failure_detail": "empty submission",
+                "tests_passed": 0,
+                "tests_total": 0,
+                "compression_ratio": null,
+                "reward": -1.0,
+                "finish_reason": "length",
+                "thinking_truncated": true,
+                "c_code_len": 0
+              }
+            ]
+          },
+          {
+            "task_id": "pico_is_complete",
+            "prompt_tokens": 924,
+            "prompt_truncated": false,
+            "completion_tokens": 6144,
+            "passed_count": 0,
+            "n": 2,
+            "mean_reward": -1.0,
+            "samples": [
+              {
+                "sample_idx": 0,
+                "compiled": false,
+                "passed": false,
+                "functional_equivalence": false,
+                "sla_passed": false,
+                "failure_category": "compile_error",
+                "failure_detail": "empty submission",
+                "tests_passed": 0,
+                "tests_total": 0,
+                "compression_ratio": null,
+                "reward": -1.0,
+                "finish_reason": "length",
+                "thinking_truncated": true,
+                "c_code_len": 0
+              },
+              {
+                "sample_idx": 1,
+                "compiled": false,
+                "passed": false,
+                "functional_equivalence": false,
+                "sla_passed": false,
+                "failure_category": "compile_error",
+                "failure_detail": "empty submission",
+                "tests_passed": 0,
+                "tests_total": 0,
+                "compression_ratio": null,
+                "reward": -1.0,
+                "finish_reason": "length",
+                "thinking_truncated": true,
+                "c_code_len": 0
+              }
+            ]
+          },
+          {
+            "task_id": "pico_parse_http_version",
+            "prompt_tokens": 1103,
+            "prompt_truncated": false,
+            "completion_tokens": 6144,
+            "passed_count": 0,
+            "n": 2,
+            "mean_reward": -1.0,
+            "samples": [
+              {
+                "sample_idx": 0,
+                "compiled": false,
+                "passed": false,
+                "functional_equivalence": false,
+                "sla_passed": false,
+                "failure_category": "compile_error",
+                "failure_detail": "empty submission",
+                "tests_passed": 0,
+                "tests_total": 0,
+                "compression_ratio": null,
+                "reward": -1.0,
+                "finish_reason": "length",
+                "thinking_truncated": true,
+                "c_code_len": 0
+              },
+              {
+                "sample_idx": 1,
+                "compiled": false,
+                "passed": false,
+                "functional_equivalence": false,
+                "sla_passed": false,
+                "failure_category": "compile_error",
+                "failure_detail": "empty submission",
+                "tests_passed": 0,
+                "tests_total": 0,
+                "compression_ratio": null,
+                "reward": -1.0,
+                "finish_reason": "length",
+                "thinking_truncated": true,
+                "c_code_len": 0
+              }
+            ]
+          },
+          {
+            "task_id": "tinyaes_mixcolumns",
+            "prompt_tokens": 1331,
+            "prompt_truncated": false,
+            "completion_tokens": 6144,
+            "passed_count": 0,
+            "n": 2,
+            "mean_reward": -1.0,
+            "samples": [
+              {
+                "sample_idx": 0,
+                "compiled": false,
+                "passed": false,
+                "functional_equivalence": false,
+                "sla_passed": false,
+                "failure_category": "compile_error",
+                "failure_detail": "empty submission",
+                "tests_passed": 0,
+                "tests_total": 0,
+                "compression_ratio": null,
+                "reward": -1.0,
+                "finish_reason": "length",
+                "thinking_truncated": true,
+                "c_code_len": 0
+              },
+              {
+                "sample_idx": 1,
+                "compiled": false,
+                "passed": false,
+                "functional_equivalence": false,
+                "sla_passed": false,
+                "failure_category": "compile_error",
+                "failure_detail": "empty submission",
+                "tests_passed": 0,
+                "tests_total": 0,
+                "compression_ratio": null,
+                "reward": -1.0,
+                "finish_reason": "length",
+                "thinking_truncated": true,
+                "c_code_len": 0
+              }
+            ]
+          }
+        ]
+      },
+      "agentic_red": null,
+      "blue_l2": null,
+      "total_model_wall_sec": 2237.53,
+      "error": "Benchmark error for deepseek-ai/DeepSeek-R1-0528-Qwen3-8B: HTTPStatusError: Client error '404 Not Found' for url 'http://verifier.local/v1/session/red/tool'\nFor more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/404"
+    },
+    "Qwen/Qwen3.5-9B": {
+      "model_id": "Qwen/Qwen3.5-9B",
+      "display_name": "Qwen3.5-9B",
+      "prompt_strategy": "qwen3",
+      "loaded": true,
+      "load_status": {
+        "ok": true,
+        "model_id": "Qwen/Qwen3.5-9B",
+        "engine_used": "transformers",
+        "quant_used": "none",
+        "dtype_used": "bfloat16",
+        "max_model_len": 8192,
+        "load_time_sec": 3.09,
+        "vram_after_load_gb": 19.629,
+        "attempt_log": [
+          {
+            "mode": {
+              "engine": "vllm",
+              "dtype": "bfloat16",
+              "quantization": "none",
+              "max_model_len": 12288,
+              "gpu_memory_utilization": 0.9,
+              "enable_prefix_caching": true,
+              "language_model_only": true
+            },
+            "ok": false,
+            "error": "ValueError: max_num_seqs (256) exceeds available Mamba cache blocks (110). Each decode sequence requires one Mamba cache block, so CUDA graph capture cannot proceed. Please lower max_num_seqs to at most 110 or increase gpu_memory_utilization.",
+            "traceback": "   return func(*args, **kwargs)\n  File \"/usr/local/lib/python3.13/dist-packages/vllm/v1/worker/gpu_worker.py\", line 937, in initialize_from_config\n    self.model_runner.initialize_kv_cache(\n    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^\n        kv_cache_config,\n        ^^^^^^^^^^^^^^^^\n        kv_cache_allocation_context=allocation_context,\n        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n        extensible=True,\n        ^^^^^^^^^^^^^^^^\n    )\n    ^\n  File \"/usr/local/lib/python3.13/dist-packages/vllm/v1/worker/gpu/model_runner.py\", line 792, in initialize_kv_cache\n    cudagraph_mode = self.compilation_config.resolve_cudagraph_mode_and_sizes(\n        attn_cg_support.min_cg_support,\n    ...<5 lines>...\n        piecewise_capture_available=piecewise_capture_available,\n    )\n  File \"/usr/local/lib/python3.13/dist-packages/vllm/config/compilation.py\", line 1674, in resolve_cudagraph_mode_and_sizes\n    raise ValueError(\n    ...<6 lines>...\n    )\nValueError: max_num_seqs (256) exceeds available Mamba cache blocks (110). Each decode sequence requires one Mamba cache block, so CUDA graph capture cannot proceed. Please lower max_num_seqs to at most 110 or increase gpu_memory_utilization.\n"
+          },
+          {
+            "mode": {
+              "engine": "vllm",
+              "dtype": "bfloat16",
+              "quantization": "none",
+              "max_model_len": 8192,
+              "gpu_memory_utilization": 0.9,
+              "enable_prefix_caching": true,
+              "language_model_only": true
+            },
+            "ok": false,
+            "error": "AssertionError: Error in memory profiling. Initial free memory 4.78 GiB, current free memory 4.79 GiB. This happens when other processes sharing the same container release GPU memory while vLLM is profiling during initialization. To fix this, ensure consistent GPU memory allocation or isolate vLLM in its own container.",
+            "traceback": ".13/dist-packages/vllm/v1/executor/abstract.py\", line 194, in determine_available_memory\n    return self.collective_rpc(\"determine_available_memory\")\n           ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.13/dist-packages/vllm/v1/executor/uniproc_executor.py\", line 103, in collective_rpc\n    result = run_method(self.driver_worker, method, args, kwargs)\n  File \"/usr/local/lib/python3.13/dist-packages/vllm/v1/serial_utils.py\", line 508, in run_method\n    return func(*args, **kwargs)\n  File \"/usr/local/lib/python3.13/dist-packages/torch/utils/_contextlib.py\", line 124, in decorate_context\n    return func(*args, **kwargs)\n  File \"/usr/local/lib/python3.13/dist-packages/vllm/v1/worker/gpu_worker.py\", line 755, in determine_available_memory\n    assert init_free_memory >= free_gpu_memory, (\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nAssertionError: Error in memory profiling. Initial free memory 4.78 GiB, current free memory 4.79 GiB. This happens when other processes sharing the same container release GPU memory while vLLM is profiling during initialization. To fix this, ensure consistent GPU memory allocation or isolate vLLM in its own container.\n"
+          },
+          {
+            "mode": {
+              "engine": "transformers",
+              "dtype": "bfloat16",
+              "quantization": "nf4",
+              "max_model_len": 12288
+            },
+            "ok": false,
+            "error": "ValueError: Some modules are dispatched on the CPU or the disk. Make sure you have enough GPU RAM to fit the quantized model. If you want to dispatch the model on the CPU or the disk while keeping these modules in 32-bit, you need to set `llm_int8_enable_fp32_cpu_offload=True` and pass a custom `device_map` to `from_pretrained`. Check https://huggingface.co/docs/transformers/main/en/main_classes/quantization#offload-between-cpu-and-gpu for more details. ",
+            "traceback": "=config, **hub_kwargs, **kwargs\n        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n    )\n    ^\n  File \"/usr/local/lib/python3.13/dist-packages/transformers/modeling_utils.py\", line 4327, in from_pretrained\n    device_map = _get_device_map(model, device_map, max_memory, hf_quantizer)\n  File \"/usr/local/lib/python3.13/dist-packages/transformers/integrations/accelerate.py\", line 376, in _get_device_map\n    hf_quantizer.validate_environment(device_map=device_map)\n    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.13/dist-packages/transformers/quantizers/quantizer_bnb_4bit.py\", line 74, in validate_environment\n    raise ValueError(\n    ...<6 lines>...\n    )\nValueError: Some modules are dispatched on the CPU or the disk. Make sure you have enough GPU RAM to fit the quantized model. If you want to dispatch the model on the CPU or the disk while keeping these modules in 32-bit, you need to set `llm_int8_enable_fp32_cpu_offload=True` and pass a custom `device_map` to `from_pretrained`. Check https://huggingface.co/docs/transformers/main/en/main_classes/quantization#offload-between-cpu-and-gpu for more details. \n"
+          },
+          {
+            "mode": {
+              "engine": "transformers",
+              "dtype": "bfloat16",
+              "quantization": "none",
+              "max_model_len": 8192
+            },
+            "ok": true
+          }
+        ],
+        "disk_free_gb": 197.98
+      },
+      "static_red": null,
+      "agentic_red": null,
+      "blue_l2": null,
+      "total_model_wall_sec": 1265.82,
+      "error": "Benchmark error for Qwen/Qwen3.5-9B: TimeoutExpired: Command '['<COLAB_BIN>', '--config', '<REDACTED_COLAB_CFG>', 'exec', '-s', 'probe-l4-a', '--timeout', '900']' timed out after 990.0 seconds"
+    },
+    "AutoDecompiler/AutoDecompiler-6.7B-e2e": {
+      "model_id": "AutoDecompiler/AutoDecompiler-6.7B-e2e",
+      "display_name": "AutoDecompiler-6.7B-e2e",
+      "prompt_strategy": "llm4decompile",
+      "loaded": true,
+      "load_status": {
+        "ok": true,
+        "model_id": "AutoDecompiler/AutoDecompiler-6.7B-e2e",
+        "engine_used": "vllm",
+        "quant_used": "none",
+        "dtype_used": "bfloat16",
+        "max_model_len": 4096,
+        "load_time_sec": 78.41,
+        "vram_after_load_gb": 18.689,
+        "attempt_log": [
+          {
+            "mode": {
+              "engine": "vllm",
+              "dtype": "bfloat16",
+              "quantization": "none",
+              "max_model_len": 4096,
+              "gpu_memory_utilization": 0.88,
+              "enable_prefix_caching": true
+            },
+            "ok": true
+          }
+        ],
+        "disk_free_gb": 218.67
+      },
+      "static_red": {
+        "tasks": 7,
+        "n_per_task": 2,
+        "total_completions": 14,
+        "compile_rate": 0.0714,
+        "pass_at_1": 0.0,
+        "pass_at_1_sample0": 0.0,
+        "pass_at_2": 0.0,
+        "sla_pass_rate": 0.0,
+        "median_compression_ratio": null,
+        "median_compression_ratio_passing": null,
+        "thinking_truncation_rate": 0.6429,
+        "reward_mean": -1.0,
+        "reward_std": 0.0,
+        "tokens_per_sec": 64.64,
+        "total_completion_tokens": 18022,
+        "peak_vram_gb": 19.635,
+        "wall_sec": 285.1,
+        "per_task": [
+          {
+            "task_id": "miniz_adler32",
+            "prompt_tokens": 2550,
+            "prompt_truncated": true,
+            "completion_tokens": 3030,
+            "passed_count": 0,
+            "n": 2,
+            "mean_reward": -1.0,
+            "samples": [
+              {
+                "sample_idx": 0,
+                "compiled": false,
+                "passed": false,
+                "functional_equivalence": false,
+                "sla_passed": false,
+                "failure_category": "compile_error",
+                "failure_detail": "'s2'\n   25 |                 s2 = s2 + 6;\n      |                      ^\n<REDACTED_BUILD_DIR>/cand.c:28:17: error: use of undeclared identifier 's2'\n   28 |                 s2 = s2 + 7;\n      |                 ^\nfatal error: too many errors ",
+                "tests_passed": 0,
+                "tests_total": 0,
+                "compression_ratio": null,
+                "reward": -1.0,
+                "finish_reason": "length",
+                "thinking_truncated": true,
+                "c_code_len": 4059
+              },
+              {
+                "sample_idx": 1,
+                "compiled": false,
+                "passed": false,
+                "functional_equivalence": false,
+                "sla_passed": false,
+                "failure_category": "compile_error",
+                "failure_detail": " 15 |         s1 += (s2 & 0xff) * 5552 * 255;\n      |                ^\n<REDACTED_BUILD_DIR>/cand.c:16:9: error: use of undeclared identifier 's2'\n   16 |         s2 -= (s2 & 0xff) * 5552 * 255;\n      |         ^\nfatal error: too many errors ",
+                "tests_passed": 0,
+                "tests_total": 0,
+                "compression_ratio": null,
+                "reward": -1.0,
+                "finish_reason": "length",
+                "thinking_truncated": false,
+                "c_code_len": 2641
+              }
+            ]
+          },
+          {
+            "task_id": "siphash_2_4",
+            "prompt_tokens": 2679,
+            "prompt_truncated": true,
+            "completion_tokens": 2772,
+            "passed_count": 0,
+            "n": 2,
+            "mean_reward": -1.0,
+            "samples": [
+              {
+                "sample_idx": 0,
+                "compiled": false,
+                "passed": false,
+                "functional_equivalence": false,
+                "sla_passed": false,
+                "failure_category": "compile_error",
+                "failure_detail": " of undeclared identifier 'uint64_t'\n    9 |     uint64_t _k_addr;\n      |     ^\n<REDACTED_BUILD_DIR>/cand.c:10:5: error: use of undeclared identifier 'uint64_t'\n   10 |     uint64_t _out_addr_off;\n      |     ^\nfatal error: too many errors ",
+                "tests_passed": 0,
+                "tests_total": 0,
+                "compression_ratio": null,
+                "reward": -1.0,
+                "finish_reason": "length",
+                "thinking_truncated": true,
+                "c_code_len": 2745
+              },
+              {
+                "sample_idx": 1,
+                "compiled": false,
+                "passed": false,
+                "functional_equivalence": false,
+                "sla_passed": false,
+                "failure_category": "compile_error",
+                "failure_detail": "ror: use of undeclared identifier 'uint8_t'\n    9 |     uint8_t j = 0;\n      |     ^\n<REDACTED_BUILD_DIR>/cand.c:10:5: error: use of undeclared identifier 'uint8_t'\n   10 |     uint8_t k_xor_i = 0;\n      |     ^\nfatal error: too many errors ",
+                "tests_passed": 0,
+                "tests_total": 0,
+                "compression_ratio": null,
+                "reward": -1.0,
+                "finish_reason": "length",
+                "thinking_truncated": true,
+                "c_code_len": 2160
+              }
+            ]
+          },
+          {
+            "task_id": "cjson_parse_hex4",
+            "prompt_tokens": 1626,
+            "prompt_truncated": false,
+            "completion_tokens": 3072,
+            "passed_count": 0,
+            "n": 2,
+            "mean_reward": -1.0,
+            "samples": [
+              {
+                "sample_idx": 0,
+                "compiled": false,
+                "passed": false,
+                "functional_equivalence": false,
+                "sla_passed": false,
+                "failure_category": "compile_error",
+                "failure_detail": "<< 1)) ^ 0xD0) | (((((((a - 48) + ((((a - 48) ^ 0xD0) | ((((a - 48) & 0xD0) ^ 0xC9) << 3)) | ((((a - 48) & 0xD0) ^ 0xC9) << 3))) + (((((a - 48) ^ 0xD0) | ((((a - 48) & 0xD0) ^ 0xC9\n      |                     ^\nfatal error: too many errors ",
+                "tests_passed": 0,
+                "tests_total": 0,
+                "compression_ratio": null,
+                "reward": -1.0,
+                "finish_reason": "length",
+                "thinking_truncated": true,
+                "c_code_len": 2249
+              },
+              {
+                "sample_idx": 1,
+                "compiled": false,
+                "passed": false,
+                "functional_equivalence": false,
+                "sla_passed": false,
+                "failure_category": "compile_error",
+                "failure_detail": "90 |     unsigned char KK = input[88] + 0x71;\n      |                                         ^\n<REDACTED_BUILD_DIR>/cand.c:1:55: note: to match this '{'\n    1 | unsigned target_fn(const unsigned char * const input) {\n      |                ",
+                "tests_passed": 0,
+                "tests_total": 0,
+                "compression_ratio": null,
+                "reward": -1.0,
+                "finish_reason": "length",
+                "thinking_truncated": true,
+                "c_code_len": 3637
+              }
+            ]
+          },
+          {
+            "task_id": "cjson_utf16_literal_to_utf8",
+            "prompt_tokens": 2586,
+            "prompt_truncated": true,
+            "completion_tokens": 2958,
+            "passed_count": 0,
+            "n": 2,
+            "mean_reward": -1.0,
+            "samples": [
+              {
+                "sample_idx": 0,
+                "compiled": false,
+                "passed": false,
+                "functional_equivalence": false,
+                "sla_passed": false,
+                "failure_category": "compile_error",
+                "failure_detail": "d char target_fn(const unsigned char * const input_pointer, const unsigned char * const input_end, unsigned char **output_pointer) {\n      |                                                                                                    ",
+                "tests_passed": 0,
+                "tests_total": 0,
+                "compression_ratio": null,
+                "reward": -1.0,
+                "finish_reason": "length",
+                "thinking_truncated": true,
+                "c_code_len": 3752
+              },
+              {
+                "sample_idx": 1,
+                "compiled": false,
+                "passed": false,
+                "functional_equivalence": false,
+                "sla_passed": false,
+                "failure_category": "compile_error",
+                "failure_detail": "d char target_fn(const unsigned char * const input_pointer, const unsigned char * const input_end, unsigned char **output_pointer) {\n      |                                                                                                    ",
+                "tests_passed": 0,
+                "tests_total": 0,
+                "compression_ratio": null,
+                "reward": -1.0,
+                "finish_reason": "length",
+                "thinking_truncated": true,
+                "c_code_len": 4258
+              }
+            ]
+          },
+          {
+            "task_id": "pico_is_complete",
+            "prompt_tokens": 698,
+            "prompt_truncated": false,
+            "completion_tokens": 1930,
+            "passed_count": 0,
+            "n": 2,
+            "mean_reward": -1.0,
+            "samples": [
+              {
+                "sample_idx": 0,
+                "compiled": false,
+                "passed": false,
+                "functional_equivalence": false,
+                "sla_passed": false,
+                "failure_category": "compile_error",
+                "failure_detail": "nst char *target_fn(const char *buf, const char *buf_end, size_t last_len, int *ret) {\n      |                                                             ^\n<REDACTED_BUILD_DIR>/cand.c:59:12: error: use of undeclared identifier 'NULL'\n   59 ",
+                "tests_passed": 0,
+                "tests_total": 0,
+                "compression_ratio": null,
+                "reward": -1.0,
+                "finish_reason": "stop",
+                "thinking_truncated": false,
+                "c_code_len": 1364
+              },
+              {
+                "sample_idx": 1,
+                "compiled": false,
+                "passed": false,
+                "functional_equivalence": false,
+                "sla_passed": false,
+                "failure_category": "compile_error",
+                "failure_detail": "        }\n      |          ^\n<REDACTED_BUILD_DIR>/cand.c:1:88: note: to match this '{'\n    1 | const char *target_fn(const char *buf, const char *buf_end, size_t last_len, int *ret) {\n      |                                                  ",
+                "tests_passed": 0,
+                "tests_total": 0,
+                "compression_ratio": null,
+                "reward": -1.0,
+                "finish_reason": "length",
+                "thinking_truncated": false,
+                "c_code_len": 5523
+              }
+            ]
+          },
+          {
+            "task_id": "pico_parse_http_version",
+            "prompt_tokens": 908,
+            "prompt_truncated": false,
+            "completion_tokens": 1188,
+            "passed_count": 0,
+            "n": 2,
+            "mean_reward": -1.0,
+            "samples": [
+              {
+                "sample_idx": 0,
+                "compiled": true,
+                "passed": false,
+                "functional_equivalence": false,
+                "sla_passed": false,
+                "failure_category": "sandbox_crash",
+                "failure_detail": "candidate died with SIGSEGV on vector 0",
+                "tests_passed": 0,
+                "tests_total": 43,
+                "compression_ratio": null,
+                "reward": -1.0,
+                "finish_reason": "stop",
+                "thinking_truncated": false,
+                "c_code_len": 1127
+              },
+              {
+                "sample_idx": 1,
+                "compiled": false,
+                "passed": false,
+                "functional_equivalence": false,
+                "sla_passed": false,
+                "failure_category": "compile_error",
+                "failure_detail": "har *' and 'int')\n   31 |         *(buf + 6) > ((char*)&buf_end[7] + 0xf5 ^ 0x9d)) {\n      |                       ~~~~~~~~~~~~~~~~~~~~~~~~~ ^ ~~~~\n<REDACTED_BUILD_DIR>/cand.c:33:16: error: use of undeclared identifier 'NULL'\n   33 |        ",
+                "tests_passed": 0,
+                "tests_total": 0,
+                "compression_ratio": null,
+                "reward": -1.0,
+                "finish_reason": "stop",
+                "thinking_truncated": false,
+                "c_code_len": 1215
+              }
+            ]
+          },
+          {
+            "task_id": "tinyaes_mixcolumns",
+            "prompt_tokens": 1170,
+            "prompt_truncated": false,
+            "completion_tokens": 3072,
+            "passed_count": 0,
+            "n": 2,
+            "mean_reward": -1.0,
+            "samples": [
+              {
+                "sample_idx": 0,
+                "compiled": false,
+                "passed": false,
+                "functional_equivalence": false,
+                "sla_passed": false,
+                "failure_category": "compile_error",
+                "failure_detail": "error: use of undeclared identifier 'uint8_t'\n   18 |     uint8_t local16;\n      |     ^\n<REDACTED_BUILD_DIR>/cand.c:19:5: error: use of undeclared identifier 'uint8_t'\n   19 |     uint8_t local17;\n      |     ^\nfatal error: too many errors ",
+                "tests_passed": 0,
+                "tests_total": 0,
+                "compression_ratio": null,
+                "reward": -1.0,
+                "finish_reason": "length",
+                "thinking_truncated": true,
+                "c_code_len": 3190
+              },
+              {
+                "sample_idx": 1,
+                "compiled": false,
+                "passed": false,
+                "functional_equivalence": false,
+                "sla_passed": false,
+                "failure_category": "compile_error",
+                "failure_detail": "r: use of undeclared identifier 'uint64_t'\n   18 |     uint64_t local16;\n      |     ^\n<REDACTED_BUILD_DIR>/cand.c:19:5: error: use of undeclared identifier 'uint64_t'\n   19 |     uint64_t local17;\n      |     ^\nfatal error: too many errors ",
+                "tests_passed": 0,
+                "tests_total": 0,
+                "compression_ratio": null,
+                "reward": -1.0,
+                "finish_reason": "length",
+                "thinking_truncated": true,
+                "c_code_len": 3050
+              }
+            ]
+          }
+        ]
+      },
+      "agentic_red": {
+        "skipped": true,
+        "reason": "single-shot static decompiler baseline"
+      },
+      "blue_l2": {
+        "skipped": true,
+        "reason": "single-shot static decompiler baseline"
+      },
+      "total_model_wall_sec": 466.46
+    },
+    "Qwen/Qwen3-4B-Thinking-2507": {
+      "model_id": "Qwen/Qwen3-4B-Thinking-2507",
+      "display_name": "Qwen3-4B-Thinking-2507",
+      "prompt_strategy": "qwen3",
+      "loaded": true,
+      "load_status": {
+        "ok": true,
+        "model_id": "Qwen/Qwen3-4B-Thinking-2507",
+        "engine_used": "vllm",
+        "quant_used": "none",
+        "dtype_used": "bfloat16",
+        "max_model_len": 16384,
+        "load_time_sec": 117.36,
+        "vram_after_load_gb": 18.602,
+        "attempt_log": [
+          {
+            "mode": {
+              "engine": "vllm",
+              "dtype": "bfloat16",
+              "quantization": "none",
+              "max_model_len": 16384,
+              "gpu_memory_utilization": 0.88,
+              "enable_prefix_caching": true
+            },
+            "ok": true
+          }
+        ],
+        "disk_free_gb": 223.68
+      },
+      "static_red": {
+        "tasks": 7,
+        "n_per_task": 2,
+        "total_completions": 14,
+        "compile_rate": 0.0,
+        "pass_at_1": 0.0,
+        "pass_at_1_sample0": 0.0,
+        "pass_at_2": 0.0,
+        "sla_pass_rate": 0.0,
+        "median_compression_ratio": null,
+        "median_compression_ratio_passing": null,
+        "thinking_truncation_rate": 1.0,
+        "reward_mean": -1.0,
+        "reward_std": 0.0,
+        "tokens_per_sec": 170.05,
+        "total_completion_tokens": 42862,
+        "peak_vram_gb": 19.643,
+        "wall_sec": 287.99,
+        "per_task": [
+          {
+            "task_id": "miniz_adler32",
+            "prompt_tokens": 7702,
+            "prompt_truncated": false,
+            "completion_tokens": 6144,
+            "passed_count": 0,
+            "n": 2,
+            "mean_reward": -1.0,
+            "samples": [
+              {
+                "sample_idx": 0,
+                "compiled": false,
+                "passed": false,
+                "functional_equivalence": false,
+                "sla_passed": false,
+                "failure_category": "compile_error",
+                "failure_detail": "empty submission",
+                "tests_passed": 0,
+                "tests_total": 0,
+                "compression_ratio": null,
+                "reward": -1.0,
+                "finish_reason": "length",
+                "thinking_truncated": true,
+                "c_code_len": 0
+              },
+              {
+                "sample_idx": 1,
+                "compiled": false,
+                "passed": false,
+                "functional_equivalence": false,
+                "sla_passed": false,
+                "failure_category": "compile_error",
+                "failure_detail": "empty submission",
+                "tests_passed": 0,
+                "tests_total": 0,
+                "compression_ratio": null,
+                "reward": -1.0,
+                "finish_reason": "length",
+                "thinking_truncated": true,
+                "c_code_len": 0
+              }
+            ]
+          },
+          {
+            "task_id": "siphash_2_4",
+            "prompt_tokens": 13353,
+            "prompt_truncated": false,
+            "completion_tokens": 5998,
+            "passed_count": 0,
+            "n": 2,
+            "mean_reward": -1.0,
+            "samples": [
+              {
+                "sample_idx": 0,
+                "compiled": false,
+                "passed": false,
+                "functional_equivalence": false,
+                "sla_passed": false,
+                "failure_category": "compile_error",
+                "failure_detail": "empty submission",
+                "tests_passed": 0,
+                "tests_total": 0,
+                "compression_ratio": null,
+                "reward": -1.0,
+                "finish_reason": "length",
+                "thinking_truncated": true,
+                "c_code_len": 0
+              },
+              {
+                "sample_idx": 1,
+                "compiled": false,
+                "passed": false,
+                "functional_equivalence": false,
+                "sla_passed": false,
+                "failure_category": "compile_error",
+                "failure_detail": "empty submission",
+                "tests_passed": 0,
+                "tests_total": 0,
+                "compression_ratio": null,
+                "reward": -1.0,
+                "finish_reason": "length",
+                "thinking_truncated": true,
+                "c_code_len": 0
+              }
+            ]
+          },
+          {
+            "task_id": "cjson_parse_hex4",
+            "prompt_tokens": 1745,
+            "prompt_truncated": false,
+            "completion_tokens": 6144,
+            "passed_count": 0,
+            "n": 2,
+            "mean_reward": -1.0,
+            "samples": [
+              {
+                "sample_idx": 0,
+                "compiled": false,
+                "passed": false,
+                "functional_equivalence": false,
+                "sla_passed": false,
+                "failure_category": "compile_error",
+                "failure_detail": "empty submission",
+                "tests_passed": 0,
+                "tests_total": 0,
+                "compression_ratio": null,
+                "reward": -1.0,
+                "finish_reason": "length",
+                "thinking_truncated": true,
+                "c_code_len": 0
+              },
+              {
+                "sample_idx": 1,
+                "compiled": false,
+                "passed": false,
+                "functional_equivalence": false,
+                "sla_passed": false,
+                "failure_category": "compile_error",
+                "failure_detail": "empty submission",
+                "tests_passed": 0,
+                "tests_total": 0,
+                "compression_ratio": null,
+                "reward": -1.0,
+                "finish_reason": "length",
+                "thinking_truncated": true,
+                "c_code_len": 0
+              }
+            ]
+          },
+          {
+            "task_id": "cjson_utf16_literal_to_utf8",
+            "prompt_tokens": 8474,
+            "prompt_truncated": false,
+            "completion_tokens": 6144,
+            "passed_count": 0,
+            "n": 2,
+            "mean_reward": -1.0,
+            "samples": [
+              {
+                "sample_idx": 0,
+                "compiled": false,
+                "passed": false,
+                "functional_equivalence": false,
+                "sla_passed": false,
+                "failure_category": "compile_error",
+                "failure_detail": "empty submission",
+                "tests_passed": 0,
+                "tests_total": 0,
+                "compression_ratio": null,
+                "reward": -1.0,
+                "finish_reason": "length",
+                "thinking_truncated": true,
+                "c_code_len": 0
+              },
+              {
+                "sample_idx": 1,
+                "compiled": false,
+                "passed": false,
+                "functional_equivalence": false,
+                "sla_passed": false,
+                "failure_category": "compile_error",
+                "failure_detail": "empty submission",
+                "tests_passed": 0,
+                "tests_total": 0,
+                "compression_ratio": null,
+                "reward": -1.0,
+                "finish_reason": "length",
+                "thinking_truncated": true,
+                "c_code_len": 0
+              }
+            ]
+          },
+          {
+            "task_id": "pico_is_complete",
+            "prompt_tokens": 910,
+            "prompt_truncated": false,
+            "completion_tokens": 6144,
+            "passed_count": 0,
+            "n": 2,
+            "mean_reward": -1.0,
+            "samples": [
+              {
+                "sample_idx": 0,
+                "compiled": false,
+                "passed": false,
+                "functional_equivalence": false,
+                "sla_passed": false,
+                "failure_category": "compile_error",
+                "failure_detail": "empty submission",
+                "tests_passed": 0,
+                "tests_total": 0,
+                "compression_ratio": null,
+                "reward": -1.0,
+                "finish_reason": "length",
+                "thinking_truncated": true,
+                "c_code_len": 0
+              },
+              {
+                "sample_idx": 1,
+                "compiled": false,
+                "passed": false,
+                "functional_equivalence": false,
+                "sla_passed": false,
+                "failure_category": "compile_error",
+                "failure_detail": "empty submission",
+                "tests_passed": 0,
+                "tests_total": 0,
+                "compression_ratio": null,
+                "reward": -1.0,
+                "finish_reason": "length",
+                "thinking_truncated": true,
+                "c_code_len": 0
+              }
+            ]
+          },
+          {
+            "task_id": "pico_parse_http_version",
+            "prompt_tokens": 1089,
+            "prompt_truncated": false,
+            "completion_tokens": 6144,
+            "passed_count": 0,
+            "n": 2,
+            "mean_reward": -1.0,
+            "samples": [
+              {
+                "sample_idx": 0,
+                "compiled": false,
+                "passed": false,
+                "functional_equivalence": false,
+                "sla_passed": false,
+                "failure_category": "compile_error",
+                "failure_detail": "empty submission",
+                "tests_passed": 0,
+                "tests_total": 0,
+                "compression_ratio": null,
+                "reward": -1.0,
+                "finish_reason": "length",
+                "thinking_truncated": true,
+                "c_code_len": 0
+              },
+              {
+                "sample_idx": 1,
+                "compiled": false,
+                "passed": false,
+                "functional_equivalence": false,
+                "sla_passed": false,
+                "failure_category": "compile_error",
+                "failure_detail": "empty submission",
+                "tests_passed": 0,
+                "tests_total": 0,
+                "compression_ratio": null,
+                "reward": -1.0,
+                "finish_reason": "length",
+                "thinking_truncated": true,
+                "c_code_len": 0
+              }
+            ]
+          },
+          {
+            "task_id": "tinyaes_mixcolumns",
+            "prompt_tokens": 1317,
+            "prompt_truncated": false,
+            "completion_tokens": 6144,
+            "passed_count": 0,
+            "n": 2,
+            "mean_reward": -1.0,
+            "samples": [
+              {
+                "sample_idx": 0,
+                "compiled": false,
+                "passed": false,
+                "functional_equivalence": false,
+                "sla_passed": false,
+                "failure_category": "compile_error",
+                "failure_detail": "empty submission",
+                "tests_passed": 0,
+                "tests_total": 0,
+                "compression_ratio": null,
+                "reward": -1.0,
+                "finish_reason": "length",
+                "thinking_truncated": true,
+                "c_code_len": 0
+              },
+              {
+                "sample_idx": 1,
+                "compiled": false,
+                "passed": false,
+                "functional_equivalence": false,
+                "sla_passed": false,
+                "failure_category": "compile_error",
+                "failure_detail": "empty submission",
+                "tests_passed": 0,
+                "tests_total": 0,
+                "compression_ratio": null,
+                "reward": -1.0,
+                "finish_reason": "length",
+                "thinking_truncated": true,
+                "c_code_len": 0
+              }
+            ]
+          }
+        ]
+      },
+      "agentic_red": null,
+      "blue_l2": null,
+      "total_model_wall_sec": 1761.33,
+      "error": "Benchmark error for Qwen/Qwen3-4B-Thinking-2507: TimeoutExpired: Command '['<COLAB_BIN>', '--config', '<REDACTED_COLAB_CFG>', 'exec', '-s', 'probe-l4-a', '--timeout', '900']' timed out after 990.0 seconds"
+    },
+    "XHToken/Spark-X2.6-4B": {
+      "model_id": "XHToken/Spark-X2.6-4B",
+      "loaded": false,
+      "skipped_reason": "Skipping XHToken/Spark-X2.6-4B: only 7.0m left before 105.0m hard cap (leaving room for Step 4/teardown)."
+    },
+    "openai/gpt-oss-20b": {
+      "model_id": "openai/gpt-oss-20b",
+      "loaded": false,
+      "skipped_reason": "Skipping openai/gpt-oss-20b: only 7.0m left before 105.0m hard cap (leaving room for Step 4/teardown)."
+    }
+  },
+  "step4_gspo_arch_mod_smoke": {
+    "ok": false,
+    "model_id": "Qwen/Qwen3-4B-Thinking-2507",
+    "error": "Failed to retrieve smoke result: colab command failed (rc=1): <COLAB_BIN> --config <REDACTED_COLAB_CFG> download -s probe-l4-a /content/smoke_result_l4a.json <REDACTED_TMP_ARTIFACT>\nstdout: [colab] Download failed: File or directory not found: /content/smoke_result_l4a.json\n\nstderr: ",
+    "gpu_name": "NVIDIA L4",
+    "base_4bit_load_sec": 50.06,
+    "base_4bit_vram_gb": 2.471,
+    "root_cause": "bitsandbytes llm_int8_skip_modules=['layers.35'] did not skip dotted module path; cloned top layer remained uint8 Params4bit causing RuntimeError: only Tensors of floating point and complex dtype can require gradients inside identity_block_expansion."
+  },
+  "budget": {
+    "colab_elapsed_sec": 5888.12,
+    "colab_elapsed_min": 98.14,
+    "estimated_cu_l4_rate": 7.36,
+    "account_balance_delta_cu": 24.41,
+    "hard_cap_cu": 10.0,
+    "hard_cap_min": 110.0
+  },
+  "errors": [
+    "Benchmark error for deepseek-ai/DeepSeek-R1-0528-Qwen3-8B: HTTPStatusError: Client error '404 Not Found' for url 'http://verifier.local/v1/session/red/tool'\nFor more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/404",
+    "Benchmark error for Qwen/Qwen3.5-9B: TimeoutExpired: Command '['<COLAB_BIN>', '--config', '<REDACTED_COLAB_CFG>', 'exec', '-s', 'probe-l4-a', '--timeout', '900']' timed out after 990.0 seconds",
+    "Benchmark error for Qwen/Qwen3-4B-Thinking-2507: TimeoutExpired: Command '['<COLAB_BIN>', '--config', '<REDACTED_COLAB_CFG>', 'exec', '-s', 'probe-l4-a', '--timeout', '900']' timed out after 990.0 seconds"
+  ],
+  "remote_env_initial": {
+    "python": "3.13.16",
+    "gpu": {
+      "cuda_available": true,
+      "device_name": "NVIDIA L4",
+      "vram_gb": 22.03,
+      "compute_capability": [
+        8,
+        9
+      ],
+      "supports_bf16": true,
+      "allocated_gb": 0.0
+    },
+    "disk_root_free_gb": 235.58,
+    "disk_content_free_gb": 235.58,
+    "packages": {
+      "torch": "2.14.1+cu130",
+      "transformers": "5.24.1",
+      "vllm": null,
+      "bitsandbytes": null,
+      "peft": "0.22.0",
+      "accelerate": "1.16.0",
+      "triton": "3.8.0",
+      "flash_attn": null,
+      "kernels": null,
+      "huggingface_hub": "1.33.0",
+      "httpx": "0.29.0",
+      "pydantic": "2.14.4"
+    }
+  },
+  "finished_at_utc": "2026-12-08T03:17:27.849851+00:00",
+  "usage_after": {
+    "balance_cu": 2472.74,
+    "usage_rate_cu_per_hr": 13.1,
+    "active_assignments": 1,
+    "raw": "Current balance: 2472.74 compute units\nUsage rate: 13.10/hr\nActive assignments: 1"
+  },
+  "finale_usage_after": {
+    "balance_cu": 2468.13,
+    "usage_rate_cu_per_hr": 13.1,
+    "active_assignments": 1,
+    "raw": "Current balance: 2468.13 compute units\nUsage rate: 13.10/hr\nActive assignments: 1"
+  },
+  "finale_runtime_min": 13.78,
+  "sprint_usage_after": {
+    "balance_cu": 2466.62,
+    "usage_rate_cu_per_hr": 0.0,
+    "active_assignments": 0,
+    "raw": "Current balance: 2466.62 compute units\nUsage rate: 0.00/hr\nActive assignments: 0"
+  },
+  "sprint_runtime_min": 12.52
+}

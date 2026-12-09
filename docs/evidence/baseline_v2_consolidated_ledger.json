@@ -1,0 +1,78 @@
+{
+  "phase": "phase3a_baseline_v1_v2_and_cross_scale_probe",
+  "generated_at_utc": "2026-12-09T08:08:00Z",
+  "colab_cu_ledger": {
+    "phase3a_start_balance_cu": 2446.03,
+    "phase3a_hard_cap_cu": 40.0,
+    "phase3a_hard_floor_cu": 2406.03,
+    "settled_end_balance_cu": 2411.08,
+    "cumulative_phase3a_spent_cu": 34.95,
+    "remaining_phase3a_headroom_cu": 5.05,
+    "active_assignments_verified": 0,
+    "usage_rate_per_hr_verified": 0.0,
+    "runs": [
+      {
+        "run_id": "baseline_exp_v1",
+        "model_id": "Qwen/Qwen3-14B",
+        "gpu": "NVIDIA A100-SXM4-80GB (13.10 CU/hr)",
+        "cu_spent": 28.51,
+        "end_balance_cu": 2417.52,
+        "pre_eval_full_pass_at_1": "0/42 (0.00%)",
+        "post_eval_full_pass_at_1": "0/42 (0.00%)",
+        "pre_eval_compile_rate": "26/42 (61.90%)",
+        "post_eval_compile_rate": "9/42 (21.43%)",
+        "checkpoint_sha256": "63f7d0bbdd070e4cbd0a1249180350d6019626819ac6493f6171f654266fb3bd"
+      },
+      {
+        "run_id": "baseline_exp_v2_attempt1_a100",
+        "model_id": "Qwen/Qwen3-8B",
+        "gpu": "NVIDIA A100-SXM4-40GB (9.59 CU/hr)",
+        "wall_sec": 2019.36,
+        "cu_spent": 4.02,
+        "end_balance_cu": 2413.5,
+        "config": "BF16, 40960 native ctx, enable_thinking=True, max_tokens=8192",
+        "eval_full_pass_at_1": "0/42 (0.00%)",
+        "eval_compile_rate": "15/42 (35.71%)",
+        "notes": "All 4 waves hit exact wall-clock timeouts due to unconstrained <think> truncation; caught summarize_eval_wave arg swap"
+      },
+      {
+        "run_id": "baseline_exp_v2_attempt2_l4_diagnostics",
+        "model_id": "Qwen/Qwen3-8B",
+        "gpu": "NVIDIA L4 (2.73 CU/hr)",
+        "cu_spent": 1.87,
+        "end_balance_cu": 2411.63,
+        "config": "BF16, 40960 native ctx, fp8 KV; 4 decoding regimes on clean S-1 Train binaries (bf=2048 [6ep], bf=512 pre-fix [2ep], bf=512 post-fix [4ep], bf=256 [4ep], no-think [4ep])",
+        "s_minus_1_full_pass_at_1": "0/20 (0.00%)",
+        "s_minus_1_compile_rate": "5/20 (25.00%)",
+        "max_vector_pass": "40/101 (miniz_adler32 S-1 under bf=512 post-Stage-2 fix)",
+        "honest_gate_decision": "stopped_insufficient_genuine_rft_passes (0 < 4; refused to fabricate synthetic trajectories)"
+      },
+      {
+        "run_id": "coder30b_a3b_w4a16_l4_viability_probe",
+        "model_id": "Qwen/Qwen3-Coder-30B-A3B-Instruct",
+        "served_checkpoint": "nm-testing/Qwen3-Coder-30B-A3B-Instruct-W4A16-awq",
+        "gpu": "NVIDIA L4 (2.73 CU/hr)",
+        "wall_sec": 945.44,
+        "cu_spent": 0.55,
+        "end_balance_cu": 2411.08,
+        "episodes_total": 12,
+        "full_pass_at_1": "0/12 (0.00%)",
+        "compile_rate": "6/12 (50.00%)",
+        "max_vector_pass": "86/101 (85.15%, miniz_adler32 S-1)",
+        "tool_counts": {
+          "inspect_binary": 68,
+          "probe_emulate": 18,
+          "run_python_analysis": 13,
+          "compile_and_check_c": 9,
+          "compact_context": 1,
+          "submit_final_c": 1
+        },
+        "key_finding": "44%-56% of assistant turns failed JSON <tool_call> parsing (turns=34 for max_steps=16 yet only 7-9 executed tool steps); 61.8% redundant inspect_binary calls"
+      }
+    ]
+  },
+  "dataset_pack_v2_sha256": "79dbfc90ab50201e308d0a0b8bd5d29ed8c84086a3e856627bf7f3de1ea31a30",
+  "frozen_eval_slice_sha256": "aca06a5e7b6e59231bf0012f427d9932d421e339e1a6f6a724b3c47ef0fb6623",
+  "arch_mods_used": [],
+  "rl_algorithms_used": []
+}

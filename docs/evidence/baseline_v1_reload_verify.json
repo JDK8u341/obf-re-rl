@@ -1,0 +1,14 @@
+{
+  "checkpoint_sha256": "63f7d0bbdd070e4cbd0a1249180350d6019626819ac6493f6171f654266fb3bd",
+  "sha256_matches_local": true,
+  "logit_diff_reloaded_vs_base_max_abs": 1.640625,
+  "logit_diff_reload_roundtrip_max_abs": 0.0,
+  "logit_diff_merged_vs_reloaded_max_abs": 0.1875,
+  "top1_token_base": 220,
+  "top1_token_reloaded": 220,
+  "top1_token_merged": 220,
+  "reload_roundtrip_exact": true,
+  "merge_within_bf16_ulp": true,
+  "parameters_meaningfully_changed": true,
+  "wall_sec": 198.27
+}

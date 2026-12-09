@@ -27,12 +27,16 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
+import shutil
+import signal
 import subprocess
 import sys
+import tarfile
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -147,6 +151,8 @@ def infer_reasoning_parser(model_id: str) -> str | None:
         return "deepseek_r1"
     if "qwen4" in lower:
         return "qwen4"
+    if "nanbeige" in lower:
+        return "qwen3"
     if "qwen3" in lower and "coder" not in lower:
         return "qwen3"
     if "glm-4" in lower:
@@ -166,6 +172,7 @@ def infer_tool_call_parser(model_id: str) -> str | None:
         or "qwen3.6" in lower
         or "qwen3.8" in lower
         or "autodecompiler-30b" in lower
+        or "nanbeige" in lower
     ):
         return "qwen3_coder"
     if "qwen3" in lower:
@@ -175,6 +182,170 @@ def infer_tool_call_parser(model_id: str) -> str | None:
     if "glm-4.7" in lower:
         return "glm47"
     return None
+
+
+_SAFE_LORA_ALIAS_RE = re.compile(r"[^A-Za-z0-9_.-]+")
+
+
+def _normalize_speculative_config(
+    raw: str | Mapping[str, Any] | None,
+) -> tuple[str | None, dict[str, Any] | None]:
+    """Validate and canonicalize ``--speculative-config`` (e.g. ``qwen3_5_mtp``)."""
+    if raw is None:
+        return None, None
+    if isinstance(raw, Mapping):
+        if not raw:
+            raise ValueError("speculative_config must be a non-empty JSON object.")
+        parsed = dict(raw)
+        return json.dumps(parsed, separators=(",", ":"), sort_keys=True), parsed
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return None, None
+        try:
+            parsed_any = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Invalid speculative_config JSON: {exc}") from exc
+        if not isinstance(parsed_any, dict) or not parsed_any:
+            raise ValueError("speculative_config must be a non-empty JSON object.")
+        return json.dumps(parsed_any, separators=(",", ":"), sort_keys=True), parsed_any
+    raise ValueError(
+        f"speculative_config must be a JSON string or mapping, got {type(raw).__name__}."
+    )
+
+
+def _normalize_lora_module_entries(raw: Sequence[str] | str | None) -> list[str]:
+    """Normalize ``name=path`` LoRA module specs, validating every entry."""
+    if raw is None:
+        return []
+    tokens: list[str] = []
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if not stripped:
+            return []
+        tokens.extend(stripped.split(","))
+    else:
+        for item in raw:
+            if item is None:
+                continue
+            item_s = str(item).strip()
+            if not item_s:
+                continue
+            tokens.extend(item_s.split(","))
+
+    entries: list[str] = []
+    for tok in tokens:
+        entry = tok.strip()
+        if not entry:
+            continue
+        if "=" not in entry:
+            raise ValueError(
+                f"Invalid LoRA module spec {entry!r}; expected 'name=path' format."
+            )
+        name, path = entry.split("=", 1)
+        name = name.strip()
+        path = path.strip()
+        if not name or not path:
+            raise ValueError(
+                f"Invalid LoRA module spec {entry!r}; both name and path must be non-empty."
+            )
+        entries.append(f"{name}={path}")
+    return entries
+
+
+def _resolve_per_instance_lora(
+    lora_modules: Sequence[Sequence[str] | str | None] | str | None,
+    n_inst: int,
+) -> list[list[str]]:
+    """Expand single- or multi-instance ``lora_modules`` into exactly ``n_inst`` lists."""
+    if lora_modules is None:
+        return [[] for _ in range(n_inst)]
+
+    if isinstance(lora_modules, str):
+        text = lora_modules.strip()
+        if not text:
+            return [[] for _ in range(n_inst)]
+        if text.startswith("["):
+            parsed = json.loads(text)
+            if not isinstance(parsed, list):
+                raise ValueError("OBF_RE_RL_LORA_MODULES JSON must be a list.")
+            return _resolve_per_instance_lora(parsed, n_inst)
+        if ";" in text and n_inst > 1:
+            parts = [p.strip() for p in text.split(";")]
+            return [
+                _normalize_lora_module_entries(parts[i]) if i < len(parts) else []
+                for i in range(n_inst)
+            ]
+        shared = _normalize_lora_module_entries(text)
+        return [list(shared) for _ in range(n_inst)]
+
+    seq = list(lora_modules)
+    if not seq:
+        return [[] for _ in range(n_inst)]
+    if n_inst == 1 and all(isinstance(x, str) for x in seq):
+        return [_normalize_lora_module_entries([str(x) for x in seq])]
+
+    out: list[list[str]] = []
+    for idx in range(n_inst):
+        if idx < len(seq):
+            elem = seq[idx]
+        elif len(seq) == 1:
+            elem = seq[0]
+        else:
+            elem = None
+        if elem is None:
+            out.append([])
+        elif isinstance(elem, str):
+            out.append(_normalize_lora_module_entries(elem))
+        else:
+            out.append(_normalize_lora_module_entries(elem))
+    return out
+
+
+def _materialize_lora_modules(
+    entries: Sequence[str],
+    *,
+    extract_root: str | Path = "/tmp/obf_re_rl_lora",
+) -> list[str]:
+    """Extract any ``.tar.gz``/``.tgz`` LoRA paths on disk into directories for live vLLM launch."""
+    normalized = _normalize_lora_module_entries(entries)
+    root_path = Path(extract_root)
+    resolved: list[str] = []
+    for entry in normalized:
+        name, raw_path = entry.split("=", 1)
+        src = Path(raw_path)
+        if src.is_file() and raw_path.lower().endswith((".tar.gz", ".tgz")):
+            safe_name = _SAFE_LORA_ALIAS_RE.sub("_", name).strip("_") or "adapter"
+            dest_dir = root_path / safe_name
+            if dest_dir.exists():
+                shutil.rmtree(dest_dir)
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            with tarfile.open(src, "r:gz") as tar:
+                tar.extractall(path=dest_dir, filter="data")
+            resolved.append(f"{name}={dest_dir}")
+        else:
+            resolved.append(entry)
+    return resolved
+
+
+def _materialize_command_lora_modules(
+    cmd: Sequence[str],
+    *,
+    extract_root: str | Path = "/tmp/obf_re_rl_lora",
+) -> list[str]:
+    """Rewrite ``--lora-modules`` tarball entries in a live launch command to extracted dirs."""
+    cmd_list = list(cmd)
+    if "--lora-modules" not in cmd_list:
+        return cmd_list
+    flag_idx = cmd_list.index("--lora-modules")
+    end_idx = flag_idx + 1
+    while end_idx < len(cmd_list) and not cmd_list[end_idx].startswith("--"):
+        end_idx += 1
+    raw_entries = cmd_list[flag_idx + 1 : end_idx]
+    if not raw_entries:
+        return cmd_list
+    materialized = _materialize_lora_modules(raw_entries, extract_root=extract_root)
+    return [*cmd_list[: flag_idx + 1], *materialized, *cmd_list[end_idx:]]
 
 
 def recommend_context_and_concurrency(
@@ -341,9 +512,30 @@ def build_vllm_command(
     if args.enforce_eager:
         cmd.append("--enforce-eager")
 
-    if args.lora_module:
+    served_name = str(getattr(args, "served_model_name", "") or "").strip()
+    if served_name:
+        cmd.extend(["--served-model-name", served_name])
+
+    lora_entries = _normalize_lora_module_entries(getattr(args, "lora_module", None))
+    if lora_entries:
         cmd.append("--enable-lora")
-        cmd.extend(["--lora-modules", *args.lora_module])
+        cmd.extend(["--lora-modules", *lora_entries])
+        max_lora_rank = int(getattr(args, "max_lora_rank", 0) or 0)
+        if max_lora_rank > 0:
+            cmd.extend(["--max-lora-rank", str(max_lora_rank)])
+
+    spec_json, _spec_dict = _normalize_speculative_config(
+        getattr(args, "speculative_config", None)
+    )
+    if spec_json:
+        cmd.extend(["--speculative-config", spec_json])
+
+    if getattr(args, "enable_prompt_embeds", False):
+        cmd.append("--enable-prompt-embeds")
+
+    guided_backend = str(getattr(args, "guided_decoding_backend", "") or "").strip()
+    if guided_backend:
+        cmd.extend(["--guided-decoding-backend", guided_backend])
 
     parser_name = args.reasoning_parser
     if parser_name == "auto":
@@ -390,6 +582,12 @@ def plan_single_gpu_instances(
     tool_call_parser: str = "",
     log_dir: str = "/tmp",
     extra_args: Sequence[str] = (),
+    lora_modules: Sequence[Sequence[str] | str | None] | str | None = None,
+    served_model_names: Sequence[str | None] | None = None,
+    speculative_configs: Sequence[str | Mapping[str, Any] | None] | None = None,
+    enable_prompt_embeds: bool | Sequence[bool] = False,
+    guided_decoding_backend: str = "",
+    max_lora_rank: int = 0,
 ) -> list[dict[str, Any]]:
     """Plan 1..N isolated ``vllm serve`` instances packed onto a SINGLE high-spec GPU.
 
@@ -413,6 +611,7 @@ def plan_single_gpu_instances(
         (quantizations[i] if quantizations and i < len(quantizations) else (quantizations[0] if quantizations else "none"))
         for i in range(n_inst)
     ]
+    inst_loras = _resolve_per_instance_lora(lora_modules, n_inst)
 
     capped_total = min(0.95, max(0.20, float(total_gpu_memory_utilization)))
     if n_inst == 1:
@@ -462,6 +661,36 @@ def plan_single_gpu_instances(
         if is_hybrid_mamba_model(mid):
             req_seqs = min(req_seqs, HYBRID_MAMBA_MAX_NUM_SEQS)
 
+        inst_served_name: str | None = None
+        if served_model_names:
+            raw_sn = (
+                served_model_names[idx]
+                if idx < len(served_model_names)
+                else (served_model_names[0] if len(served_model_names) == 1 else None)
+            )
+            if raw_sn and str(raw_sn).strip():
+                inst_served_name = str(raw_sn).strip()
+
+        raw_spec: str | Mapping[str, Any] | None = None
+        if speculative_configs:
+            raw_spec = (
+                speculative_configs[idx]
+                if idx < len(speculative_configs)
+                else (speculative_configs[0] if len(speculative_configs) == 1 else None)
+            )
+        inst_spec_json, inst_spec_dict = _normalize_speculative_config(raw_spec)
+
+        if isinstance(enable_prompt_embeds, Sequence) and not isinstance(
+            enable_prompt_embeds, (str, bytes)
+        ):
+            inst_prompt_embeds = bool(
+                enable_prompt_embeds[idx]
+                if idx < len(enable_prompt_embeds)
+                else (enable_prompt_embeds[0] if enable_prompt_embeds else False)
+            )
+        else:
+            inst_prompt_embeds = bool(enable_prompt_embeds)
+
         ns = argparse.Namespace(
             model_id=mid,
             host=host,
@@ -475,7 +704,12 @@ def plan_single_gpu_instances(
             max_num_seqs=req_seqs,
             instances_per_gpu=n_inst,
             api_key=api_key,
-            lora_module=[],
+            lora_module=list(inst_loras[idx]),
+            max_lora_rank=int(max_lora_rank),
+            served_model_name=inst_served_name or "",
+            speculative_config=inst_spec_json or "",
+            enable_prompt_embeds=inst_prompt_embeds,
+            guided_decoding_backend=guided_decoding_backend,
             reasoning_parser=reasoning_parser,
             tool_call_parser=tool_call_parser,
             enable_prefix_caching=enable_prefix_caching,
@@ -509,6 +743,12 @@ def plan_single_gpu_instances(
                 "quantization": expanded_quants[idx],
                 "kv_cache_dtype": effective_kv,
                 "enable_prefix_caching": enable_prefix_caching,
+                "enable_sleep_mode": bool(enable_sleep_mode),
+                "lora_modules": list(inst_loras[idx]),
+                "served_model_name": inst_served_name,
+                "speculative_config": inst_spec_dict,
+                "enable_prompt_embeds": inst_prompt_embeds,
+                "guided_decoding_backend": guided_decoding_backend or None,
                 "log_file": log_file,
                 "command": cmd,
             }
@@ -628,6 +868,33 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Optional LoRA adapter in name=path form (repeatable).",
     )
     parser.add_argument(
+        "--max-lora-rank",
+        type=int,
+        default=int(os.environ.get("OBF_RE_RL_MAX_LORA_RANK", "0")),
+        help="Optional vLLM --max-lora-rank (0 = vLLM default).",
+    )
+    parser.add_argument(
+        "--served-model-name",
+        default=os.environ.get("OBF_RE_RL_SERVED_MODEL_NAME", ""),
+        help="Optional --served-model-name exposed by the OpenAI-compatible vLLM server.",
+    )
+    parser.add_argument(
+        "--speculative-config",
+        default=os.environ.get("OBF_RE_RL_SPECULATIVE_CONFIG", ""),
+        help='Optional validated JSON string for vLLM --speculative-config (e.g. {"method":"qwen3_5_mtp","num_speculative_tokens":3}).',
+    )
+    parser.add_argument(
+        "--enable-prompt-embeds",
+        action="store_true",
+        default=_env_bool("OBF_RE_RL_ENABLE_PROMPT_EMBEDS", False),
+        help="Pass --enable-prompt-embeds to vLLM.",
+    )
+    parser.add_argument(
+        "--guided-decoding-backend",
+        default=os.environ.get("OBF_RE_RL_GUIDED_DECODING_BACKEND", ""),
+        help="Optional vLLM --guided-decoding-backend (e.g. xgrammar).",
+    )
+    parser.add_argument(
         "--reasoning-parser",
         default=os.environ.get("OBF_RE_RL_REASONING_PARSER", ""),
         help="vLLM reasoning parser name (e.g. deepseek_r1, qwen3, auto, or empty).",
@@ -673,6 +940,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Start server(s) in background, wait until healthy, and print PID/status.",
     )
     parser.add_argument(
+        "--stop",
+        action="store_true",
+        default=_env_bool("OBF_RE_RL_STOP_VLLM", False),
+        help="Stop managed vLLM daemon(s) from --pid-manifest and wait for GPU VRAM release.",
+    )
+    parser.add_argument(
+        "--vram-threshold-mib",
+        type=int,
+        default=int(os.environ.get("OBF_RE_RL_VRAM_THRESHOLD_MIB", "500")),
+        help="Maximum GPU memory.used (MiB) required to consider VRAM released in --stop mode.",
+    )
+    parser.add_argument(
+        "--stop-timeout-sec",
+        type=float,
+        default=float(os.environ.get("OBF_RE_RL_STOP_TIMEOUT_SEC", "60")),
+        help="Maximum seconds to wait for PID termination and GPU VRAM release in --stop mode.",
+    )
+    parser.add_argument(
         "--wait-ready-sec",
         type=float,
         default=float(os.environ.get("OBF_RE_RL_WAIT_READY_SEC", "360")),
@@ -705,8 +990,225 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def query_gpu_memory_used_mib(
+    *,
+    runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+) -> list[int] | None:
+    """Query ``nvidia-smi`` for per-GPU ``memory.used`` in MiB; return ``None`` on failure."""
+    run_fn = runner if runner is not None else subprocess.run
+    cmd = ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"]
+    try:
+        proc = run_fn(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if int(getattr(proc, "returncode", 1)) != 0:
+        return None
+    values: list[int] = []
+    for raw_line in str(getattr(proc, "stdout", "") or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        tok = line.split(",")[0].strip()
+        if tok.lower().endswith("mib"):
+            tok = tok[:-3].strip()
+        try:
+            values.append(int(round(float(tok))))
+        except ValueError:
+            return None
+    return values if values else None
+
+
+def _default_kill_pid(pid: int, sig: int) -> None:
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return
+    try:
+        pgid = os.getpgid(pid)
+        if pgid > 0:
+            os.killpg(pgid, sig)
+            return
+    except ProcessLookupError:
+        return
+    except OSError:
+        pass
+    try:
+        os.kill(pid, sig)
+    except ProcessLookupError:
+        return
+
+
+def _default_pid_alive(pid: int) -> bool:
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def stop_vllm_instances(
+    pid_manifest: str | Path,
+    *,
+    vram_threshold_mib: int = 500,
+    timeout_sec: float = 60.0,
+    sigterm_grace_sec: float = 15.0,
+    poll_interval_sec: float = 0.5,
+    runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+    kill_fn: Callable[[int, int], None] | None = None,
+    pid_alive_fn: Callable[[int], bool] | None = None,
+    sleep_fn: Callable[[float], None] | None = None,
+    monotonic_fn: Callable[[], float] | None = None,
+) -> dict[str, Any]:
+    """Stop managed vLLM daemons from ``pid_manifest`` and verify VRAM release below threshold.
+
+    Preserves ``/root/.cache/huggingface`` and Python virtual environments intact so the
+    same persistent Colab GPU VM can immediately hand off to in-place ``grpo_step.py``.
+    """
+    manifest_path = Path(pid_manifest)
+    do_kill = kill_fn if kill_fn is not None else _default_kill_pid
+    is_alive = pid_alive_fn if pid_alive_fn is not None else _default_pid_alive
+    do_sleep = sleep_fn if sleep_fn is not None else time.sleep
+    now_fn = monotonic_fn if monotonic_fn is not None else time.monotonic
+
+    start_ts = float(now_fn())
+    deadline = start_ts + max(0.0, float(timeout_sec))
+    threshold = int(vram_threshold_mib)
+    poll_dt = max(0.01, float(poll_interval_sec))
+
+    manifest_found = manifest_path.is_file()
+    manifest_data: dict[str, Any] = {}
+    target_pids: list[int] = []
+    seen_pids: set[int] = set()
+
+    def _add_pid(raw_pid: Any) -> None:
+        if (
+            isinstance(raw_pid, int)
+            and not isinstance(raw_pid, bool)
+            and raw_pid > 0
+            and raw_pid not in seen_pids
+        ):
+            seen_pids.add(raw_pid)
+            target_pids.append(raw_pid)
+
+    if manifest_found:
+        try:
+            loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                manifest_data = loaded
+                _add_pid(loaded.get("pid"))
+                for inst in loaded.get("instances") or []:
+                    if isinstance(inst, Mapping):
+                        _add_pid(inst.get("pid"))
+        except Exception:
+            manifest_data = {}
+
+    killed_pids: list[int] = []
+    for pid in target_pids:
+        try:
+            do_kill(pid, int(signal.SIGTERM))
+            killed_pids.append(pid)
+        except ProcessLookupError:
+            continue
+
+    grace_deadline = min(deadline, start_ts + max(0.0, float(sigterm_grace_sec)))
+    if target_pids:
+        while any(is_alive(p) for p in target_pids):
+            if float(now_fn()) >= grace_deadline:
+                break
+            do_sleep(poll_dt)
+
+    sigkilled_pids: list[int] = []
+    survivors = [p for p in target_pids if is_alive(p)]
+    if survivors:
+        for pid in survivors:
+            try:
+                do_kill(pid, int(signal.SIGKILL))
+                sigkilled_pids.append(pid)
+            except ProcessLookupError:
+                continue
+        kill_wait_deadline = min(deadline, float(now_fn()) + min(5.0, max(poll_dt * 2, 1.0)))
+        while any(is_alive(p) for p in survivors):
+            if float(now_fn()) >= kill_wait_deadline:
+                break
+            do_sleep(poll_dt)
+
+    surviving_pids = [p for p in target_pids if is_alive(p)]
+
+    last_vram_list: list[int] | None = None
+    vram_released = False
+    while True:
+        last_vram_list = query_gpu_memory_used_mib(runner=runner)
+        if last_vram_list is not None and max(last_vram_list, default=0) < threshold:
+            vram_released = True
+            break
+        if float(now_fn()) >= deadline:
+            break
+        do_sleep(poll_dt)
+
+    max_vram_mib: int | None = max(last_vram_list) if last_vram_list is not None else None
+    stopped = bool(vram_released and not surviving_pids)
+    elapsed_sec = max(0.0, float(now_fn()) - start_ts)
+
+    if manifest_found:
+        updated_manifest = dict(manifest_data)
+        updated_manifest["stopped"] = stopped
+        updated_manifest["vram_used_mib"] = max_vram_mib
+        updated_manifest["vram_released"] = vram_released
+        updated_manifest["hf_cache_preserved"] = True
+        tmp_path = manifest_path.with_suffix(manifest_path.suffix + ".tmp")
+        tmp_path.write_text(json.dumps(updated_manifest, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp_path, manifest_path)
+
+    return {
+        "stopped": stopped,
+        "manifest_found": manifest_found,
+        "pid_manifest": str(manifest_path),
+        "target_pids": target_pids,
+        "killed_pids": killed_pids,
+        "sigkilled_pids": sigkilled_pids,
+        "surviving_pids": surviving_pids,
+        "vram_used_mib": max_vram_mib,
+        "vram_per_gpu_mib": last_vram_list,
+        "vram_threshold_mib": threshold,
+        "vram_released": vram_released,
+        "hf_cache_preserved": True,
+        "elapsed_sec": round(elapsed_sec, 3),
+    }
+
+
+def _parse_json_or_csv_env(name: str) -> list[Any] | None:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return None
+    if raw.startswith("["):
+        parsed = json.loads(raw)
+        if not isinstance(parsed, list):
+            raise ValueError(f"{name} JSON must be a list.")
+        return parsed
+    return [part.strip() for part in raw.split(",") if part.strip()]
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    if args.stop:
+        report = stop_vllm_instances(
+            args.pid_manifest,
+            vram_threshold_mib=args.vram_threshold_mib,
+            timeout_sec=args.stop_timeout_sec,
+        )
+        print(json.dumps(report, indent=2))
+        return 0 if report["stopped"] else 1
+
     supports_bf16, is_sm120_g4, gpu_name = detect_gpu_capabilities()
     vram_gb = detect_gpu_vram_gb()
     gpu_tier = str(args.gpu_tier or ("G4" if is_sm120_g4 else ""))
@@ -730,6 +1232,28 @@ def main(argv: list[str] | None = None) -> int:
         if args.instance_quantization
         else (env_quants or [args.quantization])
     )
+
+    raw_lora_modules: Sequence[Sequence[str] | str | None] | str | None
+    if args.lora_module:
+        raw_lora_modules = list(args.lora_module)
+    else:
+        env_loras = os.environ.get("OBF_RE_RL_LORA_MODULES", "").strip()
+        raw_lora_modules = env_loras if env_loras else None
+
+    env_served = _parse_json_or_csv_env("OBF_RE_RL_INSTANCE_SERVED_MODEL_NAMES")
+    served_names: list[str | None] | None = (
+        [str(x) if x else None for x in env_served]
+        if env_served is not None
+        else ([args.served_model_name] if args.served_model_name else None)
+    )
+
+    env_specs = _parse_json_or_csv_env("OBF_RE_RL_INSTANCE_SPECULATIVE_CONFIGS")
+    spec_configs: list[str | Mapping[str, Any] | None] | None = (
+        list(env_specs)
+        if env_specs is not None
+        else ([args.speculative_config] if args.speculative_config else None)
+    )
+
     if n_inst > 1 or len(model_ids) > 1:
         instances = plan_single_gpu_instances(
             model_ids,
@@ -756,10 +1280,25 @@ def main(argv: list[str] | None = None) -> int:
             tool_call_parser=args.tool_call_parser,
             log_dir=str(Path(args.log_file).parent),
             extra_args=args.extra_args,
+            lora_modules=raw_lora_modules,
+            served_model_names=served_names,
+            speculative_configs=spec_configs,
+            enable_prompt_embeds=args.enable_prompt_embeds,
+            guided_decoding_backend=args.guided_decoding_backend,
+            max_lora_rank=args.max_lora_rank,
         )
         cmd = instances[0]["command"]
         endpoint = instances[0]["endpoint"]
     else:
+        args.model_id = model_ids[0]
+        single_loras = _resolve_per_instance_lora(raw_lora_modules, 1)[0]
+        args.lora_module = single_loras
+        if not args.served_model_name and served_names and served_names[0]:
+            args.served_model_name = str(served_names[0])
+        if not args.speculative_config and spec_configs and spec_configs[0]:
+            s_json, _ = _normalize_speculative_config(spec_configs[0])
+            args.speculative_config = s_json or ""
+        _spec_json, spec_dict = _normalize_speculative_config(args.speculative_config)
         cmd = build_vllm_command(args, supports_bf16=supports_bf16, is_sm120_g4=is_sm120_g4)
         endpoint = f"http://{args.host}:{args.port}/v1"
         instances = [
@@ -777,6 +1316,12 @@ def main(argv: list[str] | None = None) -> int:
                     cmd[cmd.index("--kv-cache-dtype") + 1] if "--kv-cache-dtype" in cmd else "auto"
                 ),
                 "enable_prefix_caching": "--enable-prefix-caching" in cmd,
+                "enable_sleep_mode": bool(args.enable_sleep_mode),
+                "lora_modules": list(single_loras),
+                "served_model_name": str(args.served_model_name).strip() or None,
+                "speculative_config": spec_dict,
+                "enable_prompt_embeds": bool(args.enable_prompt_embeds),
+                "guided_decoding_backend": str(args.guided_decoding_backend).strip() or None,
                 "log_file": args.log_file,
                 "command": cmd,
             }
@@ -797,6 +1342,11 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(payload, indent=2))
         return 0
 
+    for inst in instances:
+        inst["command"] = _materialize_command_lora_modules(inst["command"])
+    cmd = instances[0]["command"]
+    payload["command"] = cmd
+
     if args.daemon or len(instances) > 1:
         procs: list[tuple[dict[str, Any], subprocess.Popen[bytes]]] = []
         all_ready = True
@@ -816,6 +1366,7 @@ def main(argv: list[str] | None = None) -> int:
                         start_new_session=True,
                     )
                 inst["pid"] = proc.pid
+                inst["pgid"] = proc.pid
                 procs.append((inst, proc))
 
             for inst, _proc in procs:
@@ -825,6 +1376,7 @@ def main(argv: list[str] | None = None) -> int:
                     all_ready = False
 
             payload["pid"] = instances[0].get("pid")
+            payload["pgid"] = instances[0].get("pgid")
             payload["ready"] = all_ready
             payload["log_file"] = instances[0]["log_file"]
             Path(args.pid_manifest).write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
@@ -832,13 +1384,13 @@ def main(argv: list[str] | None = None) -> int:
             if not all_ready:
                 for _inst, proc in procs:
                     if proc.poll() is None:
-                        proc.terminate()
+                        _default_kill_pid(proc.pid, int(signal.SIGTERM))
                 return 1
             return 0
         except Exception:
             for _inst, proc in procs:
                 if proc.poll() is None:
-                    proc.terminate()
+                    _default_kill_pid(proc.pid, int(signal.SIGTERM))
             raise
 
     print(

@@ -1,9 +1,10 @@
 # Large Dense (12B–36B) & Sparse MoE (16B–57B) Open-Weight Model Survey (`obf-re-rl`, Dec 2026)
 
 > **Author**: Large & MoE Open-Weight Model Researcher (`@large-model-scout`)  
-> **Target Repository**: `/home/antigravity/obf-re-rl`  
+> **Target Repository**: `JDK8u341/obf-re-rl`  
 > **Live Verification Date**: December 7, 2026 (Every Hugging Face repo ID verified live via `GET https://huggingface.co/api/models/<repo_id>`, `tree/main` LFS sizes, `raw/main/config.json`, `chat_template.jinja` / `tokenizer_config.json`, and first-party `README.md` benchmarks)  
-> **Scope**: Expansion beyond the 1.5B–9B baseline in [`docs/model_survey.md`](file:///home/antigravity/obf-re-rl/docs/model_survey.md) into **12B–36B Dense** and **16B–57B Sparse MoE (3B–5.4B active)** open-weight base models for **x86-64 binary reverse engineering, C/LLVM obfuscation, multi-turn Python/Z3/Unicorn tool use, and decoupled LoRA/QLoRA GRPO RL post-training** on concurrent **Google Colab Pro+** GPUs (L4 24GB, A100-40GB, A100-80GB, G4 RTX PRO 6000 96GB, and H100-80GB).
+> **Scope**: Expansion beyond the 1.5B–9B baseline in [`docs/model_survey.md`](../model_survey.md) into **12B–36B Dense** and **16B–57B Sparse MoE (3B–5.4B active)** open-weight base models for **x86-64 binary reverse engineering, C/LLVM obfuscation, multi-turn Python/Z3/Unicorn tool use, and decoupled LoRA/QLoRA GRPO RL post-training** on concurrent **Google Colab Pro+** GPUs (L4 24GB, A100-40GB, A100-80GB, G4 RTX PRO 6000 96GB, and H100-80GB).
+> **Empirical Sync & Non-SLA Note (Dec 8, 2026)**: Live Wave 1+2 Colab Pro+ probing ([`docs/probe_results.md`](../probe_results.md)) selected **`Qwen/Qwen3.6-35B-A3B`** and **`Qwen/Qwen3-Coder-30B-A3B-Instruct`** as our Dual-Monster backbones ([`docs/roadmap.md`](../roadmap.md)); all Colab CU/hr rates cited below and in [`docs/evidence/cu_ledger.json`](../evidence/cu_ledger.json) are account- and date-specific point-in-time observations, **NOT Google Colab SLA guarantees**.
 
 ---
 
@@ -37,6 +38,7 @@ All weight footprints use exact `safetensors` parameter counts converted to GiB 
 * **A100-80GB (`sm_80`, Ampere)**: **79.2 GiB** usable (`80 GB`), 1,935 GB/s, native BF16 (**NO native FP8**), ~6.8–15.0 CU/hr.
 * **G4 (`sm_120`, Blackwell RTX PRO 6000)**: **94.5 GiB** usable (`96 GB`), native BF16/FP8/FP4, ~8.9–11.0 CU/hr *(Pro+ only)*.
 * **H100-80GB (`sm_90`, Hopper)**: **79.2 GiB** usable (`80 GB`), 3,350 GB/s, native BF16/FP8, ~18.0 CU/hr *(Pro+ only)*.
+* *(Non-SLA Observation Disclaimer: Dec 7 pre-probe ranges above are historical estimates; live Dec 8 account- and date-specific observations — `G4: 12.35`, `A100-80GB: 13.10`, `L4: 2.73`, `T4: 1.32 CU/hr`, NOT Google Colab SLA guarantees — are archived in [`docs/evidence/cu_ledger.json`](../evidence/cu_ledger.json).)*
 
 ### 2.1 Dense 12B–36B Open-Weight Contenders (All HTTP 200 & Ungated Verified)
 
@@ -151,7 +153,7 @@ Every score below was extracted directly from official Hugging Face model cards 
 * **`Qwen/Qwen3-Coder-30B-A3B-Instruct` & `Qwen3-30B-A3B-Thinking-2507` (Zero-Exotic-Kernel MoE Fallback)**: Pure `Qwen3MoeForCausalLM` (`30.53B` / `3.3B` active, `56.87 GiB` BF16, zero VLM, zero GDN/Mamba custom kernels). If any Colab CUDA/Triton environment hits `flash-linear-attention` issues with Qwen3.5/3.6/3.8, these two are 100% plug-and-play fallbacks (`Coder-30B-A3B` for ultra-fast non-thinking multi-turn tool use; `Thinking-2507` for CoT).
 
 ### 4.2 Google Gemma 4 (`12B-it`, `26B-A4B-it`, `31B-it`) — Apache-2.0, Ungated, Zero-PLE
-* **Major Architectural Win Over `E2B`/`E4B`**: All three large Gemma 4 checkpoints have **`hidden_size_per_layer_input=0` (ZERO Per-Layer Embeddings)**, eliminating the PLE optimizer-OOM trap documented in [`docs/model_survey.md`](file:///home/antigravity/obf-re-rl/docs/model_survey.md). Their 5:1 sliding-window (`W=1024`) to global attention ratio with `num_global_key_value_heads ∈ {1, 2, 4}` (`global_head_dim=512`) keeps 16K $G=4$ KV caches lean (`2.25 / 2.03 / 8.12 GiB`).
+* **Major Architectural Win Over `E2B`/`E4B`**: All three large Gemma 4 checkpoints have **`hidden_size_per_layer_input=0` (ZERO Per-Layer Embeddings)**, eliminating the PLE optimizer-OOM trap documented in [`docs/model_survey.md`](../model_survey.md). Their 5:1 sliding-window (`W=1024`) to global attention ratio with `num_global_key_value_heads ∈ {1, 2, 4}` (`global_head_dim=512`) keeps 16K $G=4$ KV caches lean (`2.25 / 2.03 / 8.12 GiB`).
 * **Strengths & Tradeoffs**: Exceptional **algorithmic & symbolic math/coding precision** (`31B-it`: **80.0% LCB v6, 2150 Codeforces ELO**; `26B-A4B-it`: **77.1% LCB v6, 1718 CF ELO, 40.3% SciCode**; `12B-it`: **72.0% LCB v6, 1659 CF ELO**), making Gemma 4 arguably the **best pure static deobfuscation family per GB of VRAM**. For multi-turn agentic RE, Gemma 4 lags Qwen3.6/3.8 out-of-the-box (`37–43%` TB 2.1 vs. `51–73%`) and is sensitive to tool-format prompts (`<|call:name{...}<call|>`), so it benefits heavily from GRPO post-training on our exact tool schema.
 * **Unsloth/TRL Support**: Official Unsloth BF16/4-bit LoRA & GRPO notebooks exist for `gemma-4-12B-it`, `gemma-4-26B-A4B-it`, and `gemma-4-31B-it`. `gemma-4-26B-A4B-it` is uniquely lightweight (`48.07 GiB` BF16 -> fits **A100-80GB BF16 LoRA GRPO** cleanly, whereas `Qwen3.6-35B-A3B` at `66.97 GiB` BF16 needs G4-96GB or QLoRA!).
 
@@ -182,7 +184,7 @@ Every score below was extracted directly from official Hugging Face model cards 
      * **2× Concurrent `L4` (~3.5–9.0 CU/hr total)**: Parallel probing/self-play for `google/gemma-4-12B-it` (QLoRA), `NousResearch/NousCoder-14B` (QLoRA), `Qwen/Qwen3-14B` (QLoRA), and `openai/gpt-oss-20b` (native MXFP4 + Unsloth FlexAttn QLoRA) — one L4 serving Red, one serving Blue (or rollout + trainer).
    * **Topology B — High-Throughput Async Self-Play (`1× G4 96GB` Rollout + `1× A100-80GB` or `G4 96GB` Trainer, ~18–22 CU/hr)**:
      * Dedicated vLLM server on GPU-1 (BF16 or FP8 with `--enable-prefix-caching` + MTP speculative decoding for 1.5–2× faster `G=8` multi-turn tool rollouts; keep KV cache BF16 on `G4` `sm_120`) feeding local Docker verifier (`0 CU`), while GPU-2 runs asynchronous TRL/Unsloth LoRA updates and hot-swaps updated LoRA adapters back to vLLM via `--enable-lora`.
-   * **Avoid H100 (`~18 CU/hr`) unless FP8 throughput is strictly bottlenecked**: `G4` (96GB Blackwell) offers **more VRAM (96 vs 80 GB)**, **native FP8 + NVFP4**, and **~40–45% lower CU/hr** than Colab H100! *(Note: Adding `"G4"` to `GPUTier` in [`protocol.py`](file:///home/antigravity/obf-re-rl/src/obf_re_rl/protocol.py#L30-L39) is a 1-line schema extension.)*
+   * **Avoid H100 (`~18 CU/hr`) unless FP8 throughput is strictly bottlenecked**: `G4` (96GB Blackwell) offers **more VRAM (96 vs 80 GB)**, **native FP8 + NVFP4**, and **~40–45% lower CU/hr** than Colab H100! *(Note: `"G4"` is now implemented in `GPUTier` inside [`protocol.py`](../../src/obf_re_rl/protocol.py#L30-L40).)*
 
 ---
 
@@ -215,7 +217,7 @@ Because static single-shot deobfuscation and multi-turn tool-augmented agentic R
 
 ## 6. Drop-In `protocol.py`-Compliant YAML Config Snippets (Larger & MoE Tier)
 
-Aligned strictly with `HardwareProfile` and `ModelSpec` (`extra="forbid"`) in [`src/obf_re_rl/protocol.py`](file:///home/antigravity/obf-re-rl/src/obf_re_rl/protocol.py#L267-L318):
+Aligned strictly with `HardwareProfile` and `ModelSpec` (`extra="forbid"`) in [`src/obf_re_rl/protocol.py`](../../src/obf_re_rl/protocol.py):
 
 ```yaml
 hardware_profiles:

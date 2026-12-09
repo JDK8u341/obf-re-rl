@@ -4,6 +4,8 @@ Owner: `re-domain-scout`. Scope: which open model (≤ ~32B dense / ~35B MoE) sh
 
 **Verification method.** Every repo ID below was hit live on 2026-12-07 with `curl https://huggingface.co/api/models/<id>` (HTTP code, `gated`, license tag, `safetensors.parameters`, `config.architectures`) and enumerated with `…/api/models?author=<org>`. READMEs/configs were fetched raw where a claim depends on them. Paper numbers were taken from the arXiv HTML. Nothing here was run on Colab (0 CU).
 
+> **Empirical Outcome Sync (Dec 8, 2026)**: Live Wave 1+2 Colab Pro+ probing ([`docs/probe_results.md`](../probe_results.md)) empirically validated this audit's #1 recommendation: single-shot decompilers collapsed (`AutoDecompiler-6.7B-e2e`: `7.14%` compile / `SIGSEGV`; `AutoDecompiler-30B-e2e`: 4× vLLM CUDA OOM), while **`Qwen/Qwen3-Coder-30B-A3B-Instruct`** and **`Qwen/Qwen3.6-35B-A3B`** won and now anchor our Dual-Monster campaign in [`docs/roadmap.md`](../roadmap.md).
+
 ---
 
 ## 0. Executive summary

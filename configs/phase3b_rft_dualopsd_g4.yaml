@@ -1,0 +1,295 @@
+# Phase 3B — Cliff-Breaking RFT, Train-Only HDPO/DualOPSD, Blue Foundation & Arch Ablation (<= 240.0 CU Cap).
+# Note: Observed Dec 8, 2026 CU/hr rates (G4: 12.35, L4: 2.73) are account- and date-specific
+# point-in-time observations, NOT Google Colab SLA guarantees.
+#
+# Dual-Monster specialized zero-plugin vllm v0.34.0 architectures:
+#   - OBF-RED-MONSTER:  Qwen/Qwen3.6-35B-A3B + ARCH-1+ (width 1536 + MTP) + ARCH-3 + ARCH-5
+#   - OBF-BLUE-MONSTER: Qwen/Qwen3-Coder-30B-A3B-Instruct + ARCH-2 (injected 1024 shared expert)
+#                       + ARCH-3 + ARCH-5 (+ ablation-gated ARCH-4 dense top blocks, disabled by default)
+
+profile_name: phase3b_rft_dualopsd_g4
+workflow: agentic_self_play
+backend: colab
+
+hardware:
+  name: colab_g4_96gb_phase3b
+  gpu_tier: G4
+  backend_kind: colab
+  vram_gb: 96.0
+  supports_bf16: true
+  supports_fp8: true
+  preferred_dtype: bfloat16
+  default_quantization: none
+  high_mem: true
+  fallback_gpu_tier: A100_80GB
+  estimated_cu_per_hour: 12.35
+  max_cu_budget: 240.0
+  max_batch_size: 32
+  max_context_tokens: 131072
+  instances_per_gpu: 1
+  recommended_param_range_b: [24.0, 36.0]
+  metadata:
+    architecture: Blackwell_sm120
+    phase: M5_phase_3b
+    notes: "Observed Dec 8, 2026: 12.35 CU/hr on G4 96GB (point-in-time non-SLA observation, NOT a Google Colab SLA guarantee). Strict <= 240.0 CU Phase 3B budget."
+
+blue_model:
+  model_id: Qwen/Qwen3-Coder-30B-A3B-Instruct
+  display_name: OBF-BLUE-MONSTER-Phase3B
+  family: qwen3_coder_moe
+  params_b: 30.53
+  active_params_b: 3.3
+  architecture: moe
+  dtype: bfloat16
+  quantization: none
+  max_model_len: 131072
+  supports_thinking: false
+  prompt_strategy: qwen3_coder
+  trust_remote_code: false
+  extra_engine_args:
+    enable_prefix_caching: true
+    kv_cache_dtype: auto
+    max_num_seqs: 64
+  arch_mods:
+    - name: native_qwen3_moe_shared_expert_injection
+      enabled: true
+      params:
+        shared_expert_intermediate_size: 1024
+        freeze_routers: true
+        freeze_ple: true
+    - name: semantic_domain_vocab_extension
+      enabled: true
+      params:
+        init_strategy: subword_mean
+        mask_new_tokens_step0: true
+        train_embeddings: true
+        train_new_tokens_only: true
+    - name: aux_verifier_value_head
+      enabled: true
+      params:
+        hidden_dim: 512
+        num_outputs: 3
+        zero_init: true
+    - name: dense_top_block_expansion
+      enabled: false
+      params:
+        num_new_layers: 2
+        train_new_layers: true
+
+red_model:
+  model_id: Qwen/Qwen3.6-35B-A3B
+  display_name: OBF-RED-MONSTER-Phase3B
+  family: qwen3_6_moe
+  params_b: 35.95
+  active_params_b: 3.0
+  architecture: moe
+  dtype: bfloat16
+  quantization: none
+  max_model_len: 65536
+  supports_thinking: true
+  thinking_mode: medium
+  prompt_strategy: qwen3_coder
+  trust_remote_code: false
+  extra_engine_args:
+    language_model_only: true
+    enable_prefix_caching: true
+    kv_cache_dtype: auto
+    max_num_seqs: 32
+  arch_mods:
+    - name: native_shared_expert_width_expansion
+      enabled: true
+      params:
+        target_intermediate_size: 1536
+        expand_mtp: true
+        train_new_slice_only: true
+        freeze_routers: true
+        freeze_ple: true
+    - name: semantic_domain_vocab_extension
+      enabled: true
+      params:
+        init_strategy: subword_mean
+        mask_new_tokens_step0: true
+        train_embeddings: true
+        train_new_tokens_only: true
+    - name: aux_verifier_value_head
+      enabled: true
+      params:
+        hidden_dim: 512
+        num_outputs: 3
+        zero_init: true
+
+verifier:
+  base_url: http://127.0.0.1:8787
+  timeout_sec: 120.0
+  enable_sanitizers: true
+  verify_timeout_sec: 5.0
+  toolchain: x86_64_clang18_obfpass
+  sandbox_backend: seccomp_rlimit
+
+colab:
+  colab_bin: colab
+  worker_id: g4_phase3b
+  fallback_gpu_tier: A100_80GB
+  execution_mode: managed
+  keep_session_alive: true
+  engine: vllm
+  trainer_engine: peft
+  min_balance_cu: 100.0
+  timeout_sec: 1800.0
+  gpu_memory_utilization: 0.90
+  instances_per_gpu: 1
+  vllm_base_port: 8000
+  use_persistent_vllm_server: true
+  max_num_seqs: 32
+  enable_prefix_caching: true
+  session_prefix: obf-re-rl-p3b
+  remote_work_dir: /content/obf_re_rl
+  reuse_session_for_training: true
+  vram_release_threshold_mib: 500
+  use_vllm_sleep_mode: false
+  max_503_retries: 2
+
+openai_compat:
+  base_url: http://127.0.0.1:8000/v1
+  api_key_env: OPENAI_API_KEY
+  timeout_sec: 300.0
+  max_retries: 3
+  retry_backoff_sec: 1.0
+  max_concurrency: 28
+
+generation:
+  temperature: 0.7
+  top_p: 0.95
+  max_tokens: 16384
+  seed: 2026
+
+perturbation:
+  enabled: true
+  seed: 2026
+  profile: medium
+  max_edits: 6
+
+curriculum:
+  enabled: true
+  initial_stage: S0
+  stages:
+    - stage: S0
+      perturbation_enabled: false
+      perturbation_profile: none
+      perturbation_max_edits: 0
+      pass_pipeline_preset: null
+      promote_pass_at_1: 0.35
+    - stage: S1
+      perturbation_enabled: true
+      perturbation_profile: light
+      perturbation_max_edits: 2
+      pass_pipeline_preset: s1_light_2pass
+      promote_pass_at_1: 0.35
+    - stage: S2
+      perturbation_enabled: true
+      perturbation_profile: heavy
+      perturbation_max_edits: 8
+      pass_pipeline_preset: s2_4pass_combo
+      promote_pass_at_1: 1.0
+
+grpo:
+  enabled: true
+  trainer_backend: colab_grpo
+  algorithm: sapo
+  freeze_routers: true
+  aux_loss_coef: 0.0
+  filter_zero_variance_groups: true
+  length_norm_mode: dr_grpo
+  chunk_size_tokens: 512
+  mask_tool_tokens: true
+  group_size: 4
+  kl_coef: 0.03
+  learning_rate: 4.0e-5
+  lora_rank: 16
+  lora_alpha: 32
+  checkpoint_dir: artifacts/checkpoints_phase3b
+  hall_of_fame_dir: artifacts/hall_of_fame_phase3b
+  hall_of_fame_every_steps: 4
+  plugin_params:
+    sapo_tau_pos: 1.0
+    sapo_tau_neg: 1.05
+    enable_dualopsd: true
+    dualopsd_kl_clip: 1.0e-7
+    fair_cast_bf16: true
+    use_aux_value_head: true
+    positive_nll_coef: 0.05
+    segment_weighting: token_proportional
+
+agentic:
+  max_steps: 32
+  probe_budget: 64
+  tool_timeout_sec: 15.0
+  session_ttl_sec: 1800.0
+  submit_grace_sec: 30.0
+  grace_period_finalize_sec: 45.0
+  urgent_warning_sec: 60.0
+  urgent_warning_pct: 0.25
+  time_budget_policy:
+    easy_sec: 240.0
+    medium_sec: 420.0
+    hard_sec: 600.0
+    extreme_sec: 900.0
+    submit_grace_sec: 30.0
+  enable_context_compaction: true
+  compact_trigger_ratio: 0.75
+  compact_stage_b_ratio: 0.65
+  compact_keep_recent_turns: 2
+  max_concurrent_episodes: 28
+  context_safety_margin_tokens: 1024
+  min_turn_max_tokens: 512
+  blue_mode: pass_pipeline
+  prune_prior_thoughts: false
+  max_tool_output_chars: 16384
+  output_dir: artifacts/agentic_phase3b
+  default_pass_pipeline:
+    toolchain: x86_64_clang18_obfpass
+    pipeline_stage: optimizer_last
+    seed: 2026
+    max_text_ratio: 8.0
+    passes:
+      - name: mba_sub
+        enabled: true
+        params: {prob: 0.35, depth: 1, opaque_zero: 1}
+      - name: const_enc
+        enabled: true
+        params: {prob: 0.4, steps: 1, mode: affine, arg_mix: 0}
+      - name: bcf
+        enabled: true
+        params: {prob: 0.2, junk: 3}
+      - name: cff
+        enabled: true
+        params: {prob: 1.0, min_blocks: 2, split_straight: 1}
+
+probe:
+  roles: [blue, red]
+  split: val
+  exclude_splits: [final_held_out]
+  num_tasks: 14
+  samples_per_task: 2
+  fuzz_count: 48
+  output_dir: artifacts/probe_phase3b
+
+self_play:
+  num_steps: 12
+  tasks_per_step: 6
+  group_size: 4
+  train_split: train
+  val_split: val
+  allowed_splits: [train, val]
+  fuzz_count: 48
+  max_size_ratio: 8.0
+  max_runtime_ratio: 10.0
+  min_obf_expansion_ratio: 1.25
+  train_red_on_orig_if_blue_fails: true
+  output_dir: artifacts/self_play_phase3b
+
+metadata:
+  campaign_phase: M5_phase_3b
+  budget_cap_cu: 240.0
+  exit_gate_red_val_s2_pass_at_1: 0.30
+  exit_gate_blue_val_sla: 0.96

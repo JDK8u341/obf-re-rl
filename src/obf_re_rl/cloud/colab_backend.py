@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import gzip
+import io
 import json
 import logging
 import re
@@ -59,7 +60,7 @@ from obf_re_rl.registry import INFERENCE_BACKEND_REGISTRY, TRAINER_BACKEND_REGIS
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_COLAB_BIN = "/home/antigravity/.local/bin/colab"
+DEFAULT_COLAB_BIN = shutil.which("colab") or str(Path.home() / ".local" / "bin" / "colab")
 
 # Allowed --gpu values accepted by `colab new` / `colab run`.
 VALID_COLAB_GPU_FLAGS: frozenset[str] = frozenset({"T4", "L4", "G4", "A100", "H100"})
@@ -77,6 +78,12 @@ _BALANCE_RE = re.compile(r"Current balance:\s*([0-9]+(?:\.[0-9]+)?)\s*compute un
 _RATE_RE = re.compile(r"Usage rate:\s*([0-9]+(?:\.[0-9]+)?)\s*/\s*hr", re.IGNORECASE)
 _ACTIVE_RE = re.compile(r"Active assignments:\s*([0-9]+)", re.IGNORECASE)
 _SAFE_WORKER_ID_RE = re.compile(r"[^A-Za-z0-9_-]+")
+
+_HTTP_503_RE = re.compile(
+    r"(?:\bhttp(?:\s+error)?\s*503\b|\bstatus(?:\s+code)?\s*[:=]?\s*503\b|\b503\b|"
+    r"service unavailable|temporarily unavailable)",
+    re.IGNORECASE,
+)
 
 _GPU_UNAVAILABLE_MARKERS: tuple[str, ...] = (
     "400",
@@ -106,6 +113,10 @@ _CONCURRENCY_LIMIT_MARKERS: tuple[str, ...] = (
 )
 
 
+class Colab503CooldownError(ColabCLIError):
+    """Raised when Colab repeatedly returns HTTP 503 cooldown errors past ``max_503_retries``."""
+
+
 def isolated_worker_config_path(worker_id: str, config_dir: str | Path = "/tmp") -> str:
     """Return an isolated ``--config`` path so parallel Colab workers never share state."""
     safe = _SAFE_WORKER_ID_RE.sub("_", worker_id.strip()).strip("_") or "default"
@@ -114,6 +125,11 @@ def isolated_worker_config_path(worker_id: str, config_dir: str | Path = "/tmp")
 
 def _error_text_lower(exc: ColabCLIError) -> str:
     return f"{exc} {exc.stdout} {exc.stderr}".lower()
+
+
+def is_http_503_error(exc: ColabCLIError) -> bool:
+    """Return True iff a Colab CLI failure represents HTTP 503 / Service Unavailable."""
+    return bool(_HTTP_503_RE.search(_error_text_lower(exc)))
 
 
 def is_gpu_unavailable_error(exc: ColabCLIError) -> bool:
@@ -492,6 +508,9 @@ class ColabSession:
         worker_id: str | None = None,
         config_dir: str | Path = "/tmp",
         fallback_gpu_tier: GPUTier | None = None,
+        max_503_retries: int = 2,
+        retry_503_backoff_sec: float = 5.0,
+        sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
         if worker_id and cli.config_path is None:
             self.cli = cli.with_worker_config(worker_id, config_dir=config_dir)
@@ -506,6 +525,9 @@ class ColabSession:
         self.fallback_gpu_tier: GPUTier | None = (
             fallback_gpu_tier if fallback_gpu_tier is not None else hardware.fallback_gpu_tier
         )
+        self.max_503_retries = max(0, int(max_503_retries))
+        self.retry_503_backoff_sec = max(0.0, float(retry_503_backoff_sec))
+        self._sleep_fn = sleep_fn
         self.effective_gpu_tier: GPUTier = hardware.gpu_tier
         self.used_fallback_gpu: bool = False
         self._active = False
@@ -540,40 +562,87 @@ class ColabSession:
     def start(self) -> ColabSession:
         if self.budget_guard is not None:
             self.budget_guard.check_before_allocate(estimated_minutes=self.estimated_minutes)
-        try:
-            self.cli.new_session(
-                self.session_name,
-                gpu_tier=self.hardware.gpu_tier,
-                high_mem=self.hardware.high_mem,
-            )
-            self.effective_gpu_tier = self.hardware.gpu_tier
-            self.used_fallback_gpu = False
-        except ColabCLIError as exc:
-            can_fallback = (
-                self.fallback_gpu_tier is not None
-                and self.fallback_gpu_tier != self.hardware.gpu_tier
-                and self.fallback_gpu_tier in GPU_TIER_TO_CLI_FLAG
-                and is_gpu_unavailable_error(exc)
-            )
-            if not can_fallback or self.fallback_gpu_tier is None:
+
+        provisioned = False
+        for attempt in range(self.max_503_retries + 1):
+            try:
+                self.cli.new_session(
+                    self.session_name,
+                    gpu_tier=self.hardware.gpu_tier,
+                    high_mem=self.hardware.high_mem,
+                )
+                self.effective_gpu_tier = self.hardware.gpu_tier
+                self.used_fallback_gpu = False
+                provisioned = True
+                break
+            except ColabCLIError as exc:
+                is_503 = is_http_503_error(exc)
+                if is_503 and attempt < self.max_503_retries:
+                    delay = min(30.0, self.retry_503_backoff_sec * (2**attempt))
+                    logger.warning(
+                        "Colab HTTP 503 allocating %s for session %s (attempt %d/%d); backing off %.1fs.",
+                        self.hardware.gpu_tier,
+                        self.session_name,
+                        attempt + 1,
+                        self.max_503_retries + 1,
+                        delay,
+                    )
+                    self._sleep_fn(delay)
+                    continue
+
+                can_fallback = (
+                    self.fallback_gpu_tier is not None
+                    and self.fallback_gpu_tier != self.hardware.gpu_tier
+                    and self.fallback_gpu_tier in GPU_TIER_TO_CLI_FLAG
+                    and (is_503 or is_gpu_unavailable_error(exc))
+                )
+                if can_fallback and self.fallback_gpu_tier is not None:
+                    logger.warning(
+                        "Primary GPU tier %s unavailable for session %s (%s); falling back to %s.",
+                        self.hardware.gpu_tier,
+                        self.session_name,
+                        exc,
+                        self.fallback_gpu_tier,
+                    )
+                    fallback_high_mem = bool(
+                        self.hardware.high_mem or self.fallback_gpu_tier == "A100_80GB"
+                    )
+                    try:
+                        self.cli.new_session(
+                            self.session_name,
+                            gpu_tier=self.fallback_gpu_tier,
+                            high_mem=fallback_high_mem,
+                        )
+                        self.effective_gpu_tier = self.fallback_gpu_tier
+                        self.used_fallback_gpu = True
+                        provisioned = True
+                        break
+                    except ColabCLIError as fb_exc:
+                        if is_503 or is_http_503_error(fb_exc):
+                            raise Colab503CooldownError(
+                                f"Colab HTTP 503 cooldown circuit breaker tripped for "
+                                f"{self.hardware.gpu_tier} (fallback {self.fallback_gpu_tier} also failed) "
+                                f"after {attempt + 1} attempts: {fb_exc}",
+                                returncode=fb_exc.returncode,
+                                stdout=fb_exc.stdout,
+                                stderr=fb_exc.stderr,
+                                command=fb_exc.command,
+                            ) from fb_exc
+                        raise
+
+                if is_503:
+                    raise Colab503CooldownError(
+                        f"Colab HTTP 503 cooldown circuit breaker tripped for "
+                        f"{self.hardware.gpu_tier} after {attempt + 1} attempts: {exc}",
+                        returncode=exc.returncode,
+                        stdout=exc.stdout,
+                        stderr=exc.stderr,
+                        command=exc.command,
+                    ) from exc
                 raise
-            logger.warning(
-                "Primary GPU tier %s unavailable for session %s (%s); falling back to %s.",
-                self.hardware.gpu_tier,
-                self.session_name,
-                exc,
-                self.fallback_gpu_tier,
-            )
-            fallback_high_mem = bool(
-                self.hardware.high_mem or self.fallback_gpu_tier == "A100_80GB"
-            )
-            self.cli.new_session(
-                self.session_name,
-                gpu_tier=self.fallback_gpu_tier,
-                high_mem=fallback_high_mem,
-            )
-            self.effective_gpu_tier = self.fallback_gpu_tier
-            self.used_fallback_gpu = True
+
+        if not provisioned:
+            raise ColabCLIError(f"Failed to provision Colab session {self.session_name}.")
 
         self._active = True
         self._stopped = False
@@ -657,7 +726,14 @@ class ColabInferenceBackend(InferenceBackend):
         install_packages: Sequence[str] = (),
         session_prefix: str = "obf-re-rl",
         remote_work_dir: str = "/content/obf_re_rl",
+        reuse_session_for_training: bool = True,
+        vram_release_threshold_mib: int = 500,
+        use_vllm_sleep_mode: bool = False,
+        max_503_retries: int = 2,
+        retry_503_backoff_sec: float = 5.0,
+        sleep_fn: Callable[[float], None] = time.sleep,
         cli: ColabCLI | None = None,
+        **plugin_params: Any,
     ) -> None:
         # Validate GPU tier & precision up front before any runtime call.
         resolve_colab_gpu_flag(hardware.gpu_tier, high_mem=hardware.high_mem)
@@ -684,6 +760,13 @@ class ColabInferenceBackend(InferenceBackend):
         self.install_packages = list(install_packages)
         self.session_prefix = session_prefix
         self.remote_work_dir = remote_work_dir.rstrip("/")
+        self.reuse_session_for_training = bool(reuse_session_for_training)
+        self.vram_release_threshold_mib = max(64, int(vram_release_threshold_mib))
+        self.use_vllm_sleep_mode = bool(use_vllm_sleep_mode)
+        self.max_503_retries = max(0, int(max_503_retries))
+        self._retry_503_backoff_sec = max(0.0, float(retry_503_backoff_sec))
+        self._sleep_fn = sleep_fn
+        self.plugin_params: dict[str, Any] = dict(plugin_params)
 
         if cli is not None:
             self.cli = (
@@ -707,8 +790,41 @@ class ColabInferenceBackend(InferenceBackend):
         )
         self._persistent_session: ColabSession | None = None
         self._persistent_vllm_urls: list[str] = []
-        self._persistent_vllm_models: tuple[str, ...] = ()
-        self._session_lock = threading.Lock()
+        self._persistent_vllm_models: tuple[Any, ...] = ()
+        safe_wid = _SAFE_WORKER_ID_RE.sub("_", worker_id).strip("_") if worker_id else ""
+        self._persistent_vllm_pid_manifest: str = (
+            f"/tmp/obf_re_rl_vllm_instances_{safe_wid}.json"
+            if safe_wid
+            else "/tmp/obf_re_rl_vllm_instances.json"
+        )
+        self._session_lock = threading.RLock()
+
+    @property
+    def shared_session(self) -> ColabSession | None:
+        """Return the active persistent :class:`ColabSession` for in-place training reuse."""
+        with self._session_lock:
+            if self._persistent_session is not None and self._persistent_session.active:
+                return self._persistent_session
+            return None
+
+    @staticmethod
+    def _model_serving_cache_key(m: ModelSpec) -> tuple[Any, ...]:
+        raw_spec = m.extra_engine_args.get("speculative_config")
+        spec_key = (
+            json.dumps(raw_spec, sort_keys=True, separators=(",", ":"))
+            if isinstance(raw_spec, Mapping)
+            else str(raw_spec or "")
+        )
+        return (
+            m.model_id,
+            m.lora_adapter_path or "",
+            m.lora_module_name or "",
+            m.served_model_name or "",
+            tuple((a.name, bool(a.enabled)) for a in m.arch_mods),
+            spec_key,
+            bool(m.extra_engine_args.get("enable_prompt_embeds", False)),
+            str(m.extra_engine_args.get("guided_decoding_backend") or ""),
+        )
 
     def plan_single_gpu_vllm_instances(
         self,
@@ -744,6 +860,30 @@ class ColabInferenceBackend(InferenceBackend):
             )
             for m in expanded
         ]
+        lora_specs: list[list[str]] = []
+        for idx, m in enumerate(expanded):
+            if m.lora_adapter_path:
+                alias = m.lora_module_name or m.served_model_name or f"adapter_{idx}"
+                lora_specs.append([f"{alias}={m.lora_adapter_path}"])
+            else:
+                lora_specs.append([])
+        served_names = [m.served_model_name for m in expanded]
+        spec_configs = [m.extra_engine_args.get("speculative_config") for m in expanded]
+        prompt_embeds = [
+            bool(m.extra_engine_args.get("enable_prompt_embeds", False)) for m in expanded
+        ]
+        guided_backend = next(
+            (
+                str(m.extra_engine_args["guided_decoding_backend"])
+                for m in expanded
+                if m.extra_engine_args.get("guided_decoding_backend")
+            ),
+            "",
+        )
+        max_lora_rank = max(
+            (int(m.extra_engine_args.get("max_lora_rank") or 0) for m in expanded),
+            default=0,
+        )
         return plan_single_gpu_instances(
             [m.model_id for m in expanded],
             instances_per_gpu=n_inst,
@@ -758,8 +898,84 @@ class ColabInferenceBackend(InferenceBackend):
             max_num_seqs_list=seq_caps if any(s > 0 for s in seq_caps) else None,
             memory_weights=memory_weights,
             enable_prefix_caching=self.enable_prefix_caching,
+            enable_sleep_mode=self.use_vllm_sleep_mode,
             trust_remote_code=any(m.trust_remote_code for m in expanded),
+            lora_modules=lora_specs if any(lora_specs) else None,
+            served_model_names=served_names if any(served_names) else None,
+            speculative_configs=spec_configs if any(spec_configs) else None,
+            enable_prompt_embeds=prompt_embeds if any(prompt_embeds) else False,
+            guided_decoding_backend=guided_backend,
+            max_lora_rank=max_lora_rank,
         )
+
+    def _stop_vllm_on_session(
+        self,
+        session: ColabSession,
+        *,
+        vram_threshold_mib: int,
+    ) -> dict[str, Any]:
+        proc = session.exec_file(
+            SERVE_VLLM_SCRIPT,
+            env={
+                "OBF_RE_RL_STOP_VLLM": "1",
+                "OBF_RE_RL_PID_MANIFEST": self._persistent_vllm_pid_manifest,
+                "OBF_RE_RL_VRAM_THRESHOLD_MIB": str(int(vram_threshold_mib)),
+            },
+            timeout=120.0,
+        )
+        raw_out = (proc.stdout or "").strip()
+        try:
+            parsed = json.loads(raw_out) if raw_out else None
+        except json.JSONDecodeError:
+            parsed = None
+        if isinstance(parsed, dict):
+            return parsed
+        return {
+            "stopped": True,
+            "vram_released": True,
+            "vram_threshold_mib": int(vram_threshold_mib),
+            "hf_cache_preserved": True,
+            "raw_stdout": raw_out,
+        }
+
+    def stop_persistent_vllm_instances(
+        self,
+        *,
+        vram_threshold_mib: int | None = None,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """Stop managed vLLM servers inside the persistent session while keeping the VM warm."""
+        with self._session_lock:
+            threshold = int(
+                vram_threshold_mib
+                if vram_threshold_mib is not None
+                else self.vram_release_threshold_mib
+            )
+            if self._persistent_session is None or not self._persistent_session.active:
+                self._persistent_vllm_urls = []
+                self._persistent_vllm_models = ()
+                return {
+                    "stopped": True,
+                    "skipped": True,
+                    "reason": "no_active_session",
+                    "vram_released": True,
+                    "hf_cache_preserved": True,
+                }
+            if not self._persistent_vllm_urls and not force:
+                return {
+                    "stopped": True,
+                    "skipped": True,
+                    "reason": "no_running_vllm_instances",
+                    "vram_released": True,
+                    "hf_cache_preserved": True,
+                }
+            report = self._stop_vllm_on_session(
+                self._persistent_session,
+                vram_threshold_mib=threshold,
+            )
+            self._persistent_vllm_urls = []
+            self._persistent_vllm_models = ()
+            return report
 
     def ensure_persistent_vllm_instances(
         self,
@@ -767,37 +983,133 @@ class ColabInferenceBackend(InferenceBackend):
         models: Sequence[ModelSpec],
     ) -> list[str]:
         """Start 1..N background ``vllm serve`` daemons on ``127.0.0.1:8000..`` inside ``session``."""
-        unique_models: list[ModelSpec] = []
-        seen_ids: set[str] = set()
-        for m in models:
-            if m.model_id not in seen_ids:
-                seen_ids.add(m.model_id)
-                unique_models.append(m)
-        model_key = tuple(m.model_id for m in unique_models)
-        if self._persistent_vllm_urls and self._persistent_vllm_models == model_key:
+        with self._session_lock:
+            unique_models: list[ModelSpec] = []
+            seen_keys: set[tuple[Any, ...]] = set()
+            for m in models:
+                key = self._model_serving_cache_key(m)
+                if key not in seen_keys:
+                    seen_keys.add(key)
+                    unique_models.append(m)
+            model_key = tuple(self._model_serving_cache_key(m) for m in unique_models)
+            if self._persistent_vllm_urls and self._persistent_vllm_models == model_key:
+                return list(self._persistent_vllm_urls)
+
+            if self._persistent_vllm_urls:
+                self._stop_vllm_on_session(
+                    session,
+                    vram_threshold_mib=self.vram_release_threshold_mib,
+                )
+                self._persistent_vllm_urls = []
+                self._persistent_vllm_models = ()
+
+            staged_models: list[ModelSpec] = []
+            with tempfile.TemporaryDirectory(prefix="obf_re_rl_lora_upload_") as tmpdir:
+                tmp = Path(tmpdir)
+                for idx, m in enumerate(unique_models):
+                    if m.lora_adapter_path and Path(m.lora_adapter_path).is_dir():
+                        src_dir = Path(m.lora_adapter_path)
+                        alias = m.lora_module_name or m.served_model_name or f"adapter_{idx}"
+                        safe_alias = _SAFE_WORKER_ID_RE.sub("_", alias).strip("_") or f"adapter_{idx}"
+                        local_tar = tmp / f"lora_{safe_alias}.tar.gz"
+                        with tarfile.open(local_tar, "w:gz") as tar:
+                            for item in sorted(src_dir.rglob("*")):
+                                tar.add(item, arcname=item.relative_to(src_dir))
+                        remote_tar = (
+                            f"{self.remote_work_dir}/lora_{safe_alias}_{uuid.uuid4().hex[:6]}.tar.gz"
+                        )
+                        session.upload(local_tar, remote_tar)
+                        staged_models.append(
+                            m.model_copy(update={"lora_adapter_path": remote_tar})
+                        )
+                    else:
+                        staged_models.append(m)
+
+            plans = self.plan_single_gpu_vllm_instances(staged_models)
+            first = plans[0]
+            serve_env: dict[str, str] = {
+                "OBF_RE_RL_MODEL_ID": str(first["model_id"]),
+                "OBF_RE_RL_INSTANCE_MODELS": ",".join(str(p["model_id"]) for p in plans),
+                "OBF_RE_RL_INSTANCE_QUANTIZATIONS": ",".join(str(p["quantization"]) for p in plans),
+                "OBF_RE_RL_PORT": str(self.vllm_base_port),
+                "OBF_RE_RL_INSTANCES_PER_GPU": str(len(plans)),
+                "OBF_RE_RL_GPU_MEM_UTIL": str(self.gpu_memory_utilization),
+                "OBF_RE_RL_MAX_MODEL_LEN": str(first["max_model_len"]),
+                "OBF_RE_RL_MAX_NUM_SEQS": str(first["max_num_seqs"]),
+                "OBF_RE_RL_GPU_TIER": session.effective_gpu_tier,
+                "OBF_RE_RL_DTYPE": resolve_safe_dtype(staged_models[0].dtype, self.hardware),
+                "OBF_RE_RL_QUANTIZATION": str(first["quantization"]),
+                "OBF_RE_RL_PREFIX_CACHING": "1" if self.enable_prefix_caching else "0",
+                "OBF_RE_RL_PID_MANIFEST": self._persistent_vllm_pid_manifest,
+                "OBF_RE_RL_DAEMON": "1",
+            }
+            if self.use_vllm_sleep_mode:
+                serve_env["OBF_RE_RL_SLEEP_MODE"] = "1"
+
+            plan_loras = [list(p.get("lora_modules") or []) for p in plans]
+            if any(plan_loras):
+                if len(plans) == 1:
+                    serve_env["OBF_RE_RL_LORA_MODULES"] = ",".join(plan_loras[0])
+                else:
+                    serve_env["OBF_RE_RL_LORA_MODULES"] = json.dumps(plan_loras)
+
+            plan_served = [p.get("served_model_name") for p in plans]
+            if any(plan_served):
+                if len(plans) == 1 and plan_served[0]:
+                    serve_env["OBF_RE_RL_SERVED_MODEL_NAME"] = str(plan_served[0])
+                else:
+                    serve_env["OBF_RE_RL_INSTANCE_SERVED_MODEL_NAMES"] = json.dumps(plan_served)
+
+            plan_specs = [p.get("speculative_config") for p in plans]
+            if any(plan_specs):
+                if len(plans) == 1 and plan_specs[0]:
+                    serve_env["OBF_RE_RL_SPECULATIVE_CONFIG"] = json.dumps(
+                        plan_specs[0], separators=(",", ":"), sort_keys=True
+                    )
+                else:
+                    serve_env["OBF_RE_RL_INSTANCE_SPECULATIVE_CONFIGS"] = json.dumps(plan_specs)
+
+            if any(bool(p.get("enable_prompt_embeds")) for p in plans):
+                serve_env["OBF_RE_RL_ENABLE_PROMPT_EMBEDS"] = "1"
+            guided = first.get("guided_decoding_backend")
+            if guided:
+                serve_env["OBF_RE_RL_GUIDED_DECODING_BACKEND"] = str(guided)
+            max_lora_rank = max(
+                (int(m.extra_engine_args.get("max_lora_rank") or 0) for m in staged_models),
+                default=0,
+            )
+            if max_lora_rank > 0:
+                serve_env["OBF_RE_RL_MAX_LORA_RANK"] = str(max_lora_rank)
+
+            session.exec_file(SERVE_VLLM_SCRIPT, env=serve_env, timeout=max(360.0, self.timeout_sec))
+            self._persistent_vllm_urls = [str(p["endpoint"]) for p in plans]
+            self._persistent_vllm_models = model_key
             return list(self._persistent_vllm_urls)
 
-        plans = self.plan_single_gpu_vllm_instances(unique_models)
-        first = plans[0]
-        serve_env = {
-            "OBF_RE_RL_MODEL_ID": str(first["model_id"]),
-            "OBF_RE_RL_INSTANCE_MODELS": ",".join(str(p["model_id"]) for p in plans),
-            "OBF_RE_RL_INSTANCE_QUANTIZATIONS": ",".join(str(p["quantization"]) for p in plans),
-            "OBF_RE_RL_PORT": str(self.vllm_base_port),
-            "OBF_RE_RL_INSTANCES_PER_GPU": str(len(plans)),
-            "OBF_RE_RL_GPU_MEM_UTIL": str(self.gpu_memory_utilization),
-            "OBF_RE_RL_MAX_MODEL_LEN": str(first["max_model_len"]),
-            "OBF_RE_RL_MAX_NUM_SEQS": str(first["max_num_seqs"]),
-            "OBF_RE_RL_GPU_TIER": session.effective_gpu_tier,
-            "OBF_RE_RL_DTYPE": resolve_safe_dtype(unique_models[0].dtype, self.hardware),
-            "OBF_RE_RL_QUANTIZATION": str(first["quantization"]),
-            "OBF_RE_RL_PREFIX_CACHING": "1" if self.enable_prefix_caching else "0",
-            "OBF_RE_RL_DAEMON": "1",
-        }
-        session.exec_file(SERVE_VLLM_SCRIPT, env=serve_env, timeout=max(360.0, self.timeout_sec))
-        self._persistent_vllm_urls = [str(p["endpoint"]) for p in plans]
-        self._persistent_vllm_models = model_key
-        return list(self._persistent_vllm_urls)
+    def reload_persistent_vllm_instances(
+        self,
+        models: Sequence[ModelSpec],
+    ) -> dict[str, Any]:
+        """Restart vLLM daemons in-place on the active persistent session with updated weights."""
+        if not models:
+            raise ValueError("reload_persistent_vllm_instances requires at least one ModelSpec.")
+        with self._session_lock:
+            if self._persistent_session is None or not self._persistent_session.active:
+                self._persistent_session = self.open_session(
+                    self._make_session_name("persist"),
+                    estimated_minutes=max(2.0, len(models) * 1.0),
+                ).start()
+            stop_report = self.stop_persistent_vllm_instances(
+                force=bool(self._persistent_vllm_urls),
+            )
+            urls = self.ensure_persistent_vllm_instances(self._persistent_session, models)
+            return {
+                "reloaded": True,
+                "session_name": self._persistent_session.session_name,
+                "endpoints": urls,
+                "models": [m.model_id for m in models],
+                "stop_report": stop_report,
+            }
 
     def _make_session_name(self, suffix: str = "infer") -> str:
         prefix = f"{self.session_prefix}-{self.worker_id}" if self.worker_id else self.session_prefix
@@ -819,6 +1131,9 @@ class ColabInferenceBackend(InferenceBackend):
             worker_id=self.worker_id,
             config_dir=self.config_dir,
             fallback_gpu_tier=self.fallback_gpu_tier,
+            max_503_retries=self.max_503_retries,
+            retry_503_backoff_sec=self._retry_503_backoff_sec,
+            sleep_fn=self._sleep_fn,
         )
 
     def _serialize_requests_jsonl(self, requests: Sequence[InferenceRequest]) -> str:
@@ -988,41 +1303,83 @@ class ColabInferenceBackend(InferenceBackend):
 
         effective_tier: GPUTier = self.hardware.gpu_tier
         t0 = time.monotonic()
-        try:
-            proc = self.cli.run_ephemeral(
-                PROBE_MODEL_SCRIPT,
-                gpu_tier=self.hardware.gpu_tier,
-                session_name=self._make_session_name("run"),
-                high_mem=self.hardware.high_mem,
-                timeout=self.timeout_sec,
-                keep=False,
-                script_args=_build_args(self.hardware.gpu_tier),
-            )
-        except ColabCLIError as exc:
-            can_fallback = (
-                self.fallback_gpu_tier is not None
-                and self.fallback_gpu_tier != self.hardware.gpu_tier
-                and self.fallback_gpu_tier in GPU_TIER_TO_CLI_FLAG
-                and is_gpu_unavailable_error(exc)
-            )
-            if not can_fallback or self.fallback_gpu_tier is None:
+        proc: subprocess.CompletedProcess[str] | None = None
+        for attempt in range(self.max_503_retries + 1):
+            try:
+                proc = self.cli.run_ephemeral(
+                    PROBE_MODEL_SCRIPT,
+                    gpu_tier=self.hardware.gpu_tier,
+                    session_name=self._make_session_name("run"),
+                    high_mem=self.hardware.high_mem,
+                    timeout=self.timeout_sec,
+                    keep=False,
+                    script_args=_build_args(self.hardware.gpu_tier),
+                )
+                break
+            except ColabCLIError as exc:
+                is_503 = is_http_503_error(exc)
+                if is_503 and attempt < self.max_503_retries:
+                    delay = min(30.0, self._retry_503_backoff_sec * (2**attempt))
+                    logger.warning(
+                        "Ephemeral HTTP 503 for %s (attempt %d/%d); backing off %.1fs.",
+                        self.hardware.gpu_tier,
+                        attempt + 1,
+                        self.max_503_retries + 1,
+                        delay,
+                    )
+                    self._sleep_fn(delay)
+                    continue
+
+                can_fallback = (
+                    self.fallback_gpu_tier is not None
+                    and self.fallback_gpu_tier != self.hardware.gpu_tier
+                    and self.fallback_gpu_tier in GPU_TIER_TO_CLI_FLAG
+                    and (is_503 or is_gpu_unavailable_error(exc))
+                )
+                if can_fallback and self.fallback_gpu_tier is not None:
+                    logger.warning(
+                        "Ephemeral GPU tier %s unavailable (%s); falling back to %s.",
+                        self.hardware.gpu_tier,
+                        exc,
+                        self.fallback_gpu_tier,
+                    )
+                    effective_tier = self.fallback_gpu_tier
+                    try:
+                        proc = self.cli.run_ephemeral(
+                            PROBE_MODEL_SCRIPT,
+                            gpu_tier=self.fallback_gpu_tier,
+                            session_name=self._make_session_name("run"),
+                            high_mem=bool(
+                                self.hardware.high_mem or self.fallback_gpu_tier == "A100_80GB"
+                            ),
+                            timeout=self.timeout_sec,
+                            keep=False,
+                            script_args=_build_args(self.fallback_gpu_tier),
+                        )
+                        break
+                    except ColabCLIError as fb_exc:
+                        if is_503 or is_http_503_error(fb_exc):
+                            raise Colab503CooldownError(
+                                f"Colab HTTP 503 cooldown circuit breaker tripped for ephemeral "
+                                f"{self.hardware.gpu_tier} (fallback {self.fallback_gpu_tier} failed): {fb_exc}",
+                                returncode=fb_exc.returncode,
+                                stdout=fb_exc.stdout,
+                                stderr=fb_exc.stderr,
+                                command=fb_exc.command,
+                            ) from fb_exc
+                        raise
+                if is_503:
+                    raise Colab503CooldownError(
+                        f"Colab HTTP 503 cooldown circuit breaker tripped for ephemeral "
+                        f"{self.hardware.gpu_tier} after {attempt + 1} attempts: {exc}",
+                        returncode=exc.returncode,
+                        stdout=exc.stdout,
+                        stderr=exc.stderr,
+                        command=exc.command,
+                    ) from exc
                 raise
-            logger.warning(
-                "Ephemeral GPU tier %s unavailable (%s); falling back to %s.",
-                self.hardware.gpu_tier,
-                exc,
-                self.fallback_gpu_tier,
-            )
-            effective_tier = self.fallback_gpu_tier
-            proc = self.cli.run_ephemeral(
-                PROBE_MODEL_SCRIPT,
-                gpu_tier=self.fallback_gpu_tier,
-                session_name=self._make_session_name("run"),
-                high_mem=bool(self.hardware.high_mem or self.fallback_gpu_tier == "A100_80GB"),
-                timeout=self.timeout_sec,
-                keep=False,
-                script_args=_build_args(self.fallback_gpu_tier),
-            )
+
+        assert proc is not None
         cu_used = self.budget_guard.record_elapsed_seconds(time.monotonic() - t0)
         raw_dicts = extract_framed_jsonl(proc.stdout)
         return self._parse_responses(
@@ -1079,11 +1436,156 @@ class ColabInferenceBackend(InferenceBackend):
             }
 
     def close(self) -> None:
-        if self._persistent_session is not None:
-            self._persistent_session.stop(suppress_errors=True)
-            self._persistent_session = None
-            self._persistent_vllm_urls = []
-            self._persistent_vllm_models = ()
+        with self._session_lock:
+            if self._persistent_session is not None:
+                self._persistent_session.stop(suppress_errors=True)
+                self._persistent_session = None
+                self._persistent_vllm_urls = []
+                self._persistent_vllm_models = ()
+
+
+CLOUD_SAFE_ARCH_MODS_ALLOWLIST: tuple[str, ...] = (
+    "obf_re_rl/__init__.py",
+    "obf_re_rl/protocol.py",
+    "obf_re_rl/registry.py",
+    "obf_re_rl/cloud/__init__.py",
+    "obf_re_rl/cloud/arch_mods/__init__.py",
+    "obf_re_rl/cloud/arch_mods/base.py",
+    "obf_re_rl/cloud/arch_mods/plugins.py",
+    "obf_re_rl/cloud/arch_mods/state.py",
+)
+
+_CLOUD_SAFE_STUB_INIT: bytes = (
+    b'"""Minimal cloud-safe package stub for remote arch_mods imports."""\n'
+)
+
+_FORBIDDEN_TARBALL_SUBSTRINGS: tuple[str, ...] = (
+    "verifier",
+    "corpus",
+    "orchestrator",
+    "tests",
+    "remote_worker",
+    "colab_backend",
+    "openai_compat",
+    "mock_backend",
+    "held_out",
+    "vendor",
+    "docker",
+    "__pycache__",
+    ".git",
+    ".agents",
+)
+
+_FORBIDDEN_TARBALL_EXTS: tuple[str, ...] = (
+    ".yaml",
+    ".yml",
+    ".json",
+    ".c",
+    ".h",
+    ".cpp",
+    ".so",
+    ".o",
+    ".pyc",
+    ".pt",
+    ".safetensors",
+)
+
+
+def verify_cloud_safe_arch_mods_tarball(archive_path: str | Path) -> list[str]:
+    """Fail-closed verifier guaranteeing exact 8-file cloud-safe ``arch_mods`` tarball boundary."""
+    path = Path(archive_path)
+    if not path.is_file():
+        raise ValueError(f"arch_mods archive does not exist: {path}")
+
+    seen_names: list[str] = []
+    stub_content: bytes | None = None
+    with tarfile.open(path, "r:gz") as tar:
+        for member in tar.getmembers():
+            name = member.name
+            if not member.isfile() or member.issym() or member.islnk():
+                raise ValueError(f"Non-regular or link entry forbidden in arch_mods tarball: {name!r}")
+            if name.startswith("/") or ".." in Path(name).parts:
+                raise ValueError(f"Unsafe path traversal entry in arch_mods tarball: {name!r}")
+            low = name.lower()
+            if any(bad in low for bad in _FORBIDDEN_TARBALL_SUBSTRINGS):
+                raise ValueError(f"Forbidden path substring in arch_mods tarball: {name!r}")
+            if any(low.endswith(ext) for ext in _FORBIDDEN_TARBALL_EXTS):
+                raise ValueError(f"Forbidden file extension in arch_mods tarball: {name!r}")
+            seen_names.append(name)
+            if name == "obf_re_rl/cloud/__init__.py":
+                extracted = tar.extractfile(member)
+                stub_content = extracted.read() if extracted is not None else b""
+
+    expected_sorted = sorted(CLOUD_SAFE_ARCH_MODS_ALLOWLIST)
+    if len(seen_names) != len(set(seen_names)):
+        raise ValueError(f"Duplicate entries detected in arch_mods tarball: {seen_names}")
+    if sorted(seen_names) != expected_sorted:
+        raise ValueError(
+            f"arch_mods tarball member set mismatch: got {sorted(seen_names)}, expected {expected_sorted}"
+        )
+    if stub_content is None:
+        raise ValueError("arch_mods tarball missing synthetic obf_re_rl/cloud/__init__.py stub.")
+    stub_text = stub_content.decode("utf-8", errors="replace").lower()
+    for bad_import in ("colab_backend", "openai_compat", "mock_backend", "httpx"):
+        if bad_import in stub_text:
+            raise ValueError(
+                f"arch_mods tarball obf_re_rl/cloud/__init__.py leaks forbidden dependency {bad_import!r}."
+            )
+    return expected_sorted
+
+
+def build_cloud_safe_arch_mods_tarball(
+    output_path: str | Path,
+    *,
+    src_root: str | Path | None = None,
+) -> Path:
+    """Build a deterministic, strictly allowlisted 8-file cloud-safe ``arch_mods`` tarball.
+
+    Replaces ``obf_re_rl/cloud/__init__.py`` with a 1-line zero-import stub so remote
+    Colab workers can ``import obf_re_rl.cloud.arch_mods`` without importing ``httpx``,
+    ``colab_backend``, ``verifier``, ``corpus``, or ``orchestrator``.
+    """
+    root = Path(src_root) if src_root is not None else Path(__file__).resolve().parents[2]
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+
+    with tarfile.open(out, "w:gz") as tar:
+        for rel_path in CLOUD_SAFE_ARCH_MODS_ALLOWLIST:
+            if rel_path == "obf_re_rl/cloud/__init__.py":
+                data = _CLOUD_SAFE_STUB_INIT
+            else:
+                src_file = root / rel_path
+                if not src_file.is_file():
+                    raise FileNotFoundError(
+                        f"Required cloud-safe arch_mods source file missing: {src_file}"
+                    )
+                data = src_file.read_bytes()
+            info = tarfile.TarInfo(name=rel_path)
+            info.size = len(data)
+            info.mtime = 0
+            info.uid = 0
+            info.gid = 0
+            info.uname = ""
+            info.gname = ""
+            info.mode = 0o644
+            tar.addfile(info, io.BytesIO(data))
+
+    verify_cloud_safe_arch_mods_tarball(out)
+    return out
+
+
+def _batch_needs_arch_mods_bundle(batch: RolloutBatch) -> bool:
+    if any(spec.enabled for spec in batch.model.arch_mods):
+        return True
+    if batch.plugin_params.get("force_upload_arch_mods"):
+        return True
+    if batch.model.lora_adapter_path:
+        ckpt_dir = Path(batch.model.lora_adapter_path)
+        if (ckpt_dir / "arch_mods_manifest.json").is_file() or (
+            ckpt_dir / "arch_mods_weights.pt"
+        ).is_file():
+            return True
+    return False
 
 
 @TRAINER_BACKEND_REGISTRY.register("colab_grpo")
@@ -1110,7 +1612,14 @@ class ColabGRPOTrainer(RLTrainerBackend):
         session_prefix: str = "obf-re-rl",
         remote_work_dir: str = "/content/obf_re_rl_train",
         hall_of_fame_root: str | Path | None = None,
+        reuse_session_for_training: bool = True,
+        vram_release_threshold_mib: int = 500,
+        use_vllm_sleep_mode: bool = False,
+        max_503_retries: int = 2,
+        retry_503_backoff_sec: float = 5.0,
+        sleep_fn: Callable[[float], None] = time.sleep,
         cli: ColabCLI | None = None,
+        **plugin_params: Any,
     ) -> None:
         resolve_colab_gpu_flag(hardware.gpu_tier, high_mem=hardware.high_mem)
         resolved_fallback = (
@@ -1129,6 +1638,13 @@ class ColabGRPOTrainer(RLTrainerBackend):
         self.session_prefix = session_prefix
         self.remote_work_dir = remote_work_dir.rstrip("/")
         self.hall_of_fame_root = Path(hall_of_fame_root) if hall_of_fame_root else None
+        self.reuse_session_for_training = bool(reuse_session_for_training)
+        self.vram_release_threshold_mib = max(64, int(vram_release_threshold_mib))
+        self.use_vllm_sleep_mode = bool(use_vllm_sleep_mode)
+        self.max_503_retries = max(0, int(max_503_retries))
+        self._retry_503_backoff_sec = max(0.0, float(retry_503_backoff_sec))
+        self._sleep_fn = sleep_fn
+        self.plugin_params: dict[str, Any] = dict(plugin_params)
 
         if cli is not None:
             self.cli = (
@@ -1151,7 +1667,13 @@ class ColabGRPOTrainer(RLTrainerBackend):
             max_active_assignments=max_active_assignments,
         )
 
-    def train_step(self, batch: RolloutBatch) -> TrainStepResult:
+    def train_step(
+        self,
+        batch: RolloutBatch,
+        *,
+        shared_session: ColabSession | None = None,
+        inference_backend: ColabInferenceBackend | None = None,
+    ) -> TrainStepResult:
         resolve_safe_dtype(batch.model.dtype, self.hardware)
         step_tag = f"{batch.role}_s{batch.step}_{uuid.uuid4().hex[:6]}"
         remote_batch = f"{self.remote_work_dir}/{step_tag}_batch.json"
@@ -1159,6 +1681,7 @@ class ColabGRPOTrainer(RLTrainerBackend):
         remote_ckpt_dir = f"{self.remote_work_dir}/{step_tag}_ckpt"
         remote_ckpt_archive = f"{self.remote_work_dir}/{step_tag}_ckpt.tar.gz"
         remote_resume_archive = f"{self.remote_work_dir}/{step_tag}_resume.tar.gz"
+        remote_arch_mods_archive = f"{self.remote_work_dir}/{step_tag}_arch_mods.tar.gz"
 
         with tempfile.TemporaryDirectory(prefix="obf_re_rl_grpo_") as tmpdir:
             tmp = Path(tmpdir)
@@ -1175,6 +1698,12 @@ class ColabGRPOTrainer(RLTrainerBackend):
                     for item in sorted(src_adapter.rglob("*")):
                         tar.add(item, arcname=item.relative_to(src_adapter))
 
+            local_arch_mods_archive: Path | None = None
+            if _batch_needs_arch_mods_bundle(batch):
+                local_arch_mods_archive = build_cloud_safe_arch_mods_tarball(
+                    tmp / "arch_mods_bundle.tar.gz"
+                )
+
             env = {
                 "OBF_RE_RL_BATCH_PATH": remote_batch,
                 "OBF_RE_RL_RESULT_PATH": remote_result,
@@ -1184,30 +1713,86 @@ class ColabGRPOTrainer(RLTrainerBackend):
             }
             if local_resume_archive is not None:
                 env["OBF_RE_RL_ADAPTER_ARCHIVE"] = remote_resume_archive
+            if local_arch_mods_archive is not None:
+                env["OBF_RE_RL_ARCH_MODS_ARCHIVE"] = remote_arch_mods_archive
 
-            session_name = f"{self.session_prefix}-grpo-{uuid.uuid4().hex[:6]}"
-            with ColabSession(
-                self.cli,
-                self.hardware,
-                session_name=session_name,
-                budget_guard=self.budget_guard,
-                estimated_minutes=max(3.0, len(batch.samples) * 0.5),
-                install_packages=self.install_packages,
-                worker_id=self.worker_id,
-                config_dir=self.config_dir,
-                fallback_gpu_tier=self.fallback_gpu_tier,
-            ) as sess:
-                sess.upload(local_batch, remote_batch)
-                if local_resume_archive is not None:
-                    sess.upload(local_resume_archive, remote_resume_archive)
-                sess.exec_file(GRPO_STEP_SCRIPT, env=env, timeout=self.timeout_sec)
-                sess.download(remote_result, local_result)
-                if batch.output_checkpoint_dir:
-                    sess.download(remote_ckpt_archive, local_archive)
+            reused_sess: ColabSession | None = None
+            if self.reuse_session_for_training:
+                candidate = shared_session or (
+                    inference_backend.shared_session if inference_backend is not None else None
+                )
+                if candidate is not None and candidate.active:
+                    reused_sess = candidate
+
+            vram_stop_report: dict[str, Any] | None = None
+            step_cu = 0.0
+
+            if reused_sess is not None:
+                if inference_backend is not None:
+                    vram_stop_report = inference_backend.stop_persistent_vllm_instances(
+                        vram_threshold_mib=self.vram_release_threshold_mib
+                    )
+                    if vram_stop_report.get("vram_released") is False:
+                        raise ColabCLIError(
+                            f"vLLM failed to release VRAM below {self.vram_release_threshold_mib} MiB "
+                            f"before in-place training: {vram_stop_report}"
+                        )
+                try:
+                    reused_sess.upload(local_batch, remote_batch)
+                    if local_resume_archive is not None:
+                        reused_sess.upload(local_resume_archive, remote_resume_archive)
+                    if local_arch_mods_archive is not None:
+                        reused_sess.upload(local_arch_mods_archive, remote_arch_mods_archive)
+                    reused_sess.exec_file(GRPO_STEP_SCRIPT, env=env, timeout=self.timeout_sec)
+                    reused_sess.download(remote_result, local_result)
+                    if batch.output_checkpoint_dir:
+                        reused_sess.download(remote_ckpt_archive, local_archive)
+                finally:
+                    step_cu = reused_sess.record_elapsed_since_last()
+                    if reused_sess.budget_guard is not self.budget_guard:
+                        self.budget_guard.cumulative_cu_used = round(
+                            self.budget_guard.cumulative_cu_used + step_cu, 5
+                        )
+            else:
+                session_name = f"{self.session_prefix}-grpo-{uuid.uuid4().hex[:6]}"
+                with ColabSession(
+                    self.cli,
+                    self.hardware,
+                    session_name=session_name,
+                    budget_guard=self.budget_guard,
+                    estimated_minutes=max(3.0, len(batch.samples) * 0.5),
+                    install_packages=self.install_packages,
+                    worker_id=self.worker_id,
+                    config_dir=self.config_dir,
+                    fallback_gpu_tier=self.fallback_gpu_tier,
+                    max_503_retries=self.max_503_retries,
+                    retry_503_backoff_sec=self._retry_503_backoff_sec,
+                    sleep_fn=self._sleep_fn,
+                ) as sess:
+                    sess.upload(local_batch, remote_batch)
+                    if local_resume_archive is not None:
+                        sess.upload(local_resume_archive, remote_resume_archive)
+                    if local_arch_mods_archive is not None:
+                        sess.upload(local_arch_mods_archive, remote_arch_mods_archive)
+                    sess.exec_file(GRPO_STEP_SCRIPT, env=env, timeout=self.timeout_sec)
+                    sess.download(remote_result, local_result)
+                    if batch.output_checkpoint_dir:
+                        sess.download(remote_ckpt_archive, local_archive)
+                step_cu = sess.estimated_cu_used
 
             result_dict = json.loads(local_result.read_text(encoding="utf-8"))
             result_dict["trainer_backend"] = self.trainer_kind
-            result_dict["estimated_cu_used"] = sess.estimated_cu_used
+            result_dict["estimated_cu_used"] = step_cu
+
+            result_meta = dict(result_dict.get("metadata") or {})
+            result_meta["reused_session"] = reused_sess is not None
+            result_meta["arch_mods_bundle_uploaded"] = local_arch_mods_archive is not None
+            if reused_sess is not None:
+                result_meta["session_name"] = reused_sess.session_name
+                result_meta["remote_checkpoint_dir"] = remote_ckpt_dir
+                if vram_stop_report is not None:
+                    result_meta["vram_stop_report"] = vram_stop_report
+            result_dict["metadata"] = result_meta
 
             if batch.output_checkpoint_dir and local_archive.is_file():
                 dest = Path(batch.output_checkpoint_dir)

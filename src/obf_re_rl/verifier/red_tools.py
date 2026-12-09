@@ -44,7 +44,8 @@ from . import sandbox as sb
 MAX_TOOL_OUTPUT_CHARS = 16 * 1024
 MAX_PYTHON_SCRIPT_BYTES = 32 * 1024
 MAX_SCRATCH_FILE_BYTES = 256 * 1024
-MAX_VECTORS_PER_PROBE = 8
+MAX_VECTORS_PER_PROBE = 16
+DEFAULT_CHECK_VISIBLE_VECTORS = 10
 MAX_PREVIEW_LINES = 200
 DEFAULT_SESSION_TTL_SEC: float = P.DEFAULT_RED_SESSION_TTL_SEC  # 1800.0s for multi-turn agentic batches on slower L4/dense models
 PY_SANDBOX_MEM_MB = 1536  # Unicorn JIT reserves ~1 GiB virtual space; blocks >=1 GiB heap/bytearray bombs
@@ -560,6 +561,8 @@ def _parse_probe_inputs(arguments: dict[str, Any], task: P.TargetFunctionSpec) -
     if raw is None:
         raw = arguments.get("hex_inputs")
     if raw is None:
+        raw = arguments.get("inputs_hex")
+    if raw is None:
         raw = arguments.get("probe_inputs")
     if raw is None:
         raw = arguments.get("args")
@@ -594,6 +597,82 @@ def _parse_probe_inputs(arguments: dict[str, Any], task: P.TargetFunctionSpec) -
         else:
             raise ValueError(f"Unsupported probe input element: {type(item).__name__}")
     return out
+
+
+def _select_stratified_visible_cases(
+    cases: list[dh.InputCase],
+    limit: int = DEFAULT_CHECK_VISIBLE_VECTORS,
+) -> list[dh.InputCase]:
+    """Deterministically select up to ``limit`` diverse visible vectors (NEVER hidden fuzz)."""
+    if limit <= 0 or not cases:
+        return []
+    if len(cases) <= limit:
+        return list(cases)
+
+    picked: list[int] = []
+    seen: set[int] = set()
+
+    def _add(idx: int) -> None:
+        if len(picked) < limit and 0 <= idx < len(cases) and idx not in seen:
+            seen.add(idx)
+            picked.append(idx)
+
+    # 1. Up to 2 unit KAT vectors first
+    for idx in (i for i, c in enumerate(cases) if c.kind == "unit"):
+        if len(picked) >= min(2, limit):
+            break
+        _add(idx)
+
+    # 2. Boundary / extremal edge vectors
+    edge_indices = [i for i, c in enumerate(cases) if c.kind != "unit" and i not in seen]
+    pool = edge_indices if edge_indices else [i for i in range(len(cases)) if i not in seen]
+    if pool:
+        _add(min(pool, key=lambda i: (len(cases[i].data), i)))
+        _add(max(pool, key=lambda i: (len(cases[i].data), -i)))
+        for i in pool:
+            d = cases[i].data
+            if d and all(b == 0 for b in d):
+                _add(i)
+                break
+        for i in pool:
+            if any(b >= 0x80 for b in cases[i].data):
+                _add(i)
+                break
+        for i in pool:
+            d = cases[i].data
+            if i not in seen and (
+                b"\x00" in d
+                or any(b < 0x20 or b >= 0x7F for b in d)
+                or any(not chr(b).isalnum() for b in d)
+            ):
+                _add(i)
+                break
+
+    # 3. Evenly spaced fill from remaining edge cases first, then any remaining unit cases
+    rem_edges = [i for i in range(len(cases)) if i not in seen and cases[i].kind != "unit"]
+    rem_units = [i for i in range(len(cases)) if i not in seen and cases[i].kind == "unit"]
+    for bucket in (rem_edges, rem_units):
+        need = limit - len(picked)
+        if need <= 0:
+            break
+        if not bucket:
+            continue
+        if len(bucket) <= need:
+            for idx in bucket:
+                _add(idx)
+        elif need == 1:
+            _add(bucket[len(bucket) // 2])
+        else:
+            for step in range(need):
+                pos = (step * (len(bucket) - 1)) // (need - 1)
+                _add(bucket[pos])
+            for idx in bucket:
+                if len(picked) >= limit:
+                    break
+                _add(idx)
+
+    picked.sort()
+    return [cases[i] for i in picked]
 
 
 def _run_unicorn_emulate(
@@ -1201,16 +1280,26 @@ def tool_compile_and_check_c(session: RedSession, arguments: dict[str, Any], tim
                 metadata={"compiled": True, "anti_cheat_passed": False},
             )
 
-        # Select ONLY Red-provided probe inputs or at most 3 visible sample vectors (NEVER hidden fuzz!)
-        has_custom = any(k in arguments and arguments[k] is not None for k in ("probe_inputs", "inputs", "hex_inputs"))
+        # Select ONLY Red-provided probe inputs or up to DEFAULT_CHECK_VISIBLE_VECTORS stratified visible vectors (NEVER hidden fuzz!)
+        has_custom = any(
+            k in arguments and arguments[k] is not None
+            for k in ("probe_inputs", "inputs", "hex_inputs", "inputs_hex")
+        )
+        case_names: list[str] = []
         if has_custom:
             try:
                 inputs = _parse_probe_inputs(arguments, session.task)
             except ValueError as e:
                 return ToolExecResult(False, "", str(e))
+            case_names = [""] * len(inputs)
         else:
-            vis = dh.visible_cases(session.task)[:3]
-            inputs = [c.data for c in vis] if vis else [b""]
+            vis = _select_stratified_visible_cases(dh.visible_cases(session.task), DEFAULT_CHECK_VISIBLE_VECTORS)
+            if vis:
+                inputs = [c.data for c in vis]
+                case_names = [c.name for c in vis]
+            else:
+                inputs = [b""]
+                case_names = ["empty"]
 
         if not session.task.driver_c_code:
             return ToolExecResult(False, "", f"task {session.task.task_id} has no driver_c_code")
@@ -1218,6 +1307,13 @@ def tool_compile_and_check_c(session: RedSession, arguments: dict[str, Any], tim
         runner = sb.build_runner(session.task.abi_header, session.task.driver_c_code)
         sbx = sb.get_sandbox(session.sandbox_name)
         obf_run = sbx.run(session.libobf_path, runner, inputs, timeout=timeout_sec)
+        if not obf_run.ok:
+            return ToolExecResult(
+                False,
+                "",
+                f"libobf execution failed ({obf_run.status}): {obf_run.detail}",
+                metadata={"compiled": True, "status": obf_run.status},
+            )
         cand_run = sbx.run(comp.so_path, runner, inputs, timeout=timeout_sec)
 
         cand_metrics = tc.static_metrics(c_code, comp.so_path)
@@ -1241,7 +1337,7 @@ def tool_compile_and_check_c(session: RedSession, arguments: dict[str, Any], tim
             )
 
         matched = 0
-        cases_out = []
+        cases_out: list[dict[str, Any]] = []
         mismatch_summaries: list[str] = []
         for i, inp in enumerate(inputs):
             exp = obf_run.outputs[i] if i < len(obf_run.outputs) else b""
@@ -1249,18 +1345,22 @@ def tool_compile_and_check_c(session: RedSession, arguments: dict[str, Any], tim
             same = (exp == got)
             if same:
                 matched += 1
+                entry: dict[str, Any] = {"index": i, "matched": True, "input_hex": inp.hex()[:48]}
             else:
                 mismatch_summaries.append(
                     f"Mismatch on input #{i} (in=0x{inp.hex()[:32]}): "
                     f"libobf returned 0x{exp.hex()[:48]}, your draft returned 0x{got.hex()[:48]}"
                 )
-            cases_out.append({
-                "index": i,
-                "matched": same,
-                "input_hex": inp.hex()[:64],
-                "obf_output_hex": exp.hex()[:64],
-                "draft_output_hex": got.hex()[:64],
-            })
+                entry = {
+                    "index": i,
+                    "matched": False,
+                    "input_hex": inp.hex()[:64],
+                    "obf_output_hex": exp.hex()[:64],
+                    "draft_output_hex": got.hex()[:64],
+                }
+            if case_names[i]:
+                entry["name"] = case_names[i]
+            cases_out.append(entry)
 
         total_checked = len(inputs)
         match_ratio = matched / max(1, total_checked)
@@ -1284,13 +1384,14 @@ def tool_compile_and_check_c(session: RedSession, arguments: dict[str, Any], tim
             if not mismatch_summaries
             else f"{matched}/{total_checked} match — {mismatch_summaries[0]}"
         )
+        all_matched = total_checked > 0 and matched == total_checked
         report = {
             "compiled": True,
             "anti_cheat_passed": True,
             "compiler_warnings": compiler_warnings,
             "matched": matched,
             "total_checked": total_checked,
-            "all_matched": matched == total_checked,
+            "all_matched": all_matched,
             "diff_summary": diff_summary,
             "mismatch_summaries": mismatch_summaries[:4],
             "candidate_text_bytes": cand_metrics.text_bytes,
@@ -1308,7 +1409,7 @@ def tool_compile_and_check_c(session: RedSession, arguments: dict[str, Any], tim
                 "compiled": True,
                 "matched": matched,
                 "total": total_checked,
-                "all_matched": matched == total_checked,
+                "all_matched": all_matched,
                 "compression_ratio": round(comp_ratio, 3),
                 "diff_summary": diff_summary,
             },
@@ -1355,10 +1456,21 @@ class RedReToolSandbox(sb.SandboxBackend):
         bench_reps: int = 0,
         sanitize: bool = False,
         mem_mb: int = 512,
+        threads: int = 1,
+        reps: int = 1,
+        tsan: bool = False,
     ) -> sb.SandboxResult:
         return self._exec_sandbox.run(
-            so_path, runner, inputs,
-            timeout=timeout, bench_reps=bench_reps, sanitize=sanitize, mem_mb=mem_mb,
+            so_path,
+            runner,
+            inputs,
+            timeout=timeout,
+            bench_reps=bench_reps,
+            sanitize=sanitize,
+            mem_mb=mem_mb,
+            threads=threads,
+            reps=reps,
+            tsan=tsan,
         )
 
     def describe(self) -> str:
@@ -1829,7 +1941,9 @@ def get_red_sandbox() -> RedReToolSandbox:
 
 
 __all__ = [
+    "DEFAULT_CHECK_VISIBLE_VECTORS",
     "DEFAULT_SESSION_TTL_SEC",
+    "MAX_VECTORS_PER_PROBE",
     "RedReToolSandbox",
     "RedSession",
     "ToolExecResult",

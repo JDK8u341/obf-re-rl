@@ -21,6 +21,8 @@ from . import compiler as cc
 from . import sandbox as sb
 
 DEFAULT_BENCH_REPS = 30
+DEFAULT_FUZZ_COUNT = 48
+HELD_OUT_FUZZ_COUNT = 100
 
 
 @dataclass
@@ -44,6 +46,8 @@ class DiffOutcome:
     sanitizer_stderr: str = ""
     sandbox_mode: str = "seccomp_rlimit"
     orig_outputs: list[bytes] = field(default_factory=list)
+    tsan_passed: bool = True
+    tsan_stderr: str = ""
 
 
 def visible_cases(task: TargetFunctionSpec) -> list[InputCase]:
@@ -64,7 +68,10 @@ def hidden_fuzz_cases(task: TargetFunctionSpec, salt: str) -> list[InputCase]:
     from ..corpus.slicer import fuzz_inputs
 
     seed = int.from_bytes(hashlib.sha256(f"{task.fuzz_seed}:{salt}".encode()).digest()[:8], "little")
-    return [InputCase(f"fuzz_{i}", "fuzz", b) for i, b in enumerate(fuzz_inputs(fuzz_params(task), task.fuzz_count, seed))]
+    count = int(task.fuzz_count)
+    if getattr(task, "split", "train") == "final_held_out":
+        count = max(count, HELD_OUT_FUZZ_COUNT)
+    return [InputCase(f"fuzz_{i}", "fuzz", b) for i, b in enumerate(fuzz_inputs(fuzz_params(task), count, seed))]
 
 
 def build_cases(task: TargetFunctionSpec, salt: str) -> list[InputCase]:
@@ -124,8 +131,11 @@ def differential_test(
     measure_runtime: bool = True,
     extra_flags: list[str] | None = None,
     pass_pipeline: PassPipelineSpec | None = None,
+    enable_tsan: bool = False,
+    tsan_threads: int = 4,
+    tsan_reps: int = 2,
 ) -> DiffOutcome:
-    out = DiffOutcome(sandbox_mode=sandbox.describe())
+    out = DiffOutcome(sandbox_mode=sandbox.describe(), tsan_passed=not enable_tsan)
     effective_salt = salt or hashlib.sha256(
         (candidate_source + (pass_pipeline.model_dump_json() if pass_pipeline else "")).encode()
     ).hexdigest()
@@ -211,6 +221,28 @@ def differential_test(
             out.failure_detail = "ASan/UBSan detected memory or undefined behaviour in candidate"
     else:
         out.sanitizer_passed = True
+
+    if enable_tsan and out.passed:
+        out.tsan_passed, out.tsan_stderr = _tsan_pass(
+            task,
+            candidate_source,
+            cases,
+            expected,
+            toolchain,
+            sandbox,
+            timeout,
+            extra_flags,
+            pass_pipeline=pass_pipeline,
+            threads=tsan_threads,
+            reps=tsan_reps,
+        )
+        if not out.tsan_passed:
+            out.passed = False
+            out.sanitizer_passed = False
+            combined = "\n".join(p for p in (out.sanitizer_stderr, out.tsan_stderr) if p)
+            out.sanitizer_stderr = combined[:600]
+            out.failure_category = "sanitizer_error"
+            out.failure_detail = "ThreadSanitizer detected data race or thread-safety violation in candidate"
     return out
 
 
@@ -241,4 +273,60 @@ def _sanitizer_pass(
         return False, (sb.sanitizer_summary(res.stderr) or res.detail)[:600]
     if res.outputs != expected:
         return False, "sanitized build diverges from reference (UB-dependent behaviour)"
+    return True, ""
+
+
+def _tsan_pass(
+    task: TargetFunctionSpec,
+    source: str,
+    cases: list[InputCase],
+    expected: list[bytes],
+    toolchain: cc.Toolchain,
+    sandbox: sb.SandboxBackend,
+    timeout: float,
+    extra_flags: list[str] | None,
+    *,
+    pass_pipeline: PassPipelineSpec | None = None,
+    threads: int = 4,
+    reps: int = 2,
+) -> tuple[bool, str]:
+    tsan = toolchain.compile_shared(
+        source,
+        task.abi_header,
+        sanitizer="tsan",
+        extra_flags=extra_flags,
+        pass_pipeline=pass_pipeline,
+    )
+    if not tsan.ok or tsan.so_path is None:
+        tsan.cleanup()
+        return False, f"tsan build failed: {tsan.stderr[-400:]}"
+    try:
+        bad = [
+            s
+            for s in tsan.undefined_symbols
+            if s not in cc.ALLOWED_UNDEFINED_SYMBOLS and not s.startswith(cc.SANITIZER_SYMBOL_PREFIXES)
+        ]
+        if bad:
+            return False, "tsan build imports non-whitelisted symbols: " + ", ".join(bad[:6])
+        try:
+            runner = sb.build_runner(task.abi_header, _driver(task), sanitizer="tsan")
+        except cc.ToolError as e:
+            return False, f"tsan runner unavailable: {e}"[:400]
+        res = sandbox.run(
+            tsan.so_path,
+            runner,
+            [c.data for c in cases],
+            timeout=max(timeout * 8, 10.0),
+            sanitize=True,
+            tsan=True,
+            threads=threads,
+            reps=reps,
+            mem_mb=4096,
+        )
+    finally:
+        tsan.cleanup()
+    if not res.ok:
+        return False, (sb.sanitizer_summary(res.stderr) or res.detail)[:600]
+    if res.outputs != expected:
+        return False, "tsan multi-threaded build diverges from reference"
     return True, ""

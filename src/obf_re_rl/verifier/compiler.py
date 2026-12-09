@@ -196,14 +196,34 @@ class Toolchain(ABC):
     representation = "x86_64_intel_asm"
 
     @abstractmethod
-    def compile_shared(self, source: str, abi_header: str, *, sanitize: bool = False,
-                       extra_flags: list[str] | None = None, workdir: Path | None = None,
-                       timeout: float = DEFAULT_COMPILE_TIMEOUT,
-                       pass_pipeline: PassPipelineSpec | None = None) -> CompileResult: ...
+    def compile_shared(
+        self,
+        source: str,
+        abi_header: str,
+        *,
+        sanitize: bool = False,
+        sanitizer: str | None = None,
+        extra_flags: list[str] | None = None,
+        workdir: Path | None = None,
+        timeout: float = DEFAULT_COMPILE_TIMEOUT,
+        pass_pipeline: PassPipelineSpec | None = None,
+    ) -> CompileResult: ...
 
     @abstractmethod
     def preprocess(self, source: str, abi_header: str, timeout: float = 15.0) -> tuple[bool, str, str]:
         """Return (ok, preprocessed_text_with_linemarkers, stderr)."""
+
+    def emit_llvm_ir(
+        self,
+        source: str,
+        abi_header: str,
+        *,
+        extra_flags: list[str] | None = None,
+        timeout: float = DEFAULT_COMPILE_TIMEOUT,
+        pass_pipeline: PassPipelineSpec | None = None,
+    ) -> tuple[bool, str, str]:
+        """Emit post-``-O2`` textual LLVM IR (``.ll``); returns ``(ok, ir_text, stderr)``."""
+        return False, "", "emit_llvm_ir not supported"
 
     @abstractmethod
     def disassemble(self, so_path: Path) -> str: ...
@@ -357,7 +377,29 @@ SAN_FLAGS = [
     "-std=gnu11", "-fno-trigraphs", "-O1", "-g0", "-fPIC", "-w", "-fsanitize=address,undefined",
     "-fno-sanitize-recover=all", "-fno-omit-frame-pointer",
 ]
+TSAN_FLAGS = [
+    "-std=gnu11", "-fno-trigraphs", "-O1", "-g0", "-fPIC", "-w",
+    "-fsanitize=thread", "-fno-omit-frame-pointer",
+]
+_SANITIZER_MODES: dict[str, str] = {
+    "none": "none",
+    "asan_ubsan": "asan_ubsan",
+    "tsan": "tsan",
+}
+ALLOWED_SANITIZERS = frozenset(_SANITIZER_MODES)
 LINK_FLAGS = ["-shared", "-nostartfiles", "-Wl,-z,noexecstack", "-Wl,--build-id=none", "-Wl,--hash-style=gnu"]
+
+
+def _resolve_sanitizer_mode(sanitize: bool, sanitizer: str | None) -> str:
+    """Resolve effective sanitizer mode; explicit ``sanitizer`` takes precedence over ``sanitize``."""
+    if sanitizer is None:
+        return "asan_ubsan" if sanitize else "none"
+    if not isinstance(sanitizer, str) or sanitizer not in _SANITIZER_MODES:
+        raise ValueError(
+            f"Unsupported sanitizer mode {sanitizer!r}; "
+            f"expected one of {sorted(_SANITIZER_MODES)} or None"
+        )
+    return _SANITIZER_MODES[sanitizer]
 
 
 @TOOLCHAIN_REGISTRY.register("x86_64_clang", overwrite=True)
@@ -378,6 +420,37 @@ class X86_64Clang(Toolchain):  # noqa: N801
         (d / "abi.h").write_text(abi_header, encoding="utf-8")
         (d / "exports.map").write_text("{ global: target_fn; local: *; };\n", encoding="ascii")
 
+    def _prepare_pass_pipeline(
+        self,
+        pass_pipeline: PassPipelineSpec | None,
+    ) -> tuple[str, list[str], dict[str, str] | None, str | None, str | None]:
+        """Return ``(pipeline_str, pass_flags, pass_env, err_category, err_msg)``."""
+        if pass_pipeline is None:
+            return "", [], None, None, None
+        try:
+            pipeline_str, raw_env = llvm_passes.serialize_pass_pipeline(pass_pipeline)
+        except ValueError as e:
+            return "", [], None, "compile_error", str(e)
+        plugin_path = llvm_passes.find_pass_plugin(auto_build=True)
+        if plugin_path is None:
+            return (
+                "",
+                [],
+                None,
+                "internal_error",
+                "LLVM-18 obfuscation pass plugin (libObfPass.so) is unavailable",
+            )
+        # Copy transparently: preserves ALL keys from serialize_pass_pipeline
+        # (OBF_PASS_STAGE, OBF_PASS_PIPELINE_PRE_O2, OBF_PASS_PIPELINE, OBF_PASS_SEED, ...).
+        pass_env = dict(raw_env)
+        # Forward trusted host OBF_PASS_PROFILE_OUT (if set in verifier process env and not
+        # already provided by serialize_pass_pipeline), since run_tool() strips os.environ.
+        # NEVER read filesystem paths from untrusted pass_pipeline.metadata.
+        profile_out = os.environ.get("OBF_PASS_PROFILE_OUT")
+        if profile_out and "OBF_PASS_PROFILE_OUT" not in pass_env:
+            pass_env["OBF_PASS_PROFILE_OUT"] = profile_out
+        return pipeline_str, [f"-fpass-plugin={plugin_path}"], pass_env, None, None
+
     def preprocess(self, source: str, abi_header: str, timeout: float = 15.0) -> tuple[bool, str, str]:
         with tempfile.TemporaryDirectory(prefix="pp_") as td:
             d = Path(td)
@@ -388,22 +461,80 @@ class X86_64Clang(Toolchain):  # noqa: N801
                 return False, "", str(e)
             return p.returncode == 0, p.stdout, p.stderr[-4000:]
 
-    def compile_shared(self, source: str, abi_header: str, *, sanitize: bool = False,
-                       extra_flags: list[str] | None = None, workdir: Path | None = None,
-                       timeout: float = DEFAULT_COMPILE_TIMEOUT,
-                       pass_pipeline: PassPipelineSpec | None = None) -> CompileResult:
+    def emit_llvm_ir(
+        self,
+        source: str,
+        abi_header: str,
+        *,
+        extra_flags: list[str] | None = None,
+        timeout: float = DEFAULT_COMPILE_TIMEOUT,
+        pass_pipeline: PassPipelineSpec | None = None,
+    ) -> tuple[bool, str, str]:
+        """Emit post-``-O2`` textual LLVM-18 IR (``.ll``) with zero ``/tmp/ir_*`` leaks."""
+        if len(source.encode("utf-8", "replace")) > MAX_SOURCE_BYTES:
+            return False, "", f"source exceeds {MAX_SOURCE_BYTES} bytes"
+        for f in extra_flags or []:
+            if f not in ALLOWED_EXTRA_FLAGS:
+                return False, "", f"compiler flag not allowed: {f}"
+        _pipeline_str, pass_flags, pass_env, err_cat, err_msg = self._prepare_pass_pipeline(pass_pipeline)
+        if err_cat is not None:
+            return False, "", err_msg or err_cat
+
+        with tempfile.TemporaryDirectory(prefix="ir_") as td:
+            d = Path(td)
+            self._write_inputs(d, source, abi_header)
+            ll_out = d / "cand.ll"
+            flags = [*BASE_FLAGS, "-S", "-emit-llvm", *pass_flags, *list(extra_flags or [])]
+            cmd = [self.clang, *flags, "-I", str(d), "-o", str(ll_out), str(d / "cand.c")]
+            try:
+                p = run_tool(cmd, cwd=d, timeout=timeout, mem_mb=3072, extra_env=pass_env)
+            except ToolError as e:
+                return False, "", str(e)
+            if p.returncode != 0 or not ll_out.exists():
+                return False, "", p.stderr[-4000:]
+            return True, ll_out.read_text(encoding="utf-8", errors="replace"), p.stderr[-1000:]
+
+    def compile_shared(
+        self,
+        source: str,
+        abi_header: str,
+        *,
+        sanitize: bool = False,
+        sanitizer: str | None = None,
+        extra_flags: list[str] | None = None,
+        workdir: Path | None = None,
+        timeout: float = DEFAULT_COMPILE_TIMEOUT,
+        pass_pipeline: PassPipelineSpec | None = None,
+    ) -> CompileResult:
         """Compile; on success the caller owns ``result.build_dir`` and must call ``result.cleanup()``."""
         own_dir = workdir is None
-        res = self._compile_shared(source, abi_header, sanitize=sanitize, extra_flags=extra_flags,
-                                   workdir=workdir, timeout=timeout, pass_pipeline=pass_pipeline)
+        res = self._compile_shared(
+            source,
+            abi_header,
+            sanitize=sanitize,
+            sanitizer=sanitizer,
+            extra_flags=extra_flags,
+            workdir=workdir,
+            timeout=timeout,
+            pass_pipeline=pass_pipeline,
+        )
         if not res.ok and own_dir:
             res.cleanup()
         return res
 
-    def _compile_shared(self, source: str, abi_header: str, *, sanitize: bool = False,
-                        extra_flags: list[str] | None = None, workdir: Path | None = None,
-                        timeout: float = DEFAULT_COMPILE_TIMEOUT,
-                        pass_pipeline: PassPipelineSpec | None = None) -> CompileResult:
+    def _compile_shared(
+        self,
+        source: str,
+        abi_header: str,
+        *,
+        sanitize: bool = False,
+        sanitizer: str | None = None,
+        extra_flags: list[str] | None = None,
+        workdir: Path | None = None,
+        timeout: float = DEFAULT_COMPILE_TIMEOUT,
+        pass_pipeline: PassPipelineSpec | None = None,
+    ) -> CompileResult:
+        mode = _resolve_sanitizer_mode(sanitize, sanitizer)
         t0 = time.perf_counter()
         if len(source.encode("utf-8", "replace")) > MAX_SOURCE_BYTES:
             return CompileResult(False, stderr=f"source exceeds {MAX_SOURCE_BYTES} bytes", category="compile_error")
@@ -411,34 +542,23 @@ class X86_64Clang(Toolchain):  # noqa: N801
             if f not in ALLOWED_EXTRA_FLAGS:
                 return CompileResult(False, stderr=f"compiler flag not allowed: {f}", category="anti_cheat")
 
-        pass_env: dict[str, str] | None = None
-        pass_flags: list[str] = []
-        pipeline_str = ""
-        if pass_pipeline is not None:
-            try:
-                pipeline_str, pass_env = llvm_passes.serialize_pass_pipeline(pass_pipeline)
-            except ValueError as e:
-                return CompileResult(False, stderr=str(e), category="compile_error")
-            plugin_path = llvm_passes.find_pass_plugin(auto_build=True)
-            if plugin_path is None:
-                return CompileResult(
-                    False,
-                    stderr="LLVM-18 obfuscation pass plugin (libObfPass.so) is unavailable",
-                    category="internal_error",
-                )
-            pass_flags = [f"-fpass-plugin={plugin_path}"]
+        pipeline_str, pass_flags, pass_env, err_cat, err_msg = self._prepare_pass_pipeline(pass_pipeline)
+        if err_cat is not None:
+            return CompileResult(False, stderr=err_msg or "", category=err_cat)
 
         d = Path(workdir) if workdir else Path(tempfile.mkdtemp(prefix="build_"))
         d.mkdir(parents=True, exist_ok=True)
         self._write_inputs(d, source, abi_header)
-        out = d / ("cand_san.so" if sanitize else "cand.so")
-        flags = (SAN_FLAGS if sanitize else BASE_FLAGS) + pass_flags + list(extra_flags or [])
+        out_name = {"none": "cand.so", "asan_ubsan": "cand_san.so", "tsan": "cand_tsan.so"}[mode]
+        base_flags = {"none": BASE_FLAGS, "asan_ubsan": SAN_FLAGS, "tsan": TSAN_FLAGS}[mode]
+        out = d / out_name
+        flags = base_flags + pass_flags + list(extra_flags or [])
         cmd = [self.clang, *flags, "-I", str(d), "-o", str(out), str(d / "cand.c"), *LINK_FLAGS,
                f"-Wl,--version-script={d / 'exports.map'}"]
         if self.use_lld:
             cmd += ["-fuse-ld=lld", "-Wl,--undefined-version"]
         try:
-            p = run_tool(cmd, cwd=d, timeout=timeout, mem_mb=4096 if sanitize else 3072, extra_env=pass_env)
+            p = run_tool(cmd, cwd=d, timeout=timeout, mem_mb=4096 if mode != "none" else 3072, extra_env=pass_env)
         except ToolError as e:
             return CompileResult(False, stderr=str(e), category="compile_error", build_dir=d)
         if p.returncode != 0 or not out.exists():
@@ -451,7 +571,7 @@ class X86_64Clang(Toolchain):  # noqa: N801
             res.ok, res.category = False, "symbol_missing"
             res.stderr = "shared object does not export function 'target_fn'"
             return res
-        if not sanitize:
+        if mode == "none":
             sp = run_tool([self.strip_bin, "--strip-all", "--keep-symbol=target_fn", str(out)], cwd=d, timeout=20)
             if sp.returncode != 0:
                 res.ok, res.category, res.stderr = False, "internal_error", f"strip failed: {sp.stderr[-500:]}"

@@ -8,13 +8,14 @@ post-training architecture modification (``ARCH_MOD_REGISTRY``), Colab GPU tier
 from __future__ import annotations
 
 import copy
+import inspect
 import logging
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal
 
 import yaml  # type: ignore[import-untyped]
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from obf_re_rl.cloud import (
     DEFAULT_COLAB_BIN,
@@ -28,6 +29,7 @@ from obf_re_rl.protocol import (
     DEFAULT_RED_PROBE_BUDGET,
     DEFAULT_RED_SESSION_TTL_SEC,
     DEFAULT_RED_SUBMIT_GRACE_SEC,
+    CorpusSplit,
     DifficultyTier,
     GPUTier,
     HardwareProfile,
@@ -37,6 +39,11 @@ from obf_re_rl.protocol import (
     PerturbationSpec,
     Role,
     TimeBudgetPolicy,
+)
+from obf_re_rl.registry import (
+    INFERENCE_BACKEND_REGISTRY,
+    TRAINER_BACKEND_REGISTRY,
+    PluginRegistry,
 )
 
 logger = logging.getLogger(__name__)
@@ -90,6 +97,10 @@ class ColabBackendConfig(ConfigModel):
     install_packages: list[str] = Field(default_factory=list)
     session_prefix: str = "obf-re-rl"
     remote_work_dir: str = "/content/obf_re_rl"
+    reuse_session_for_training: bool = True
+    vram_release_threshold_mib: int = Field(default=500, ge=64)
+    use_vllm_sleep_mode: bool = False
+    max_503_retries: int = Field(default=2, ge=0)
 
 
 class OpenAICompatConfig(ConfigModel):
@@ -149,11 +160,18 @@ class ProbeConfig(ConfigModel):
     roles: list[Role] = Field(default_factory=_default_probe_roles)
     num_tasks: int = Field(default=7, ge=1)
     project: str | None = None
+    split: CorpusSplit | None = None
+    exclude_splits: list[CorpusSplit] = Field(default_factory=list)
+    tag: str | None = None
     task_ids: list[str] = Field(default_factory=list)
     candidates: list[ModelSpec] = Field(default_factory=list)
     samples_per_task: int = Field(default=1, ge=1)
-    fuzz_count: int = Field(default=32, ge=0)
+    fuzz_count: int = Field(default=48, ge=0)
     output_dir: str = "artifacts/probe"
+
+
+def _default_self_play_allowed_splits() -> list[CorpusSplit]:
+    return ["train", "val"]
 
 
 class SelfPlayConfig(ConfigModel):
@@ -163,12 +181,85 @@ class SelfPlayConfig(ConfigModel):
     tasks_per_step: int = Field(default=2, ge=1)
     group_size: int = Field(default=2, ge=1)
     project: str | None = None
-    fuzz_count: int = Field(default=32, ge=0)
+    train_split: CorpusSplit = "train"
+    val_split: CorpusSplit = "val"
+    allowed_splits: list[CorpusSplit] = Field(default_factory=_default_self_play_allowed_splits)
+    fuzz_count: int = Field(default=48, ge=0)
     max_size_ratio: float = Field(default=8.0, gt=0.0)
     max_runtime_ratio: float = Field(default=10.0, gt=0.0)
     min_obf_expansion_ratio: float = Field(default=1.25, gt=0.0)
     train_red_on_orig_if_blue_fails: bool = True
     output_dir: str = "artifacts/self_play"
+
+    @model_validator(mode="after")
+    def _forbid_final_held_out_splits(self) -> SelfPlayConfig:
+        if self.train_split == "final_held_out":
+            raise ValueError(
+                "SelfPlayConfig.train_split must never be 'final_held_out' "
+                "(held-out benchmark contamination is forbidden)."
+            )
+        if self.val_split == "final_held_out":
+            raise ValueError(
+                "SelfPlayConfig.val_split must never be 'final_held_out' "
+                "(held-out benchmark contamination is forbidden)."
+            )
+        if "final_held_out" in self.allowed_splits:
+            raise ValueError(
+                "SelfPlayConfig.allowed_splits must never include 'final_held_out' "
+                "(held-out benchmark contamination is forbidden)."
+            )
+        return self
+
+
+CurriculumStage = Literal["S0", "S1", "S2"]
+
+
+class CurriculumStageConfig(ConfigModel):
+    """Single difficulty stage inside the S0 -> S1 -> S2 training curriculum."""
+
+    stage: CurriculumStage
+    perturbation_enabled: bool = True
+    perturbation_profile: Literal["none", "light", "medium", "heavy"] = "medium"
+    perturbation_max_edits: int = Field(default=6, ge=0)
+    pass_pipeline_preset: str | None = None
+    promote_pass_at_1: float = Field(default=0.35, ge=0.0, le=1.0)
+
+
+def _default_curriculum_stages() -> list[CurriculumStageConfig]:
+    return [
+        CurriculumStageConfig(
+            stage="S0",
+            perturbation_enabled=False,
+            perturbation_profile="none",
+            perturbation_max_edits=0,
+            pass_pipeline_preset=None,
+            promote_pass_at_1=0.35,
+        ),
+        CurriculumStageConfig(
+            stage="S1",
+            perturbation_enabled=True,
+            perturbation_profile="light",
+            perturbation_max_edits=2,
+            pass_pipeline_preset="s1_light_2pass",
+            promote_pass_at_1=0.35,
+        ),
+        CurriculumStageConfig(
+            stage="S2",
+            perturbation_enabled=True,
+            perturbation_profile="heavy",
+            perturbation_max_edits=8,
+            pass_pipeline_preset="s2_4pass_combo",
+            promote_pass_at_1=1.0,
+        ),
+    ]
+
+
+class CurriculumConfig(ConfigModel):
+    """Declarative S0 -> S1 -> S2 cliff-breaking curriculum schedule."""
+
+    enabled: bool = False
+    initial_stage: CurriculumStage = "S0"
+    stages: list[CurriculumStageConfig] = Field(default_factory=_default_curriculum_stages)
 
 
 class AgenticConfig(ConfigModel):
@@ -245,6 +336,7 @@ class OrchestratorConfig(ConfigModel):
     grpo: GRPOConfig = Field(default_factory=GRPOConfig)
     probe: ProbeConfig = Field(default_factory=ProbeConfig)
     self_play: SelfPlayConfig = Field(default_factory=SelfPlayConfig)
+    curriculum: CurriculumConfig = Field(default_factory=CurriculumConfig)
     agentic: AgenticConfig = Field(default_factory=AgenticConfig)
     concurrent_probe: ConcurrentProbeSweepConfig | None = None
     plugin_params: dict[str, Any] = Field(default_factory=dict)
@@ -710,6 +802,39 @@ def load_config(
     return OrchestratorConfig.model_validate(raw)
 
 
+def _filter_optional_backend_kwargs(
+    registry: PluginRegistry[Any],
+    plugin_name: str,
+    optional_kwargs: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Return the subset of ``optional_kwargs`` accepted by the registered plugin callable.
+
+    Inspects the live registered plugin in ``registry`` via ``inspect.signature(target)``
+    so newly-added :class:`ColabBackendConfig` fields are omitted when the backend does not
+    yet accept them, and automatically forwarded once the backend (or a mock/subclass)
+    declares them explicitly or accepts ``**kwargs``.
+    """
+    if not optional_kwargs or plugin_name not in registry:
+        return {}
+    target = registry.get(plugin_name)
+    if not callable(target):
+        return {}
+    try:
+        sig = inspect.signature(target)
+    except (TypeError, ValueError):
+        return {}
+    params = sig.parameters
+    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return dict(optional_kwargs)
+    return {
+        key: value
+        for key, value in optional_kwargs.items()
+        if key in params
+        and params[key].kind
+        in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+    }
+
+
 def build_inference_backend_from_config(
     config: OrchestratorConfig,
     **extra_kwargs: Any,
@@ -744,6 +869,17 @@ def build_inference_backend_from_config(
             "session_prefix": config.colab.session_prefix,
             "remote_work_dir": config.colab.remote_work_dir,
         }
+        optional_colab_kwargs: dict[str, Any] = {
+            "reuse_session_for_training": config.colab.reuse_session_for_training,
+            "vram_release_threshold_mib": config.colab.vram_release_threshold_mib,
+            "use_vllm_sleep_mode": config.colab.use_vllm_sleep_mode,
+            "max_503_retries": config.colab.max_503_retries,
+        }
+        kwargs.update(
+            _filter_optional_backend_kwargs(
+                INFERENCE_BACKEND_REGISTRY, "colab", optional_colab_kwargs
+            )
+        )
         kwargs.update(config.plugin_params)
         kwargs.update(extra_kwargs)
         return create_inference_backend("colab", **kwargs)
@@ -803,6 +939,17 @@ def build_trainer_backend_from_config(
             "remote_work_dir": f"{config.colab.remote_work_dir.rstrip('/')}_train",
             "hall_of_fame_root": config.grpo.hall_of_fame_dir,
         }
+        optional_colab_kwargs: dict[str, Any] = {
+            "reuse_session_for_training": config.colab.reuse_session_for_training,
+            "vram_release_threshold_mib": config.colab.vram_release_threshold_mib,
+            "use_vllm_sleep_mode": config.colab.use_vllm_sleep_mode,
+            "max_503_retries": config.colab.max_503_retries,
+        }
+        kwargs.update(
+            _filter_optional_backend_kwargs(
+                TRAINER_BACKEND_REGISTRY, "colab_grpo", optional_colab_kwargs
+            )
+        )
         kwargs.update(config.grpo.plugin_params)
         kwargs.update(extra_kwargs)
         return create_trainer_backend("colab_grpo", **kwargs)

@@ -1,7 +1,8 @@
-# Recommended NVIDIA L4 (24GB VRAM, Ada Lovelace sm_89, 2.73 CU/hr live-verified) profile for obf-re-rl.
+# Recommended NVIDIA L4 (24GB VRAM, Ada Lovelace sm_89, 2.73 CU/hr observed Dec 8, 2026) profile for obf-re-rl.
+# Note: Observed CU/hr rates and balances are account- and date-specific point-in-time observations (NOT Google Colab SLA guarantees).
 #
-# Real-World Time-Budgeted, Open-Context (24K-32K), Context-Compacting Compact & Distillation Tier:
-#   - Native BF16 + FP8 support at 2.73 CU/hr (~4.5x cheaper/hr than G4, ~903 L4-hrs per 2,466 CU).
+# Real-World Time-Budgeted, Open-Context (24K-32K), Context-Compacting Compact & Off-Policy Harvester Tier:
+#   - Native BF16 + FP8 support at 2.73 CU/hr observed Dec 8, 2026 (~4.5x cheaper/hr than G4, ~896 L4-hrs per 2,446.03 CU).
 #   - Open 24K-32K context windows (24,576 on Qwen3-14B FP8; 32,768 on 4B-8B BF16) with
 #     prefix caching, wall-clock time governance, dual-mode context compaction, and 16-way async concurrency.
 #   - Live empirical winners:
@@ -34,7 +35,7 @@ hardware:
   recommended_param_range_b: [3.0, 15.0]
   metadata:
     architecture: Ada_Lovelace_sm89
-    notes: "Live-verified 2.73 CU/hr, 22.03 GiB usable VRAM; 24K-32K open context (Qwen3-14B FP8 @ 24K, Qwen3.5-4B BF16 @ 32K); cap max_num_seqs=32 on hybrid DeltaNet."
+    notes: "Observed Dec 8, 2026: 2.73 CU/hr (point-in-time non-SLA observation, NOT a Google Colab SLA guarantee), 22.03 GiB usable VRAM; 24K-32K open context (Qwen3-14B FP8 @ 24K, Qwen3.5-4B BF16 @ 32K); cap max_num_seqs=32 on hybrid DeltaNet."
 
 blue_model:
   model_id: Qwen/Qwen3.5-4B
@@ -81,7 +82,7 @@ verifier:
   sandbox_backend: seccomp_rlimit
 
 colab:
-  colab_bin: /home/antigravity/.local/bin/colab
+  colab_bin: colab
   execution_mode: managed
   keep_session_alive: true
   engine: vllm

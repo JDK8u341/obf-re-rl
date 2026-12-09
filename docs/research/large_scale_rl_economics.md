@@ -1,9 +1,11 @@
 # Large-Scale RL & Colab Pro+ Compute Economics (`obf-re-rl`)
 
 > **Author**: Large-Scale RL & Colab Compute Economics Researcher (`@moe-rl-economist`)  
-> **Target Repository**: `/home/antigravity/obf-re-rl`  
+> **Target Repository**: `JDK8u341/obf-re-rl`  
 > **Audit Date**: December 7, 2026 (Live-verified against `google-colab-cli==0.8.1` local source, Hugging Face Hub API + `config.json`, NVIDIA datasheets, Unsloth/TRL/vLLM/verl late-2026 docs, and Colab Pro+ telemetry)  
 > **Budget Scope**: **2,500 Colab Pro+ Compute Units (CU)** · Concurrent multi-GPU instances enabled · Model scale expanded to **12B–35B+ Dense & Sparse MoE** · **Multi-Turn Agentic Tool-Use RE** (`objdump` / `radare2` / `Z3` / `Unicorn` Red + LLVM Pass / C Blue)
+>
+> **Implementation & Live-Rate Sync Note (Dec 8, 2026)**: (1) All CU/hr burn rates and the `2,500.00 CU` starting balance are **account- and date-specific point-in-time observations**, **NOT Google Colab SLA guarantees**; (2) live Dec 8 observed rates were `G4: 12.35`, `A100-80GB: 13.10`, `L4: 2.73`, `T4: 1.32 CU/hr` (`53.97 CU` spent across Wave 1+2, **`2,446.03 CU` settled remaining** in [`docs/evidence/cu_ledger.json`](../evidence/cu_ledger.json)); (3) `"G4"` tier, 512-token chunked masked `lm_head`, GSPO/SAPO/Seq-CISPO, `adamw_8bit`, and persistent single-`G4` session reuse have since been implemented; and (4) the pre-Wave-1 §5.2 `2,500 CU` portfolio (incl. 8B–14B distillation) is superseded by the live Dual-Monster allocation in [`docs/roadmap.md`](../roadmap.md).
 
 ---
 
@@ -31,7 +33,7 @@ Expanding `obf-re-rl` from single-turn 4B–8B static deobfuscation to **12B–3
 
 ### 2.1 Live Audit of Installed `google-colab-cli==0.8.1`
 
-Direct read-only inspection of `/home/antigravity/.local/share/uv/tools/google-colab-cli/lib/python3.12/site-packages/colab_cli/` confirms the exact CLI accelerator contract:
+Direct read-only inspection of `~/.local/share/uv/tools/google-colab-cli/lib/python3.12/site-packages/colab_cli/` confirms the exact CLI accelerator contract:
 
 - **Exact `Accelerator` Enum (`colab_cli/client.py:67–76`)**: `NONE`, `G4`, `T4`, `L4`, `A100`, `H100`, `V5E1`, `V6E1`.
 - **Accepted `--gpu` Flags (`colab_cli/commands/session.py:45–52`)**: `T4`, `L4`, `G4`, `H100`, `A100` (case-insensitive; unknown values now fail fast with `typer.BadParameter` in v0.8+, fixing pre-0.8 silent fallback to A100).
@@ -45,7 +47,7 @@ Direct read-only inspection of `/home/antigravity/.local/share/uv/tools/google-c
 
 ### 2.2 Complete Late-2026 Colab Pro+ Hardware & CU Economics Table
 
-Google does not publish an official CU/hr rate table, and Colab rates fluctuate dynamically with regional demand — notably surging **~25–31%** starting Oct 29–Nov 24, 2026 (documented across Colab's issue tracker and Dec 2026 benchmarks). We therefore track **three** rate regimes: **Mid-2026 measured (Jul 2026)**, **Late-2026 surged (Oct–Nov 2026)**, and our **Conservative Planning Cap** used for budget guardrails.
+Google does not publish an official CU/hr rate table, and Colab rates fluctuate dynamically with regional demand — notably surging **~25–31%** starting Oct 29–Nov 24, 2026 (documented across Colab's issue tracker and Dec 2026 benchmarks). We therefore track **three** rate regimes: **Mid-2026 measured (Jul 2026)**, **Late-2026 surged (Oct–Nov 2026)**, and our **Conservative Planning Cap** used for budget guardrails. *(Non-SLA Observation Disclaimer: All historical estimates below and the Dec 8, 2026 live observed rates [`G4: 12.35`, `A100-80GB: 13.10`, `L4: 2.73`, `T4: 1.32 CU/hr` in [`docs/evidence/cu_ledger.json`](../evidence/cu_ledger.json)] are account- and date-specific point-in-time observations, NOT Google Colab SLA guarantees.)*
 
 | Colab Tier (`--gpu`) | Assigned GPU Hardware | Arch (`sm_XX`) | Usable VRAM / Host RAM | Mem Bandwidth | Dense BF16 TFLOPS *(FP8 / FP4)* | Plan Gate (Aug 2026+) | Measured CU/hr (Jul 2026) | Surged CU/hr (Oct–Nov 2026) | Conservative Budget Rate | Hours per 2,500 CU *(Surged → Cons.)* | Bandwidth per CU/hr *(Surged)* |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -176,7 +178,7 @@ In a multi-turn trajectory $\tau = (p, a_1, o_1, a_2, o_2, \dots, a_K)$, the env
 #### B. Trajectory Length & Credit-Assignment Guardrails
 - **Turn & Tool-Output Caps**: Cap episodes at `max_turns = 5`, truncate each tool observation $o_k$ deterministically to `<= 1,024` tokens (structured JSON / head+tail window), and enforce a hard `max_trajectory_tokens = 12,288` (16,384 stretch).
 - **Thought Pruning Across Turns**: Follow Gemma 4 and Qwen3.5 multi-turn guidelines — strip intermediate `<think>...</think>` chains from *prior* completed turns when assembling the next turn's prompt (retaining the prior tool call + concise tool observation) so context grows linearly in tool facts rather than quadratically in verbose scratchpads.
-- **Dense Process + Outcome Shaping**: To break cold-start zero-variance groups without enabling reward hacking, layer lightweight bounded shaping onto our authoritative hard-SLA verifier: `+0.05` syntactically valid tool call (capped once/episode), `+0.10` compiles cleanly under `clang -O2`, `+0.30 * fuzz_pass_frac` partial equivalence, **`+1.00 + compression_bonus`** full 100% fuzz + ASan/UBSan equivalence, `-0.05` repeated/malformed tool call, `-2.0` anti-cheat.
+- **Dense Process + Outcome Shaping**: To break cold-start zero-variance groups without enabling reward hacking, layer lightweight bounded shaping onto our authoritative hard-SLA verifier: `+0.05` syntactically valid tool call (capped once/episode), `+0.10` compiles cleanly under `clang -O2`, `+0.30 * fuzz_pass_frac` partial equivalence, **`+1.00 + compression_bonus`** full 100% fuzz + ASan/UBSan equivalence, `-0.05` repeated/malformed tool call, `-2.0` anti-cheat. *(Implementation Sync Note: In live [`scoring.py`](../../src/obf_re_rl/verifier/scoring.py), failed-episode shaping is kept strictly negative — default `-1.0 + 0.5 * frac` or strictly opt-in `plugin_params["process_shaping_ablation"] = True` bounded in `[-0.85, -0.10] < 0`, with `anti_cheat == -2.0` — so failing trajectories can never earn positive rewards.)*
 
 #### C. Eliminating Cloud GPU Idling via Pipelined Async Batched Rollouts
 
@@ -209,6 +211,8 @@ flowchart LR
 ---
 
 ## 5. Asymmetric Pairing & 2,500 CU Compute Allocation Strategy
+
+> **Historical Pre-Wave-1 Budget Note**: Section 5 below records the Dec 7 pre-Wave-1 `2,500 CU` plan; the live settled **`2,446.03 CU`** Dual-Monster allocation (`0 CU` spent on 8B–14B distillation) is governed by **[`docs/roadmap.md`](../roadmap.md)** and **[`docs/evidence/cu_ledger.json`](../evidence/cu_ledger.json)**.
 
 ### 5.1 Head-to-Head Regime Economics Comparison
 

@@ -1,0 +1,276 @@
+{
+  "schema_version": "1.0",
+  "observed_date_utc": "2026-12-08",
+  "sla_disclaimer": "All Colab Pro+ GPU burn rates (CU/hr), concurrency observations, and the 2,500.00 CU initial account balance recorded here are account- and date-specific point-in-time empirical observations measured on December 8, 2026 via colab usage. They are NOT Google Colab SLA guarantees and may vary across accounts, regions, and capacity windows.",
+  "observed_rates_cu_per_hr": {
+    "G4": 12.35,
+    "A100_80GB": 13.1,
+    "L4": 2.73,
+    "T4": 1.32
+  },
+  "concurrency_cap_gpus": 3,
+  "account_summary": {
+    "initial_balance_cu": 2500.0,
+    "wave1_billed_cu": 33.61,
+    "wave2_billed_cu": 20.36,
+    "total_billed_cu": 53.97,
+    "remaining_balance_cu": 2446.03,
+    "active_assignments": 0,
+    "usage_rate_cu_per_hr": 0.0
+  },
+  "waves": {
+    "wave1": {
+      "label": "Wave 1 — 14-Model 4-Tier Screening & Live Hardware/RL Smokes",
+      "window_utc": "2026-12-08T01:08:13Z..2026-12-08T04:06:27Z",
+      "balance_start_cu": 2500.0,
+      "balance_end_cu": 2466.39,
+      "billed_cu": 33.61,
+      "rate_x_time_est_cu": 34.49,
+      "sessions": [
+        {
+          "session": "probe-t4",
+          "gpu_tier": "T4",
+          "observed_rate_cu_per_hr": 1.32,
+          "runtime_min": 27.37,
+          "rate_x_time_est_cu": 0.6,
+          "notes": "T4 env audit + Qwen3-4B-Thinking-2507 NF4/FP16 load (356.7s) & 1200s kernel silence timeout proof"
+        },
+        {
+          "session": "probe-l4-b",
+          "gpu_tier": "L4",
+          "observed_rate_cu_per_hr": 2.73,
+          "runtime_min": 99.97,
+          "rate_x_time_est_cu": 4.55,
+          "notes": "Seed-Coder-8B OOM, gemma-4-12B-it FP8 TRITON_ATTN timeout, Qwen3-14B FP8 static_red + agentic Turns 0-2"
+        },
+        {
+          "session": "probe-l4-a (main)",
+          "gpu_tier": "L4",
+          "observed_rate_cu_per_hr": 2.73,
+          "runtime_min": 98.14,
+          "rate_x_time_est_cu": 4.47,
+          "notes": "DeepSeek-R1-0528-Qwen3-8B, Qwen3.5-9B Mamba audit, AutoDecompiler-6.7B-e2e, Qwen3-4B-Thinking-2507"
+        },
+        {
+          "session": "probe-g4 (pre-patch + main)",
+          "gpu_tier": "G4",
+          "observed_rate_cu_per_hr": 12.35,
+          "runtime_min": 85.5,
+          "rate_x_time_est_cu": 17.6,
+          "notes": "Mamba max_num_seqs=32 fix + full suites on Qwen3.6-35B-A3B, Qwen3.8-27B, Qwen3-Coder-30B-A3B-Instruct, AutoDecompiler-30B-e2e OOM audit"
+        },
+        {
+          "session": "probe-g4 rescue + GSPO smoke",
+          "gpu_tier": "A100_80GB",
+          "observed_rate_cu_per_hr": 13.1,
+          "runtime_min": 27.8,
+          "rate_x_time_est_cu": 6.07,
+          "notes": "G4->A100-80GB fallback, gemma-4-26B-A4B-it audit + live 25.8B BF16 GSPO + ARCH_MOD smoke"
+        },
+        {
+          "session": "probe-l4-a finale",
+          "gpu_tier": "L4",
+          "observed_rate_cu_per_hr": 2.73,
+          "runtime_min": 13.78,
+          "rate_x_time_est_cu": 0.63,
+          "notes": "Spark-X2.6-4B load-timeout audit (690s)"
+        },
+        {
+          "session": "probe-l4-a sprint",
+          "gpu_tier": "L4",
+          "observed_rate_cu_per_hr": 2.73,
+          "runtime_min": 12.52,
+          "rate_x_time_est_cu": 0.57,
+          "notes": "Live L4 QLoRA GSPO + ARCH_MOD smoke + Qwen3.5-4B enable_thinking=False ablation (239.0 tok/s)"
+        }
+      ],
+      "evidence_files": [
+        "docs/evidence/probe_pack_v2.json",
+        "docs/evidence/wave1_probe_results_g4.json",
+        "docs/evidence/wave1_probe_results_l4a.json",
+        "docs/evidence/wave1_probe_results_l4b.json",
+        "docs/evidence/wave1_probe_results_t4.json"
+      ]
+    },
+    "wave2": {
+      "label": "Wave 2 — Full-Context (32K-128K) Workstation & 1-Card 2-Engine Packing Rematch",
+      "window_utc": "2026-12-08T05:37:13Z..2026-12-08T10:52:36Z",
+      "balance_start_cu": 2466.39,
+      "balance_end_cu": 2446.03,
+      "billed_cu": 20.36,
+      "entries": [
+        {
+          "run_id": "rematch_card3_dual",
+          "gpu_tier": "G4",
+          "window_utc": "05:37:13Z..06:20:13Z",
+          "balance_before_cu": 2466.39,
+          "balance_after_cu": 2458.68,
+          "billed_cu": 7.71,
+          "evidence_file": "docs/evidence/wave2_rematch_card3_dual.json",
+          "notes": "True 1-card 2-engine BF16 packing (0.42+0.49 util = 86,900/97,887 MiB, 28 concurrent agents, 557.86 tok/s peak)"
+        },
+        {
+          "run_id": "rematch_card1_prefixed_a100",
+          "gpu_tier": "A100_80GB",
+          "window_utc": "06:26:49Z..07:17:26Z",
+          "balance_before_cu": 2458.68,
+          "balance_after_cu": 2455.53,
+          "billed_cu": 3.15,
+          "evidence_file": "docs/evidence/wave2_rematch_card1.json",
+          "notes": "Qwen3-Coder-30B-A3B-Instruct 128K BF16 pre-parser-fix baseline (14 agents, 97 turns, 1 compaction)"
+        },
+        {
+          "run_id": "rematch_card1_postfix_g4",
+          "gpu_tier": "G4",
+          "window_utc": "07:17:26Z..08:04:11Z",
+          "balance_before_cu": 2455.53,
+          "balance_after_cu": 2450.21,
+          "billed_cu": 5.32,
+          "evidence_file": "docs/evidence/wave2_rematch_card1.json",
+          "notes": "Post-fix G4 session including Qwen3.6-35B-A3B 64K BF16 (-4.28 CU model-1 delta; 42.86% compile, 0/14 full pass@1, 474.69 tok/s) + teardown"
+        },
+        {
+          "run_id": "wave2_qwen38_27b_awq_troubleshooting_and_settling",
+          "gpu_tier": "L4_and_G4",
+          "window_utc": "08:04:11Z..10:27:07Z and 10:49:01Z..10:51:48Z",
+          "balance_before_cu": 2450.21,
+          "balance_after_cu": 2446.03,
+          "billed_cu": 3.24,
+          "evidence_file": "docs/evidence/wave2_rematch_card2.json",
+          "notes": "Intervening Qwen3.8-27B-AWQ-INT4 L4 unified Mamba+KV 832-tok page-alignment trials (-3.01 CU) plus parallel L4 teardown billing tick (-0.23 CU)"
+        },
+        {
+          "run_id": "rematch_coder30b_clean",
+          "gpu_tier": "L4",
+          "window_utc": "10:27:07Z..10:49:01Z",
+          "balance_before_cu": 2447.2,
+          "balance_after_cu": 2446.26,
+          "billed_cu": 0.94,
+          "evidence_file": "docs/evidence/wave2_rematch_coder30b_clean.json",
+          "notes": "Qwen3-Coder-30B-A3B-Instruct Marlin W4A16 32K clean 14-stream run (245 turns, 130 tool calls, 5 autonomous compactions, 0/14 full pass@1)"
+        },
+        {
+          "run_id": "rematch_card2_abort",
+          "gpu_tier": "L4",
+          "window_utc": "10:51:48Z..10:52:36Z",
+          "balance_before_cu": 2446.03,
+          "balance_after_cu": 2446.03,
+          "billed_cu": 0.0,
+          "evidence_file": "docs/evidence/wave2_rematch_card2.json",
+          "notes": "Fail-fast Qwen3.8-27B-AWQ abort (47.88s, 0.00 CU delta)"
+        }
+      ],
+      "evidence_files": [
+        "docs/evidence/wave2_rematch_card1.json",
+        "docs/evidence/wave2_rematch_card2.json",
+        "docs/evidence/wave2_rematch_card3_dual.json",
+        "docs/evidence/wave2_rematch_coder30b_clean.json"
+      ]
+    },
+    "methodology_notes": [
+      "Raw Wave-1 JSON internal estimated_* fields (e.g., 0.8666, 7.4974, 7.36) were computed inside runner scripts using pre-measurement conservative rates (1.90 CU/hr T4 and 4.50 CU/hr L4) prior to direct measurement of live rates (1.32 CU/hr T4 and 2.73 CU/hr L4). Billed spend (33.61 CU) is authoritative from colab usage balance deltas (2500.00 -> 2466.39).",
+      "In wave2_rematch_card2.json, campaign_initial_balance_cu (2448.92) is a local script configuration parameter only; actual colab usage start and end balances are both 2446.03 CU (0.00 CU delta)."
+    ]
+  },
+  "phase_allocations_cu": {
+    "M1_M3_local": 0.0,
+    "M4_gate_3a": 40.0,
+    "M5_phase_3b": 240.0,
+    "M6_phase_3c": 1320.0,
+    "M7_phase_3d": 400.0,
+    "contingency_reserve": 446.03
+  },
+  "phase_allocations_total_cu": 2446.03,
+  "redaction_audit_summary": {
+    "source_artifact_count": 9,
+    "total_non_string_leaves_preserved_verbatim": 6908,
+    "total_numeric_leaves_preserved_verbatim": 4913,
+    "total_dict_keys_preserved_verbatim": 10436,
+    "total_string_leaves_redacted": 74,
+    "post_redaction_leak_count": 0,
+    "idempotent": true
+  },
+  "redacted_evidence_manifest": [
+    {
+      "file": "docs/evidence/probe_pack_v2.json",
+      "bytes": 193031,
+      "sha256": "b189f95d9b1bc6cbcd00bd4d6274996e3ba23cfc9123ce2bcff144c527c85d8c",
+      "non_string_leaf_count": 604,
+      "numeric_leaf_count": 356,
+      "dict_key_count": 2011,
+      "redacted_string_count": 1
+    },
+    {
+      "file": "docs/evidence/wave1_probe_results_g4.json",
+      "bytes": 75732,
+      "sha256": "1e808143b0c24453d54d7a6079f44067360f1976f073d0e6ba3fa250fa51e5b1",
+      "non_string_leaf_count": 1208,
+      "numeric_leaf_count": 780,
+      "dict_key_count": 1653,
+      "redacted_string_count": 7
+    },
+    {
+      "file": "docs/evidence/wave1_probe_results_l4a.json",
+      "bytes": 51347,
+      "sha256": "79d7d6d4c7385c689e8790d63952d9b564ea1ddc8712684d742168420c69890d",
+      "non_string_leaf_count": 749,
+      "numeric_leaf_count": 426,
+      "dict_key_count": 1060,
+      "redacted_string_count": 16
+    },
+    {
+      "file": "docs/evidence/wave1_probe_results_l4b.json",
+      "bytes": 32714,
+      "sha256": "17273cd8d9948960911420c7bd33a6a61991ab03334987e885a56e98f015084d",
+      "non_string_leaf_count": 482,
+      "numeric_leaf_count": 303,
+      "dict_key_count": 672,
+      "redacted_string_count": 21
+    },
+    {
+      "file": "docs/evidence/wave1_probe_results_t4.json",
+      "bytes": 5082,
+      "sha256": "e3293528c6eddb78afb8d8fe3f6ac03d81da681eba44ef2eb21fb3154a57e6d4",
+      "non_string_leaf_count": 58,
+      "numeric_leaf_count": 24,
+      "dict_key_count": 93,
+      "redacted_string_count": 2
+    },
+    {
+      "file": "docs/evidence/wave2_rematch_card1.json",
+      "bytes": 84772,
+      "sha256": "724c824ae836ded1b472083ab2246f2b16fc9973531465e7a81dd21ca0f69891",
+      "non_string_leaf_count": 1653,
+      "numeric_leaf_count": 1232,
+      "dict_key_count": 2050,
+      "redacted_string_count": 16
+    },
+    {
+      "file": "docs/evidence/wave2_rematch_card2.json",
+      "bytes": 2673,
+      "sha256": "1aa29090f2412143b22e743cd97694718442cf4ec681447c6dd9400c9fc8656a",
+      "non_string_leaf_count": 17,
+      "numeric_leaf_count": 13,
+      "dict_key_count": 37,
+      "redacted_string_count": 3
+    },
+    {
+      "file": "docs/evidence/wave2_rematch_card3_dual.json",
+      "bytes": 61390,
+      "sha256": "614e9499ba003214323f974f6729fa94d2b9e781d664f483263ae87082b39de8",
+      "non_string_leaf_count": 1122,
+      "numeric_leaf_count": 976,
+      "dict_key_count": 1488,
+      "redacted_string_count": 0
+    },
+    {
+      "file": "docs/evidence/wave2_rematch_coder30b_clean.json",
+      "bytes": 63885,
+      "sha256": "b8b24ec23f0cfe99f0ad9b8b403dc85e5f01ee5f31028042609039420986df90",
+      "non_string_leaf_count": 1015,
+      "numeric_leaf_count": 803,
+      "dict_key_count": 1372,
+      "redacted_string_count": 8
+    }
+  ]
+}

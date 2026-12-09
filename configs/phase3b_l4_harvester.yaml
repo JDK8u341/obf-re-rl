@@ -1,0 +1,182 @@
+# Phase 3B/3C — L4 24GB Marlin W4A16 Off-Policy Trajectory Harvester Profile (<= 45.0 CU Cap).
+# Note: Observed Dec 8, 2026 CU/hr rate (L4: 2.73 CU/hr; 2xL4 = 5.46 CU/hr) is an account- and
+# date-specific point-in-time observation, NOT a Google Colab SLA guarantee.
+#
+# Harvests verified S0->S1->S2 Red multi-turn workstation trajectories strictly from `split: train`
+# (never touching `final_held_out`) at 14 concurrent agents per L4 (28 across 2xL4) for RFT and
+# Truncated Importance Sampling (TIS, C=2.0) off-policy replay on G4.
+
+profile_name: phase3b_l4_harvester
+workflow: agentic_re_probe
+backend: colab
+
+hardware:
+  name: colab_l4_24gb_harvester
+  gpu_tier: L4
+  backend_kind: colab
+  vram_gb: 24.0
+  supports_bf16: true
+  supports_fp8: true
+  preferred_dtype: bfloat16
+  default_quantization: awq
+  high_mem: false
+  estimated_cu_per_hour: 2.73
+  max_cu_budget: 45.0
+  max_batch_size: 16
+  max_context_tokens: 32768
+  instances_per_gpu: 1
+  recommended_param_range_b: [3.0, 31.0]
+  metadata:
+    architecture: Ada_Lovelace_sm89
+    phase: M5_M6_l4_harvester
+    notes: "Observed Dec 8, 2026: 2.73 CU/hr on L4 24GB (point-in-time non-SLA observation, NOT a Google Colab SLA guarantee). Marlin W4A16 30B-A3B off-policy trajectory harvester (14 concurrent agents/L4)."
+
+blue_model:
+  model_id: nm-testing/Qwen3-Coder-30B-A3B-Instruct-W4A16-awq
+  display_name: Qwen3-Coder-30B-A3B-W4A16-Harvester
+  family: qwen3_coder_moe
+  params_b: 30.53
+  active_params_b: 3.3
+  architecture: moe
+  dtype: bfloat16
+  quantization: awq
+  max_model_len: 32768
+  supports_thinking: false
+  prompt_strategy: qwen3_coder
+  trust_remote_code: false
+  extra_engine_args:
+    enable_prefix_caching: true
+    max_num_seqs: 16
+
+red_model:
+  model_id: nm-testing/Qwen3-Coder-30B-A3B-Instruct-W4A16-awq
+  display_name: Qwen3-Coder-30B-A3B-W4A16-Harvester
+  family: qwen3_coder_moe
+  params_b: 30.53
+  active_params_b: 3.3
+  architecture: moe
+  dtype: bfloat16
+  quantization: awq
+  max_model_len: 32768
+  supports_thinking: false
+  prompt_strategy: qwen3_coder
+  trust_remote_code: false
+  extra_engine_args:
+    enable_prefix_caching: true
+    max_num_seqs: 16
+
+verifier:
+  base_url: http://127.0.0.1:8787
+  timeout_sec: 120.0
+  enable_sanitizers: true
+  verify_timeout_sec: 5.0
+  toolchain: x86_64_clang18_obfpass
+  sandbox_backend: seccomp_rlimit
+
+colab:
+  colab_bin: colab
+  worker_id: l4_harvester
+  execution_mode: managed
+  keep_session_alive: true
+  engine: vllm
+  trainer_engine: peft
+  min_balance_cu: 25.0
+  timeout_sec: 1800.0
+  gpu_memory_utilization: 0.90
+  instances_per_gpu: 1
+  vllm_base_port: 8000
+  use_persistent_vllm_server: true
+  max_num_seqs: 16
+  enable_prefix_caching: true
+  session_prefix: obf-re-rl-l4h
+  remote_work_dir: /content/obf_re_rl
+  reuse_session_for_training: false
+  vram_release_threshold_mib: 500
+  use_vllm_sleep_mode: false
+  max_503_retries: 2
+
+openai_compat:
+  base_url: http://127.0.0.1:8000/v1
+  api_key_env: OPENAI_API_KEY
+  timeout_sec: 240.0
+  max_retries: 3
+  retry_backoff_sec: 1.0
+  max_concurrency: 14
+
+generation:
+  temperature: 0.7
+  top_p: 0.95
+  max_tokens: 10240
+  seed: 2026
+
+perturbation:
+  enabled: true
+  seed: 2026
+  profile: medium
+  max_edits: 6
+
+grpo:
+  enabled: false
+  trainer_backend: noop
+  algorithm: sapo
+  checkpoint_dir: artifacts/harvester_l4_unused
+  hall_of_fame_dir: artifacts/harvester_l4_hof_unused
+
+agentic:
+  max_steps: 32
+  probe_budget: 64
+  tool_timeout_sec: 15.0
+  session_ttl_sec: 1800.0
+  submit_grace_sec: 30.0
+  grace_period_finalize_sec: 45.0
+  urgent_warning_sec: 60.0
+  urgent_warning_pct: 0.25
+  time_budget_policy:
+    easy_sec: 240.0
+    medium_sec: 420.0
+    hard_sec: 600.0
+    extreme_sec: 900.0
+    submit_grace_sec: 30.0
+  enable_context_compaction: true
+  compact_trigger_ratio: 0.75
+  compact_stage_b_ratio: 0.65
+  compact_keep_recent_turns: 2
+  max_concurrent_episodes: 14
+  context_safety_margin_tokens: 1024
+  min_turn_max_tokens: 512
+  blue_mode: pass_pipeline
+  prune_prior_thoughts: false
+  max_tool_output_chars: 16384
+  output_dir: artifacts/harvester_l4
+  default_pass_pipeline:
+    toolchain: x86_64_clang18_obfpass
+    pipeline_stage: optimizer_last
+    seed: 2026
+    max_text_ratio: 8.0
+    passes:
+      - name: mba_sub
+        enabled: true
+        params: {prob: 0.35, depth: 1, opaque_zero: 1}
+      - name: const_enc
+        enabled: true
+        params: {prob: 0.4, steps: 1, mode: affine, arg_mix: 0}
+      - name: bcf
+        enabled: true
+        params: {prob: 0.2, junk: 3}
+      - name: cff
+        enabled: true
+        params: {prob: 1.0, min_blocks: 2, split_straight: 1}
+
+probe:
+  roles: [red]
+  split: train
+  exclude_splits: [final_held_out]
+  num_tasks: 58
+  samples_per_task: 4
+  fuzz_count: 48
+  output_dir: artifacts/harvester_l4
+
+metadata:
+  campaign_phase: M5_M6_l4_harvester
+  budget_cap_cu: 45.0
+  off_policy_tis_clip_c: 2.0

@@ -1426,6 +1426,34 @@ class AsyncREAgentRunner:
                 except TimeoutError:
                     timed_out = True
                     break
+                except Exception as gen_exc:
+                    if "maximum context length" in str(gen_exc).lower():
+                        # Emergency compaction recovery if real tokenizer exceeded conservative estimate
+                        ctx.compact_stage_a_prune_observations(turn_index=turn_idx)
+                        await ctx.compact_stage_b_llm_fold(
+                            _llm_fold_callback,
+                            remaining_sec=max(0.0, deadline - time.monotonic()),
+                            time_budget_sec=time_budget_sec,
+                            difficulty_tier=difficulty_tier,
+                            turn_index=turn_idx + 1,
+                            remaining_probes=remaining_probes,
+                            probe_budget=session_resp.probe_budget,
+                        )
+                        remaining_sec = max(0.0, deadline - time.monotonic())
+                        if remaining_sec <= 0.0:
+                            timed_out = True
+                            break
+                        retry_max_tok = ctx.compute_dynamic_max_tokens(
+                            configured_max_tokens=self.config.generation.max_tokens
+                        )
+                        req = req.model_copy(update={"messages": list(ctx.messages), "max_tokens": retry_max_tok})
+                        try:
+                            resp = await dispatcher.generate(req, timeout_sec=remaining_sec)
+                        except TimeoutError:
+                            timed_out = True
+                            break
+                    else:
+                        raise
 
                 tel = self._extract_telemetry(resp)
                 total_prompt_tokens += int(tel["prompt_tokens"])
@@ -1446,11 +1474,16 @@ class AsyncREAgentRunner:
                     else trace_from_text
                 )
 
-                asst_msg_content = completion
-                if ag_cfg.prune_prior_thoughts and last_trace and "<think>" in completion:
-                    asst_msg_content = completion.split("</think>", 1)[-1].strip() or completion
+                full_completion = (
+                    f"<think>\n{last_trace}\n</think>\n{completion}".strip()
+                    if (last_trace and "<think>" not in completion.lower())
+                    else completion
+                )
+                asst_msg_content = full_completion
+                if ag_cfg.prune_prior_thoughts and last_trace and "<think>" in full_completion.lower():
+                    asst_msg_content = completion or full_completion.split("</think>", 1)[-1].strip()
                 ctx.append_assistant_turn(
-                    completion,
+                    full_completion,
                     prompt_content=asst_msg_content,
                     turn_index=turn_idx + 1,
                 )
@@ -1693,13 +1726,25 @@ class AsyncREAgentRunner:
                 )
                 ctx.append_tool_observation("orchestrator", reminder, turn_index=turn_idx + 1)
 
-            # Grace-period auto-finalization: never discard a working verified C draft on timeout!
+            # Grace-period auto-finalization: never discard a working verified C draft on timeout,
+            # and NEVER feed a raw `<tool_call>` JSON payload to clang as candidate C!
             if not recovered_c:
                 if ctx.best_draft.c_code:
                     recovered_c = ctx.best_draft.c_code
                     auto_submitted = True
+                elif latest_disk_draft and task.exported_symbol in latest_disk_draft:
+                    recovered_c = latest_disk_draft
+                    auto_submitted = True
                 elif last_completion:
-                    _, recovered_c = strategy.extract_code(last_completion)
+                    _, candidate_extracted = strategy.extract_code(last_completion)
+                    stripped = (candidate_extracted or "").lstrip()
+                    if (
+                        stripped
+                        and not stripped.startswith("<tool_call>")
+                        and "<tool_call>" not in stripped
+                        and task.exported_symbol in stripped
+                    ):
+                        recovered_c = candidate_extracted
                     if timed_out:
                         auto_submitted = True
 

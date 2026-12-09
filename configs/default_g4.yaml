@@ -1,7 +1,8 @@
-# Flagship Colab Pro+ G4 (NVIDIA RTX PRO 6000 Blackwell, 96GB GDDR7, sm_120, 12.35 CU/hr live-verified) profile.
+# Flagship Colab Pro+ G4 (NVIDIA RTX PRO 6000 Blackwell, 96GB GDDR7, sm_120, 12.35 CU/hr observed Dec 8, 2026) profile.
+# Note: Observed CU/hr rates are account- and date-specific point-in-time observations (NOT Google Colab SLA guarantees).
 #
 # Real-World Time-Budgeted, Max-Context (64K-128K), Context-Compacting, Multi-Instance Concurrent RE Workstation:
-#   - 94.97 GiB usable ECC GDDR7 + ~176 GB DDR5 host RAM at 12.35 CU/hr (cheaper than A100-80GB's 13.10 CU/hr!).
+#   - 94.97 GiB usable ECC GDDR7 + ~176 GB DDR5 host RAM at 12.35 CU/hr observed Dec 8, 2026 (vs A100-80GB's 13.10 CU/hr).
 #   - Native BF16 + FP8 + FP4 Tensor Cores; deterministic 96 GB allocation (no A100 40/80GB lottery).
 #   - Automatic fallback_gpu_tier: A100_80GB if G4 returns HTTP 400/412/503 scarcity.
 #   - Full Open Context:
@@ -39,7 +40,7 @@ hardware:
   recommended_param_range_b: [14.0, 36.0]
   metadata:
     architecture: Blackwell_sm120
-    notes: "Live-verified 12.35 CU/hr, 94.97 GiB GDDR7 ECC; 64K-128K open context, kv_cache_dtype=auto (BF16), max_num_seqs=64 standard / 32 hybrid Mamba, supports instances_per_gpu=1..3."
+    notes: "Observed Dec 8, 2026: 12.35 CU/hr (point-in-time non-SLA observation, NOT a Google Colab SLA guarantee), 94.97 GiB GDDR7 ECC; 64K-128K open context, kv_cache_dtype=auto (BF16), max_num_seqs=64 standard / 32 hybrid Mamba, supports instances_per_gpu=1..3."
 
 blue_model:
   model_id: Qwen/Qwen3.6-35B-A3B
@@ -122,7 +123,7 @@ verifier:
   sandbox_backend: seccomp_rlimit
 
 colab:
-  colab_bin: /home/antigravity/.local/bin/colab
+  colab_bin: colab
   worker_id: g4_main
   fallback_gpu_tier: A100_80GB
   execution_mode: managed
@@ -146,6 +147,10 @@ colab:
     - unsloth
   session_prefix: obf-re-rl-g4
   remote_work_dir: /content/obf_re_rl
+  reuse_session_for_training: true
+  vram_release_threshold_mib: 500
+  use_vllm_sleep_mode: false
+  max_503_retries: 2
 
 openai_compat:
   base_url: http://127.0.0.1:8000/v1

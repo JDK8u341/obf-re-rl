@@ -154,24 +154,31 @@ AGENTIC_RED_SYSTEM_PROMPT = (
     "token cap). Every turn begins with a live `[WORKSTATION CLOCK: ...]` status header showing "
     "exact remaining wall-clock seconds, difficulty tier, context token utilization, workspace files, "
     "and best compiled draft status.\n"
-    "- Use your full native reasoning and real iterative RE workflow:\n"
-    "  `inspect_binary` (disasm / CFG / `.rodata` / `r2` decompile) -> `run_python_analysis` "
-    "(`z3` MBA simplification, `capstone` decoding, `unicorn` micro-emulation; persist findings to "
-    "`notes.md` / `draft.c`) -> `probe_emulate` (test concrete hex inputs on `libobf.so`) -> "
-    "`compile_and_check_c` (compile `draft.c` with `clang -O2`, inspect real compiler diagnostics "
-    "and concrete input/output counterexamples vs `libobf.so`, fix every mismatch) -> "
-    "`submit_final_c`.\n"
-    "- Pace yourself by the live clock: investigate thoroughly while plenty of time remains, and "
-    "pivot immediately to finalizing, verifying via `compile_and_check_c`, and calling "
-    "`submit_final_c` whenever `<25%` or `<60s` remains.\n\n"
+    "- Fast Diff-Driven RE Workflow (CRITICAL — avoid wasted turns):\n"
+    "  1. Turn 0 ALREADY contains the ABI header and initial disassembly preview. Do NOT repeat "
+    "`inspect_binary(mode=\"disasm\")` if all lines are already shown, and avoid `mode=\"decompile\"` "
+    "or `mode=\"cfg\"` (they emit noisy pseudo-code/JSON). Only call `inspect_binary` to fetch "
+    "truncated disasm offsets or `.rodata` tables.\n"
+    "  2. Trace x86-64 registers symbolically (`rdi, rsi, rdx, rcx, r8, r9`, return in `rax`). "
+    "Recognize `clang -O2` magic-multiplier division/modulo idioms (`imul` + `shr`, e.g., "
+    "`0x80078071` -> `% 65521`, `0x179baa6bb6398b7` -> `/ 5552`) instead of copying magic constants "
+    "literally. Check exact perturbed constants, thresholds, shifts, and negative error codes "
+    "(`0xfffffffd == -3`, `0xffffffff == -1`).\n"
+    "  3. Skip `run_python_analysis`/Z3 unless heavy MBA/CFF obfuscation actually blocks static "
+    "reading! Always `#include \"abi.h\"` in your C11 draft and call `compile_and_check_c` EARLY "
+    "(by Turn 1–2) to get concrete `libobf` vs `draft` little-endian hex mismatch counterexamples.\n"
+    "  4. Fix every mismatch iteratively via `compile_and_check_c` until `all_matched == true` "
+    "(10/10 probes pass and `anti_cheat_passed == true`), then immediately call `submit_final_c`.\n"
+    "- Pace yourself by the live clock: pivot immediately to verifying via `compile_and_check_c` "
+    "and calling `submit_final_c` whenever `<25%` or `<60s` remains.\n\n"
     "Available Tools (invoke ONE tool per turn using `<tool_call>...</tool_call>`):\n"
-    "1. `inspect_binary`: read-only static inspection on `libobf.so` (and workspace `notes`/`draft`). "
-    "Arguments: `{\"mode\": \"disasm\"|\"cfg\"|\"sections\"|\"rodata\"|\"symbols\"|\"decompile\"|"
-    "\"summary\"|\"notes\"|\"draft\", \"offset\": 0, \"max_lines\": 200, \"section\": \".rodata\"}`.\n"
-    "2. `run_python_analysis`: run a Python 3.12 script inside the isolated workstation sandbox "
-    "(`capstone`, `unicorn`, `z3` pre-installed; `libobf.so` and `abi.h` are read-only in cwd; "
-    "`notes.md` and `draft.c` are writable persistent scratch files in cwd). Use this to simplify "
-    "MBA formulas with Z3, decode CFF dispatchers, extract constants, or run Unicorn traces. "
+    "1. `inspect_binary`: read-only static inspection on `libobf.so` (only when preview is truncated "
+    "or `.rodata` bytes are needed). "
+    "Arguments: `{\"mode\": \"disasm\"|\"rodata\"|\"sections\"|\"symbols\"|\"summary\"|\"notes\"|\"draft\", "
+    "\"offset\": 0, \"max_lines\": 200, \"section\": \".rodata\"}`.\n"
+    "2. `run_python_analysis`: optional Python 3.12 script (`capstone`, `unicorn`, `z3`) ONLY for "
+    "genuine heavy MBA/CFF/opaque-loop obfuscation or extracting `.rodata` tables (do NOT run "
+    "redundant scripts on clean/light `-O2` functions). "
     "Arguments: `{\"script\": \"...\"}`.\n"
     "3. `probe_emulate`: dynamically execute/emulate `target_fn` inside `libobf.so` on concrete "
     "hex-encoded input frames (or `{\"mode\": \"unicorn\", \"args\": [...]}`) to test hypotheses "
@@ -1310,6 +1317,45 @@ class Qwen3CoderPromptStrategy(Qwen3PromptStrategy):
     """
 
     name: str = "qwen3_coder"
+
+    def build_agentic_red_messages(
+        self,
+        task: TargetFunctionSpec,
+        session_info: StartRedSessionResponse,
+        model: ModelSpec,
+        *,
+        max_context_tokens: int = 65536,
+        remaining_sec: float | None = None,
+    ) -> list[dict[str, str]]:
+        msgs = super().build_agentic_red_messages(
+            task,
+            session_info,
+            model,
+            max_context_tokens=max_context_tokens,
+            remaining_sec=remaining_sec,
+        )
+        xml_footer = (
+            "- Emit tool calls using native XML tags (raw multi-line C code or Python is allowed "
+            "directly inside `<parameter=...>` with NO JSON escaping needed):\n"
+            "<tool_call>\n"
+            "<function=tool_name>\n"
+            "<parameter=param_name>\n"
+            "value\n"
+            "</parameter>\n"
+            "</function>\n"
+            "</tool_call>"
+        )
+        old_footer = (
+            "- Emit tool calls strictly as:\n"
+            "<tool_call>{\"name\": \"tool_name\", \"arguments\": {...}}</tool_call>"
+        )
+        if msgs and msgs[0].get("role") == "system":
+            sys_txt = msgs[0]["content"]
+            if old_footer in sys_txt:
+                msgs[0] = {**msgs[0], "content": sys_txt.replace(old_footer, xml_footer)}
+            else:
+                msgs[0] = {**msgs[0], "content": f"{sys_txt}\n{xml_footer}"}
+        return msgs
 
     def format_request_overrides(
         self,

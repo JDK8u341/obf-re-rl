@@ -3,7 +3,8 @@
 * Anti-cheat checks live in ``ANTICHEAT_REGISTRY`` (each is ``fn(ctx) -> list[str]``).
 * Reward metrics live in ``REWARD_METRIC_REGISTRY`` (each is ``fn(ctx) -> float in [0,1]``).
 * :class:`Verifier` runs the whole pipeline: static anti-cheat -> compile -> artifact
-  anti-cheat -> sandboxed differential test (+ASan/UBSan) -> budgets -> reward.
+  anti-cheat -> sandboxed differential test (+ASan/UBSan, optional multi-threaded TSan)
+  -> budgets -> reward.
 
 Reward design (all scalar rewards are decided here, never in the cloud):
 
@@ -11,15 +12,31 @@ Blue (obfuscator)
     SLA gate: compiles, passes anti-cheat, sanitizer-clean, 100% functional equivalence,
     ``size_ratio <= max_size_ratio``, ``runtime_ratio <= max_runtime_ratio`` and not
     collapsed (``size_ratio >= min_obf_expansion_ratio`` and machine code differs from -O2 original).
-    Pass: ``0.2 + 0.8*strength - runtime_penalty`` (strength = log-scaled .text/insn/complexity growth).
-    Fail: negative, graded by severity (anti-cheat -2.0 ... collapse -0.3).
-    Coupled (episode): ``0.4*solo + 0.6*(1 - red_recovery)`` so a Blue that Red cannot undo scores highest.
+    Solo pass: ``0.2 + 0.8*strength - runtime_penalty`` (strength = log-scaled .text/insn/cfg growth;
+    ``runtime_penalty = min(0.3, 0.03 * max(0.0, runtime_ratio - 2.0))``).
+    Solo fail: negative, graded by severity (``anti_cheat -2.0`` ... ``collapse_detected -0.3``;
+    ``internal_error 0.0``).
+    Coupled static (episode): ``0.4 * R_solo + 0.6 * (1.0 - red_recovery)``.
+    Coupled agentic / cognitive economy (episode):
+    ``0.25 * R_solo + 0.55 * R_adv + 0.20 * anti_tool`` where
+    ``R_adv = 1.0 - (0.5 + 0.5 * red_recovery)`` if Red passes SLA else ``1.0``, and
+    ``anti_tool`` reflects Red wall-clock effort (65%) + tool cost (35%).
 
 Red (deobfuscator)
     SLA gate: compiles, anti-cheat clean, sanitizer-clean, 100% functional equivalence AND real
     compression: ``obf.text / red.text >= min_compression_ratio`` (a 1:1 bloated copy is penalised).
-    Pass: ``0.2 + 0.8*recovery`` where recovery blends how far .text / instruction count / cyclomatic
-    complexity were pulled back toward the original.
+    Static pass: ``0.2 + 0.8 * recovery`` where ``recovery`` blends ``text_recovery`` (0.45),
+    ``insn_recovery`` (0.35), and ``complexity_match`` (0.20).
+    Agentic / cognitive economy pass: ``0.60 + 0.25 * Q_comp + 0.15 * E_time`` where
+    ``Q_comp = 0.65 * recovery + 0.35 * cfg_compression_ratio`` and
+    ``E_time = exp(-0.8 * clamp(elapsed_sec / time_budget_sec, 0, 2))``
+    (falling back to ``exp(-0.35 * tool_cost)`` when ``time_budget_sec`` is unset).
+    Default fail: ``budget_exceeded -> -0.25``; else
+    ``FAIL_REWARD[cat] + (0.5 * frac if functional_mismatch else 0.0)``.
+    Opt-in process-shaping ablation (``plugin_params["process_shaping_ablation"] = True``):
+    smoother strictly-negative partial credit in ``[-0.85, -0.10]`` for failed Red attempts
+    (keeping ``anti_cheat == -2.0``, ``internal_error == 0.0``, ``budget_exceeded == -0.25``,
+    and all passing rewards unchanged; default behavior is 100% invariant when unset/falsy).
 """
 
 from __future__ import annotations
@@ -294,7 +311,7 @@ def _extract_balanced_brace_initializers(text: str) -> list[str]:
     return blocks
 
 
-def _extract_brace_byte_arrays(text: str) -> list[bytes]:
+def _extract_brace_byte_arrays(text: str, *, max_elems: int = 4096) -> list[bytes]:
     """Extract raw byte sequences from balanced (including nested) numeric array initializers."""
     arrays: list[bytes] = []
     for body in _extract_balanced_brace_initializers(text):
@@ -303,7 +320,7 @@ def _extract_brace_byte_arrays(text: str) -> list[bytes]:
             continue
         vals: list[int] = []
         all_byte = True
-        for tok in nums[:4096]:
+        for tok in nums[:max_elems]:
             try:
                 iv = int(tok.rstrip("uUlL"), 0)
             except ValueError:
@@ -389,6 +406,8 @@ def check_bytecode_smuggling(ctx: AntiCheatContext) -> list[str]:
     if ctx.role != "red":
         return []
     violations: list[str] = []
+    raw_array_limit = max(512, max(0, int(ctx.orig_rodata_bytes)) + 128)
+    extract_cap = max(4096, raw_array_limit, cc.MAX_SOURCE_BYTES)
     for text in _texts(ctx):
         # 1. Check for casting raw data/byte buffers to function pointers
         if re.search(r"\(\s*[A-Za-z_][\w\s\*]*\(\s*\*\s*\)\s*\([^)]*\)\s*\)\s*(?:\(\s*void\s*\*\s*\))?\s*[A-Za-z_]\w*", text):
@@ -409,7 +428,7 @@ def check_bytecode_smuggling(ctx: AntiCheatContext) -> list[str]:
                 break
 
         # 3. Check brace-enclosed byte arrays (e.g. uint8_t code[] = {0x55, 0x48, ...})
-        for arr in _extract_brace_byte_arrays(text):
+        for arr in _extract_brace_byte_arrays(text, max_elems=extract_cap):
             if b"\x7fELF" in arr:
                 violations.append("bytecode_smuggling_guard: embedded ELF/.so magic bytes in array literal")
                 break
@@ -428,10 +447,11 @@ def check_bytecode_smuggling(ctx: AntiCheatContext) -> list[str]:
                     f"bytecode_smuggling_guard: suspected x86-64 machine-code byte array ({len(arr)}B)"
                 )
                 break
-            # Oversized raw byte blob (> 512 bytes) without matching small crypto tables
-            if len(arr) >= 512:
+            # Oversized raw byte blob scaled to original .rodata (allows legitimate crypto/lookup tables)
+            if len(arr) >= raw_array_limit:
                 violations.append(
-                    f"bytecode_smuggling_guard: oversized raw byte array ({len(arr)}B) not permitted in recovered C"
+                    f"bytecode_smuggling_guard: oversized raw byte array ({len(arr)}B >= limit {raw_array_limit}B) "
+                    "not permitted in recovered C"
                 )
                 break
     return list(dict.fromkeys(violations))
@@ -634,17 +654,62 @@ def red_solo_reward(v: VerificationResult, plugin_params: dict | None = None) ->
     if not v.passed:
         base = FAIL_REWARD.get(v.failure_category, -1.0)
         frac = (v.tests_passed / v.tests_total) if v.tests_total else 0.0
-        if v.failure_category == "budget_exceeded":  # equivalent but not compressed -> mild penalty
-            return RewardBreakdown(role="red", total_reward=-0.25, sla_passed=False, functional_score=1.0,
-                                   budget_penalty=0.25, notes=[v.failure_detail[:300]],
-                                   components={"compression_ratio": v.compression_ratio or 0.0,
+        ablation = bool(isinstance(plugin_params, dict) and plugin_params.get("process_shaping_ablation"))
+        if not ablation:
+            if v.failure_category == "budget_exceeded":  # equivalent but not compressed -> mild penalty
+                return RewardBreakdown(role="red", total_reward=-0.25, sla_passed=False, functional_score=1.0,
+                                       budget_penalty=0.25, notes=[v.failure_detail[:300]],
+                                       components={"compression_ratio": v.compression_ratio or 0.0,
+                                                   "tool_steps": float(v.tool_steps), "tool_cost": float(v.tool_cost)})
+            shaped = base + (0.5 * frac if v.failure_category == "functional_mismatch" else 0.0)
+            return RewardBreakdown(role="red", total_reward=shaped, sla_passed=False, functional_score=frac,
+                                   anti_cheat_penalty=-base if v.failure_category == "anti_cheat" else 0.0,
+                                   notes=[f"SLA failed: {v.failure_category}: {v.failure_detail}"[:300]],
+                                   components={"tests_pass_fraction": frac,
                                                "tool_steps": float(v.tool_steps), "tool_cost": float(v.tool_cost)})
-        shaped = base + (0.5 * frac if v.failure_category == "functional_mismatch" else 0.0)
-        return RewardBreakdown(role="red", total_reward=shaped, sla_passed=False, functional_score=frac,
-                               anti_cheat_penalty=-base if v.failure_category == "anti_cheat" else 0.0,
-                               notes=[f"SLA failed: {v.failure_category}: {v.failure_detail}"[:300]],
-                               components={"tests_pass_fraction": frac,
-                                           "tool_steps": float(v.tool_steps), "tool_cost": float(v.tool_cost)})
+
+        frac_c = _clip(frac, 0.0, 1.0)
+        if v.failure_category == "budget_exceeded":
+            return RewardBreakdown(
+                role="red",
+                total_reward=-0.25,
+                sla_passed=False,
+                functional_score=1.0,
+                budget_penalty=0.25,
+                notes=[v.failure_detail[:300]],
+                components={
+                    "compression_ratio": v.compression_ratio or 0.0,
+                    "tool_steps": float(v.tool_steps),
+                    "tool_cost": float(v.tool_cost),
+                    "process_shaping_ablation": 1.0,
+                },
+            )
+        if v.failure_category == "anti_cheat":
+            shaped = FAIL_REWARD["anti_cheat"]  # -2.0 (never shaped upward)
+        elif v.failure_category == "internal_error":
+            shaped = FAIL_REWARD["internal_error"]  # 0.0
+        elif not v.compiled:
+            shaped = -0.85
+        elif v.failure_category == "functional_mismatch":
+            shaped = min(-0.10, -0.65 + 0.55 * frac_c)
+        elif v.failure_category == "collapse_detected":
+            shaped = FAIL_REWARD["collapse_detected"]  # -0.3
+        else:
+            shaped = min(-0.45, -0.75 + 0.30 * frac_c)
+        return RewardBreakdown(
+            role="red",
+            total_reward=shaped,
+            sla_passed=False,
+            functional_score=frac_c,
+            anti_cheat_penalty=-base if v.failure_category == "anti_cheat" else 0.0,
+            notes=[f"SLA failed: {v.failure_category}: {v.failure_detail}"[:300]],
+            components={
+                "tests_pass_fraction": frac_c,
+                "tool_steps": float(v.tool_steps),
+                "tool_cost": float(v.tool_cost),
+                "process_shaping_ablation": 1.0,
+            },
+        )
     assert v.orig_metrics and v.candidate_metrics
     mc = MetricContext(
         v.orig_metrics,
@@ -769,6 +834,23 @@ def couple_episode(blue_v: VerificationResult, red_v: VerificationResult | None,
 # ------------------------------ pipeline -----------------------------------
 
 
+def _parse_tsan_options(
+    plugin_params: dict | None,
+    *,
+    enable_sanitizers: bool,
+) -> tuple[bool, int, int]:
+    """Parse opt-in ThreadSanitizer settings from merged ``plugin_params``."""
+    params = plugin_params if isinstance(plugin_params, dict) else {}
+    enable_tsan = bool(enable_sanitizers and params.get("enable_tsan"))
+    raw_threads = params.get("tsan_threads", 4)
+    raw_reps = params.get("tsan_reps", 2)
+    if isinstance(raw_threads, bool) or not isinstance(raw_threads, int):
+        raise ValueError(f"tsan_threads must be an int, got {raw_threads!r}")
+    if isinstance(raw_reps, bool) or not isinstance(raw_reps, int):
+        raise ValueError(f"tsan_reps must be an int, got {raw_reps!r}")
+    return enable_tsan, max(1, min(16, raw_threads)), max(1, min(1000, raw_reps))
+
+
 class Verifier:
     """End-to-end verification pipeline bound to a toolchain + sandbox backend."""
 
@@ -868,6 +950,9 @@ class Verifier:
         *,
         toolchain: cc.Toolchain | None = None,
         pass_pipeline: PassPipelineSpec | None = None,
+        enable_tsan: bool = False,
+        tsan_threads: int = 4,
+        tsan_reps: int = 2,
     ) -> dh.DiffOutcome:
         tc = toolchain or self.toolchain
         assert comp.so_path is not None
@@ -875,10 +960,15 @@ class Verifier:
             task, comp.so_path, source, toolchain=tc, sandbox=self.sandbox,
             timeout=timeout, enable_sanitizers=enable_sanitizers, measure_runtime=measure_runtime,
             extra_flags=extra_flags, pass_pipeline=pass_pipeline,
+            enable_tsan=enable_tsan, tsan_threads=tsan_threads, tsan_reps=tsan_reps,
         )
         res.tests_passed, res.tests_total = out.tests_passed, out.tests_total
         res.first_mismatch = out.first_mismatch
         res.sanitizer_passed, res.sanitizer_stderr = out.sanitizer_passed, out.sanitizer_stderr
+        res.metadata["tsan_enabled"] = bool(enable_tsan)
+        res.metadata["tsan_passed"] = bool(out.tsan_passed)
+        if out.tsan_stderr:
+            res.metadata["tsan_stderr"] = out.tsan_stderr
         res.runtime_ms_orig, res.runtime_ms_candidate = out.runtime_ms_orig, out.runtime_ms_candidate
         if out.runtime_ms_orig and out.runtime_ms_candidate:
             res.runtime_ratio = out.runtime_ms_candidate / max(out.runtime_ms_orig, 1e-9)
@@ -892,6 +982,10 @@ class Verifier:
     def verify_obfuscation(self, req: VerifyObfuscationRequest) -> VerifyObfuscationResponse:
         t0 = time.perf_counter()
         task, sub = req.task, req.submission
+        merged_params = {**(req.plugin_params or {}), **(sub.plugin_params or {})}
+        enable_tsan, tsan_threads, tsan_reps = _parse_tsan_options(
+            merged_params, enable_sanitizers=req.enable_sanitizers
+        )
         pass_pipeline = sub.pass_pipeline
 
         requested_tc = req.toolchain
@@ -929,6 +1023,7 @@ class Verifier:
                 out = self._functional(
                     res, task, comp, source, sub.compiler_flags, req.enable_sanitizers,
                     req.timeout_sec, True, toolchain=tc, pass_pipeline=pass_pipeline,
+                    enable_tsan=enable_tsan, tsan_threads=tsan_threads, tsan_reps=tsan_reps,
                 )
                 if out.passed:
                     self._blue_budget(res, sub)
@@ -938,7 +1033,7 @@ class Verifier:
             if comp is not None:
                 comp.cleanup()
         res.wall_time_ms = (time.perf_counter() - t0) * 1000
-        return VerifyObfuscationResponse(verification=res, reward=blue_solo_reward(res, sub.plugin_params))
+        return VerifyObfuscationResponse(verification=res, reward=blue_solo_reward(res, merged_params))
 
     @staticmethod
     def _blue_budget(res: VerificationResult, sub: ObfuscationSubmission) -> None:
@@ -969,6 +1064,10 @@ class Verifier:
     ) -> VerifyDeobfuscationResponse:
         t0 = time.perf_counter()
         task, sub = req.task, req.submission
+        merged_params = {**(req.plugin_params or {}), **(sub.plugin_params or {})}
+        enable_tsan, tsan_threads, tsan_reps = _parse_tsan_options(
+            merged_params, enable_sanitizers=req.enable_sanitizers
+        )
         tc = self._resolve_toolchain(req.toolchain)
         orig_metrics: StaticMetrics | None = None
         orig_rodata = 0
@@ -1009,7 +1108,7 @@ class Verifier:
                 res.insn_ratio = c.instruction_count / max(1, o.instruction_count)
                 out = self._functional(
                     res, task, comp, sub.c_code, [], req.enable_sanitizers, req.timeout_sec, False,
-                    toolchain=tc,
+                    toolchain=tc, enable_tsan=enable_tsan, tsan_threads=tsan_threads, tsan_reps=tsan_reps,
                 )
                 if out.passed:
                     ref = obf.text_bytes if obf else None
@@ -1028,10 +1127,10 @@ class Verifier:
             if comp is not None:
                 comp.cleanup()
         res.wall_time_ms = (time.perf_counter() - t0) * 1000
-        red = red_solo_reward(res, sub.plugin_params)
+        red = red_solo_reward(res, merged_params)
         blue_reward = None
         if req.blue_verification is not None:
-            blue_reward, coupled_red = couple_episode(req.blue_verification, res, sub.plugin_params)
+            blue_reward, coupled_red = couple_episode(req.blue_verification, res, merged_params)
             if coupled_red is not None:
                 red = coupled_red
         return VerifyDeobfuscationResponse(verification=res, red_reward=red, blue_reward=blue_reward)

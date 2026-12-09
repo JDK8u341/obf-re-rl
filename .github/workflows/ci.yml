@@ -1,0 +1,116 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint-and-cpu-tests:
+    name: Lint, Config Schema & Pure-CPU Tests (0 CU)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install CPU PyTorch and dev/cloud extras
+        run: |
+          python -m pip install --upgrade pip
+          pip install --index-url https://download.pytorch.org/whl/cpu torch
+          pip install -e ".[dev,cloud]"
+
+      - name: Run Ruff lint checks
+        run: ruff check src tests
+
+      - name: Validate all YAML configs, plugin registries & pass pipelines
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+
+          import obf_re_rl.cloud
+          import obf_re_rl.cloud.arch_mods
+          import obf_re_rl.orchestrator.loop
+          import obf_re_rl.verifier.llvm_passes
+          from obf_re_rl.orchestrator.config import load_config
+          from obf_re_rl.registry import (
+              ARCH_MOD_REGISTRY,
+              INFERENCE_BACKEND_REGISTRY,
+              PROMPT_STRATEGY_REGISTRY,
+              TRAINER_BACKEND_REGISTRY,
+              WORKFLOW_REGISTRY,
+          )
+          from obf_re_rl.verifier.llvm_passes import serialize_pass_pipeline
+
+          cfgs = sorted(Path("configs").glob("*.yaml"))
+          assert len(cfgs) >= 10, f"Expected >= 10 YAML configs, found {len(cfgs)}"
+          for path in cfgs:
+              cfg = load_config(path)
+              assert cfg.backend in INFERENCE_BACKEND_REGISTRY, f"{path}: unregistered backend {cfg.backend!r}"
+              assert cfg.grpo.trainer_backend in TRAINER_BACKEND_REGISTRY, (
+                  f"{path}: unregistered trainer_backend {cfg.grpo.trainer_backend!r}"
+              )
+              assert cfg.workflow in WORKFLOW_REGISTRY, f"{path}: unregistered workflow {cfg.workflow!r}"
+              assert cfg.blue_model.prompt_strategy in PROMPT_STRATEGY_REGISTRY, (
+                  f"{path}: unregistered blue prompt_strategy {cfg.blue_model.prompt_strategy!r}"
+              )
+              if cfg.red_model is not None:
+                  assert cfg.red_model.prompt_strategy in PROMPT_STRATEGY_REGISTRY, (
+                      f"{path}: unregistered red prompt_strategy {cfg.red_model.prompt_strategy!r}"
+                  )
+              all_mods = list(cfg.blue_model.arch_mods) + (
+                  list(cfg.red_model.arch_mods) if cfg.red_model is not None else []
+              )
+              for mod in all_mods:
+                  assert mod.name in ARCH_MOD_REGISTRY, f"{path}: unregistered arch_mod {mod.name!r}"
+              if cfg.agentic.default_pass_pipeline is not None:
+                  serialize_pass_pipeline(cfg.agentic.default_pass_pipeline)
+          print(f"ALL {len(cfgs)} CONFIGS VALID:", [p.name for p in cfgs])
+          PY
+
+      - name: Run pure-CPU pytest suite (0 CU, no Docker)
+        run: |
+          pytest -q \
+            --ignore=tests/test_verifier_e2e.py \
+            --ignore=tests/test_llvm_passes_tsan.py \
+            --ignore=tests/e2e \
+            -k "not docker"
+
+  linux-verifier-unit-tests:
+    name: Linux Verifier Unit Tests (clang + seccomp, 0 CU)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install Linux C toolchain and libseccomp
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang binutils libseccomp-dev
+
+      - name: Install package with dev and cloud extras
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev,cloud]"
+
+      - name: Run non-Docker Linux verifier tests
+        run: pytest -q tests/test_verifier_e2e.py -k "not docker"

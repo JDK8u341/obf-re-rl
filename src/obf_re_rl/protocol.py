@@ -42,17 +42,51 @@ PrecisionDType = Literal["float16", "bfloat16", "float32", "auto"]
 QuantizationMode = Literal[
     "none", "fp16", "bf16", "fp8", "int8", "nf4", "fp4", "mxfp4", "awq", "gptq"
 ]
-RLAlgorithm = Literal["grpo", "gspo", "dapo", "dr_grpo", "sapo", "sft", "dpo"]
+RLAlgorithm = Literal[
+    "grpo",
+    "gspo",
+    "dapo",
+    "dr_grpo",
+    "sapo",
+    "seq_cispo",
+    "sft",
+    "dpo",
+]
 SUPPORTED_RL_ALGORITHMS: tuple[str, ...] = (
     "grpo",
     "gspo",
     "dapo",
     "dr_grpo",
     "sapo",
+    "seq_cispo",
     "sft",
     "dpo",
 )
 ImportanceSamplingLevel = Literal["token", "sequence"]
+CorpusSplit = Literal["train", "val", "final_held_out"]
+ObfPassRegion = Literal["all", "non_loop", "loops_only", "entry_only"]
+ObfPassStage = Literal["pre_o2", "optimizer_last"]
+PipelineStage = Literal["pre_o2", "post_o2", "optimizer_last", "dual_stage"]
+MAX_PIPELINE_STEPS: int = 12
+SUPPORTED_OBF_PASSES: tuple[str, ...] = (
+    "mba_sub",
+    "const_enc",
+    "bcf",
+    "cff",
+    "ind_br",
+    "bb_split",
+    "inst_sub",
+    "opaque_loop",
+    "stack_alias",
+)
+ARCH_MOD_REPORT_DETAIL_KEYS: tuple[str, ...] = (
+    "logits_identity_verified",
+    "prob_distribution_identity_verified",
+    "max_logit_diff",
+    "max_prob_diff",
+    "new_token_prob_mass",
+    "weights_sha256",
+)
 DifficultyTier = Literal["easy", "medium", "hard", "extreme"]
 DEFAULT_RED_SESSION_TTL_SEC: float = 1800.0
 DEFAULT_RED_MAX_STEPS: int = 32
@@ -298,8 +332,15 @@ class TargetFunctionSpec(ProtocolModel):
     original_c_code: str
     perturbed_c_code: str | None = None
     perturbation: PerturbationSpec | None = None
+    split: CorpusSplit = "train"
+    repo_group: str = ""
+    author_group: str = ""
+    algorithm_family: str = ""
+    base_function: str = ""
+    tags: list[str] = Field(default_factory=list)
+    cfg_profile: dict[str, Any] = Field(default_factory=dict)
     test_vectors: list[TestVector] = Field(default_factory=list)
-    fuzz_count: int = Field(default=32, ge=0)
+    fuzz_count: int = Field(default=48, ge=0)
     fuzz_seed: int = 1337
     orig_metrics: StaticMetrics | None = None
     orig_disassembly: str | None = None
@@ -323,6 +364,8 @@ class ObfPassStep(ProtocolModel):
     name: str
     enabled: bool = True
     params: dict[str, Any] = Field(default_factory=dict)
+    region: ObfPassRegion = "all"
+    stage: ObfPassStage | None = None
 
 
 class PassPipelineSpec(ProtocolModel):
@@ -331,9 +374,19 @@ class PassPipelineSpec(ProtocolModel):
     passes: list[ObfPassStep] = Field(default_factory=list)
     seed: int = 0
     max_text_ratio: float = Field(default=8.0, gt=0.0)
-    pipeline_stage: Literal["pre_o2", "post_o2", "optimizer_last"] = "optimizer_last"
+    pipeline_stage: PipelineStage = "optimizer_last"
     toolchain: str | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _validate_max_enabled_steps(self) -> PassPipelineSpec:
+        enabled_count = sum(1 for step in self.passes if step.enabled)
+        if enabled_count > MAX_PIPELINE_STEPS:
+            raise ValueError(
+                f"PassPipelineSpec has {enabled_count} enabled passes; "
+                f"maximum allowed is {MAX_PIPELINE_STEPS}."
+            )
+        return self
 
 
 class ObfuscationSubmission(ProtocolModel):
@@ -490,7 +543,13 @@ class ArchModSpec(ProtocolModel):
 
 
 class ArchModReport(ProtocolModel):
-    """Audit report returned after applying an ``ARCH_MOD_REGISTRY`` plugin."""
+    """Audit report returned after applying an ``ARCH_MOD_REGISTRY`` plugin.
+
+    Standardized ``details`` keys are listed in :data:`ARCH_MOD_REPORT_DETAIL_KEYS`:
+    ``logits_identity_verified``, ``prob_distribution_identity_verified``,
+    ``max_logit_diff``, ``max_prob_diff``, ``new_token_prob_mass``, and
+    ``weights_sha256``.
+    """
 
     name: str
     applied: bool
@@ -518,6 +577,8 @@ class ModelSpec(ProtocolModel):
     budget_forcing_tokens: int | None = Field(default=None, ge=0)
     prompt_strategy: str = "default"
     lora_adapter_path: str | None = None
+    served_model_name: str | None = None
+    lora_module_name: str | None = None
     arch_mods: list[ArchModSpec] = Field(default_factory=list)
     chat_template: str | None = None
     trust_remote_code: bool = False
@@ -598,7 +659,20 @@ class RolloutSample(ProtocolModel):
     reward_breakdown: RewardBreakdown | None = None
     advantage: float | None = None
     old_logprob_mean: float | None = None
+    split: CorpusSplit | None = None
+    privileged_reference_c: str | None = None
+    suffice_windows: list[dict[str, Any]] = Field(default_factory=list)
+    segment_weighting: Literal["token_proportional", "uniform"] | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _validate_privileged_reference_split(self) -> RolloutSample:
+        if self.privileged_reference_c is not None and self.split != "train":
+            raise ValueError(
+                "privileged_reference_c is strictly forbidden unless split == 'train' "
+                f"(got split={self.split!r})."
+            )
+        return self
 
 
 class RolloutBatch(ProtocolModel):
@@ -620,6 +694,8 @@ class RolloutBatch(ProtocolModel):
     length_norm_mode: Literal["token", "dr_grpo", "sequence"] = "token"
     chunk_size_tokens: int = Field(default=512, ge=1)
     mask_tool_tokens: bool = True
+    split: CorpusSplit | None = None
+    segment_weighting: Literal["token_proportional", "uniform"] = "token_proportional"
     samples: list[RolloutSample] = Field(default_factory=list)
     kl_coef: float = Field(default=0.04, ge=0.0)
     learning_rate: float = Field(default=1e-5, gt=0.0)
@@ -641,13 +717,38 @@ class RolloutBatch(ProtocolModel):
 
     @model_validator(mode="after")
     def _resolve_algorithm_defaults(self) -> RolloutBatch:
-        if self.algorithm == "gspo" and "importance_sampling_level" not in self.model_fields_set:
+        seq_algos = {"gspo", "seq_cispo"}
+        if self.algorithm in seq_algos and "importance_sampling_level" not in self.model_fields_set:
             self.importance_sampling_level = "sequence"
-        is_seq = self.algorithm == "gspo" or self.importance_sampling_level == "sequence"
+        is_seq = self.algorithm in seq_algos or self.importance_sampling_level == "sequence"
         if self.eps_low is None:
             self.eps_low = 3e-4 if is_seq else 0.2
         if self.eps_high is None:
             self.eps_high = 4e-4 if is_seq else 0.2
+        return self
+
+    @model_validator(mode="after")
+    def _validate_split_and_privileged_leakage(self) -> RolloutBatch:
+        if self.split == "final_held_out":
+            raise ValueError(
+                "RolloutBatch cannot use split='final_held_out' for RL training."
+            )
+        for idx, sample in enumerate(self.samples):
+            if sample.split == "final_held_out":
+                raise ValueError(
+                    f"RolloutBatch sample[{idx}] ({sample.sample_id!r}) has forbidden "
+                    "split='final_held_out'."
+                )
+            if sample.privileged_reference_c is not None and sample.split != "train":
+                raise ValueError(
+                    f"RolloutBatch sample[{idx}] ({sample.sample_id!r}) carries "
+                    f"privileged_reference_c with non-train split={sample.split!r}."
+                )
+            if self.split in {"val", "final_held_out"} and sample.privileged_reference_c is not None:
+                raise ValueError(
+                    f"RolloutBatch with split={self.split!r} forbids privileged_reference_c "
+                    f"on sample[{idx}] ({sample.sample_id!r})."
+                )
         return self
 
 
@@ -769,6 +870,13 @@ class TaskSummary(ProtocolModel):
     representation: str = "x86_64_intel_asm"
     task_mode: str = "c_func_deobf"
     source_lines: int = 0
+    split: CorpusSplit = "train"
+    repo_group: str = ""
+    author_group: str = ""
+    algorithm_family: str = ""
+    base_function: str = ""
+    tags: list[str] = Field(default_factory=list)
+    cfg_profile: dict[str, Any] = Field(default_factory=dict)
 
 
 class ListTasksResponse(ProtocolModel):
@@ -783,13 +891,16 @@ class SampleTaskRequest(ProtocolModel):
 
     project: str | None = None
     task_id: str | None = None
+    split: CorpusSplit | None = None
+    exclude_splits: list[CorpusSplit] = Field(default_factory=list)
+    tag: str | None = None
     target_arch: str = "x86_64"
     representation: str = "x86_64_intel_asm"
     task_mode: str = "c_func_deobf"
     toolchain: str | None = None
     perturbation: PerturbationSpec | None = None
     include_orig_disassembly: bool = True
-    fuzz_count: int = Field(default=32, ge=0)
+    fuzz_count: int = Field(default=48, ge=0)
     fuzz_seed: int = 1337
     plugin_params: dict[str, Any] = Field(default_factory=dict)
 

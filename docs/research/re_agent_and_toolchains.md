@@ -1,7 +1,8 @@
 # Binary Reverse Engineering Agents, Obfuscation Toolchains & Self-Play Architecture (`obf-re-rl`, Dec 2026)
 
 > **Scope**: Evidence-based scientific and systems-engineering analysis answering whether pure static obfuscation↔RE self-play cultivates transferable reverse-engineering methodology versus tool utilization & script synthesis, and designing a concrete upgrade path for `obf-re-rl` incorporating real Linux LLVM obfuscation toolchains (Blue) and an air-gapped, anti-cheat-hardened RE tool sandbox (Red).
-> **Target Environment**: Offline Ubuntu 24.04 Docker (`clang` 18, `network_mode: none`, `read_only: true`, non-root `uid 10001`) + decoupled Cloud GPU RL (`obf-re-rl` v1 plugin architecture).
+> **Target Environment**: Offline Ubuntu 24.04 Docker (`clang` 18, `network_mode: none`, `read_only: true`, non-root `uid 10001`) + decoupled Cloud GPU RL (`obf-re-rl` plugin architecture).
+> **Implementation Sync Note (Dec 8, 2026)**: This Dec 2026 design blueprint has been realized and extended across M1–M3: **9** thread-safe ASan/UBSan/TSan-clean LLVM-18 v0.4 passes (`mba_sub`, `const_enc` v2, `bcf` w/ entry-block `alloca`, `cff` w/ `mba_state=1`, `ind_br`, `bb_split`, `inst_sub` w/ `poly_mba`, `opaque_loop`, `stack_alias`; zero SRE-Bench §B.8 anti-agent text notices), **12** typed registries (`ALL_REGISTRIES`), wall-clock `TimeBudgetPolicy` (`240s/420s/600s/900s + 30s grace`), `DEFAULT_RED_PROBE_BUDGET=64` & `MAX_VECTORS_PER_PROBE=16`, `DEFAULT_CHECK_VISIBLE_VECTORS=10`, and the production **3-Mode Heuristic Adversarial Toolchain**. See [`docs/architecture.md`](../architecture.md) and [`docs/roadmap.md`](../roadmap.md).
 
 ---
 
@@ -206,7 +207,7 @@ flowchart TB
     subgraph RedToolZone["Ephemeral Red Tool Sandbox (network_mode: none, uid 10002, seccomp-bpf)"]
         direction TB
         ObfReadOnly["Read-Only Inputs:<br/>stripped libobf.so + abi.h"]
-        Tools["Bounded Tools (Per-Episode Budgets):<br/>r2 (-e cfg.sandbox=true) | Capstone | Z3<br/>Unicorn (count<=50k, max K=8 probes)"]
+        Tools["Bounded Tools (Per-Episode Budgets):<br/>r2 (-e cfg.sandbox=true) | Capstone | Z3<br/>Unicorn (count<=50k, live probe_budget=64, <=16 vecs/call)"]
         ObfReadOnly --> Tools
     end
 
@@ -218,7 +219,7 @@ flowchart TB
 | Attack Vector (How Tool-Augmented Red Could Cheat) | Exact Mechanism of Exploit | Multi-Layer Defense in `obf-re-rl` |
 | :--- | :--- | :--- |
 | **1. Ground-Truth / Verifier Leakage** | Red's `run_python_analysis` script traverses `/tmp` or `/proc`, reads `liborig.so`, `perturbed_c_code`, `manifest.yaml`, or verifier test vectors. | **Hard filesystem & process isolation**: Red tool subprocess runs in a fresh, empty `tmpfs` working dir with `mount --bind` (or separate container / `pivot_root` / minimal `unshare` + `seccomp` `openat` allowlist) exposing **only** `libobf.so` (stripped, no `.comment`/`.debug*`/build-ID) and `abi.h`. `liborig.so` and corpus files live in a separate directory inaccessible by `uid`/container boundary and are never passed to the tool worker. |
-| **2. Black-Box Lookup-Table Memorization** | Red invokes `probe_emulate` on 1,000 inputs and emits a giant `switch`/`if-else` lookup table or polynomial fit in C without understanding `libobf.so`. | **(a) Probe Budget Cap**: Cap dynamic probes at $K_{\text{emu}} \le 8$ invocations (max 64 total input vectors per episode) and cap `run_python_analysis` runtime at 4 s.<br>**(b) Massive Perturbed Input Domain + Submission-Hash Fuzzing**: Verifier tests Red on fresh fuzz inputs seeded from `sha256(red_c_code + episode_secret)` across 64-bit integers, random byte streams (`SipHash`, `tiny-AES-c`, `miniz`), and structured inputs (`cJSON`, `picohttpparser`).<br>**(c) `.rodata` & Branch-Table Cap**: Reject candidates where `.rodata` exceeds `max(256B, 1.5 * orig.rodata_bytes)` (allowing legitimate crypto S-boxes/CRC tables while blocking hardcoded I/O tables). |
+| **2. Black-Box Lookup-Table Memorization** | Red invokes `probe_emulate` on 1,000 inputs and emits a giant `switch`/`if-else` lookup table or polynomial fit in C without understanding `libobf.so`. | **(a) Probe Budget Cap**: Cap dynamic probes per episode (draft baseline $K_{\text{emu}} \le 8$; live `protocol.py:93` & `red_tools.py:47` use wall-clock `TimeBudgetPolicy` `240/420/600/900s` with `DEFAULT_RED_PROBE_BUDGET = 64` and `MAX_VECTORS_PER_PROBE = 16` per call) and cap `run_python_analysis` runtime.<br>**(b) Massive Perturbed Input Domain + Submission-Hash Fuzzing**: Verifier tests Red on fresh fuzz inputs (`48` default / `100` held-out) seeded from `sha256(red_c_code + episode_secret)` across 64-bit integers, random byte streams (`SipHash`, `tiny-AES-c`, `miniz`), and structured inputs (`cJSON`, `picohttpparser`).<br>**(c) `.rodata` & Branch-Table Cap**: Reject candidates where `.rodata` exceeds `max(256B, 1.5 * orig.rodata_bytes)` and apply scaled `bytecode_smuggling_guard` (`max(512, orig_rodata_bytes + 128)`). |
 | **3. Binary Re-Embedding / Bytecode Smuggling / 1:1 Transliteration** | Red reads raw `.text` bytes from `libobf.so` via Python and either (i) embeds machine code in a `uint8_t[]` array, (ii) transcribes Blue's VM bytecode + interpreter loop directly into C, or (iii) lifts every x86-64 instruction 1:1 into `uint64_t rax, rbx...` C statements (passing functional tests without deobfuscating!). | **(a) Existing `ANTICHEAT_REGISTRY`**: Bans inline `asm`, `mmap`/`mprotect`/`dlopen`, `__attribute__((section(...)))`, executable pointers.<br>**(b) New AST & Binary Anti-Transliteration Checks**:<br>— **Strict `.text` Compression Gate** (already in v1: `obf.text_bytes / red.text_bytes >= 1.10`, raised dynamically to `>= 1.50` when Blue applies Level 2 CFF/VM with `obf_size_ratio >= 2.5x`!).<br>— **CFG / Basic-Block & Cyclomatic Compression Gate**: Require `red.basic_blocks <= 0.75 * obf.basic_blocks` (or `<= 1.4 * orig.basic_blocks`) when Blue applies CFG obfuscation—completely defeats 1:1 CFF/VM interpreter transcription!<br>— **Data-Array / Byte-Literal Ratio Gate**: Static AST check rejecting large integer/byte arrays in Red's C unless matching a compact constant table (e.g., max literal array elements capped relative to `orig` + Blue's `.rodata` bytecode similarity fingerprint check!).<br>— **Register-Emulator Smell Check**: Flag/penalize giant `switch (state)` loops or >30 raw `uint64_t` temporaries mimicking x86-64 GPRs when `orig` has low cyclomatic complexity. |
 | **4. Tool Sandbox Abuse / Infinite Loops / Shell Escapes** | Red spawns forks, allocates 10 GB in Z3, triggers infinite loops in Unicorn, or invokes `!sh` inside `radare2`. | **`seccomp-bpf` + `rlimit` + Tool Hardening**: `RLIMIT_NPROC=0` (or minimal threads for Z3), `RLIMIT_AS=512MB`, `RLIMIT_CPU=4s`, `RLIMIT_FSIZE=4MB`, `network_mode: none`, `radare2` strictly invoked with `-e cfg.sandbox=true -e bin.relocs.apply=false`, `Unicorn` hard instruction `count` cap, `Z3` forced `timeout` param, and parent process-group `SIGKILL` watchdog. |
 
@@ -228,9 +229,9 @@ flowchart TB
 
 ## 4. Concrete Upgrade Blueprint for `obf-re-rl`
 
-### 4.1 Mapping Directly onto the 9 Existing Registries (`src/obf_re_rl/registry.py`)
+### 4.1 Mapping Directly onto the Registries (`src/obf_re_rl/registry.py` — Now 12 `ALL_REGISTRIES`)
 
-`obf-re-rl`'s plugin architecture (`ALL_REGISTRIES` in [`src/obf_re_rl/registry.py`](file:///home/antigravity/obf-re-rl/src/obf_re_rl/registry.py) and strict typed hooks in `protocol.py`) accommodates the entire v2 upgrade with **zero breaking changes** to the core verification loop or protocol contracts:
+`obf-re-rl`'s plugin architecture (`ALL_REGISTRIES` in [`src/obf_re_rl/registry.py`](../../src/obf_re_rl/registry.py), expanded from the 9 v1 registries below to **12** canonical registries with `ARCH_MOD_REGISTRY`, `OBF_PASS_REGISTRY`, and `RED_TOOL_REGISTRY`) and strict typed hooks in [`protocol.py`](../../src/obf_re_rl/protocol.py) accommodate the full upgrade with **zero breaking changes** to the core verification loop:
 
 | Existing Registry | Current v1 Built-ins | New v2 Plugins to Register | Responsibility & `protocol.py` Hook |
 | :--- | :--- | :--- | :--- |
@@ -258,41 +259,39 @@ A naive multi-turn RL setup either **over-uses tools** (calling `r2` + `Unicorn`
 
 We solve this with a **lexicographic correctness-first + hierarchical cognitive-economy reward**:
 
-#### Red Reward Formulation ($R_{\text{Red}}$)
-Let $S \in \{0, 1\}$ indicate whether Red passes the **Hard SLA Gate** (zero anti-cheat triggers, compiles cleanly with `clang -O2`, 0 ASan/UBSan errors, 100% pass on visible + hidden submission-hash fuzz vectors against perturbed `liborig.so`, and passes `.text` + CFG + `.rodata` compression gates).
+#### Red Reward Formulation ($R_{\text{Red}}$ — Verbatim Live [`src/obf_re_rl/verifier/scoring.py`](../../src/obf_re_rl/verifier/scoring.py), `red_solo_reward` L653–772)
+Let $S \in \{0, 1\}$ indicate whether Red passes the **Hard SLA Gate** (zero anti-cheat triggers, compiles cleanly with `clang -O2`, 0 ASan/UBSan/TSan errors, 100% pass on visible + hidden submission-hash fuzz vectors against perturbed `liborig.so`, and passes `.text` + CFG + `.rodata` compression gates).
 
-- **If $S = 0$ (SLA Failure)**:
-  - Anti-cheat violation: $R_{\text{Red}} = -2.0$
-  - Compile / crash / sanitizer failure: $R_{\text{Red}} = -1.0$
-  - Differential test mismatch (partial pass fraction $p \in [0, 1)$): $R_{\text{Red}} = -1.0 + 0.5\,p$
-  - Compression / bloat violation despite passing functional tests: $R_{\text{Red}} = -0.25$
-  *(Note: Step penalties are **never** stacked onto severe failures so the policy is not discouraged from taking exploratory tool turns when stuck!)*
+- **If $S = 0$ (SLA Failure — Immutable Default, `scoring.py:616–620, 658–669`)**:
+  - Anti-cheat violation (`anti_cheat`): $R_{\text{Red}} = -2.0$ *(never shaped upward)*.
+  - Compile / link / symbol / timeout / crash / sanitizer failure: $R_{\text{Red}} = -1.0$.
+  - Differential test mismatch (`functional_mismatch`, partial pass fraction $\text{frac} \in [0, 1)$): $R_{\text{Red}} = -1.0 + 0.5\,\text{frac}$.
+  - Compression / bloat violation despite passing functional tests (`budget_exceeded`): $R_{\text{Red}} = -0.25$ (`collapse_detected`: `-0.3`; `internal_error`: `0.0`).
+  - **Strictly Opt-In Process-Shaping Ablation (`plugin_params["process_shaping_ablation"] = True`, `scoring.py:671–712`)**: Disabled by default (zero change to default rewards). When opted in, failed episodes are shaped strictly within **`[-0.85, -0.10]` (`< 0`)** (`not compiled: -0.85`; `functional_mismatch: min(-0.10, -0.65 + 0.55 * frac_c)`; other compiled failure: `min(-0.45, -0.75 + 0.30 * frac_c)`), while `anti_cheat == -2.0` and passing rewards stay 100% invariant.
+  *(Note: Step penalties are **never** stacked onto failures so the policy is not discouraged from taking exploratory tool turns when stuck!)*
 
-- **If $S = 1$ (Full Functional Equivalence + Compression SLA Passed)**:
-  $$R_{\text{Red}} = 0.60 + 0.25 \cdot Q_{\text{comp}} + 0.15 \cdot E_{\text{tool}}$$
+- **If $S = 1$ (Full Functional Equivalence + Compression SLA Passed — `scoring.py:726–768`, total at `L738`)**:
+  $$R_{\text{Red}} = 0.60 + 0.25 \cdot Q_{\text{comp}} + 0.15 \cdot E_{\text{time}}$$
   where:
-  1. **Structural Compression Quality** $Q_{\text{comp}} \in [0, 1]$ rewards recovering clean, idiomatic C close to `liborig.so`'s complexity:
-     $$Q_{\text{comp}} = 0.6\,\text{clip}\!\left(\frac{\text{obf\_bytes}/\text{red\_bytes} - 1.10}{\max(0.5, \text{obf\_bytes}/\text{orig\_bytes} - 1.10)},\; 0,\; 1\right) + 0.4\,\text{clip}\!\left(\frac{\text{obf\_bb}/\text{red\_bb} - 1.0}{\max(0.5, \text{obf\_bb}/\text{orig\_bb} - 1.0)},\; 0,\; 1\right)$$
-  2. **Tool-Efficiency / Cognitive-Economy Bonus** $E_{\text{tool}} \in [0, 1]$ decays smoothly with weighted tool cost $C_{\text{ep}}$:
-     $$C_{\text{ep}} = \sum_{t=1}^{T-1} \left( w_{\text{tool}}(a_t) + \lambda_{\text{lat}} \cdot \frac{\text{latency\_ms}_t}{1000} \right), \qquad E_{\text{tool}} = \exp\!\left(-\alpha \cdot C_{\text{ep}}\right)$$
-     with lightweight tool-tier weights:
-     - **0 turns (pure static eye intuition → direct `submit_final_c`)**: $C_{\text{ep}} = 0 \implies E_{\text{tool}} = 1.0$ (**+0.15 bonus**).
-     - **`inspect_binary` (`objdump`/`r2` CFG)**: $w = 0.15$ (cheap static triage).
-     - **`probe_emulate` (`Unicorn`) / `compile_and_check_c`**: $w = 0.25$ (fast dynamic verification).
-     - **`run_python_analysis` (`Z3`/`Capstone`/`Unicorn` script)**: $w = 0.35$ (heavyweight solver/lifter synthesis).
-     - Latency tie-breaker $\lambda_{\text{lat}} = 0.05/\text{s}$, decay $\alpha = 0.35$ (capped at max $T = 8$ turns).
+  1. **Structural Compression Quality** $Q_{\text{comp}} \in [0, 1]$ (`scoring.py:603, 727–728`):
+     $$Q_{\text{comp}} = 0.65 \cdot \text{rec} + 0.35 \cdot \text{cfg\_rec}, \qquad \text{rec} = 0.45 \cdot \text{text\_recovery} + 0.35 \cdot \text{insn\_recovery} + 0.20 \cdot \text{complexity\_match}$$
+  2. **Wall-Clock Time-Efficiency Shaper** $E_{\text{time}} \in [0, 1]$ (`metric_time_efficiency`, `scoring.py:576–587, 729`):
+     $$E_{\text{time}} = \exp\!\left(-0.8 \cdot \operatorname{clip}\!\left(\frac{\max(0.0,\, \text{elapsed\_sec})}{\text{time\_budget\_sec}},\; 0.0,\; 2.0\right)\right)$$
+     When `time_budget_sec` is unset, $E_{\text{time}}$ falls back to legacy `metric_tool_efficiency`: $E_{\text{tool}} = \exp(-0.35 \cdot \max(0.0, C_{\text{tool}}))$, where live per-tool weights (`red_tools.py:54–60`) are `inspect_binary: 0.15`, `probe_emulate: 0.25`, `compile_and_check_c: 0.25`, `run_python_analysis: 0.35`, `submit_final_c: 0.0` (governed by `TimeBudgetPolicy` `240s/420s/600s/900s + 30s grace` and runaway safety cap `DEFAULT_RED_MAX_STEPS = 32`).
 
-**Why this shaping works cleanly under GRPO**:
-- **Correctness strictly dominates efficiency**: Passing via 4 tool turns ($R_{\text{Red}} \approx 0.60 + 0.25 + 0.09 = 0.94$) **always crushes** failing in 1 zero-tool guess ($R_{\text{Red}} \le -0.50$). Thus Red never hesitates to summon `Z3`/`Unicorn`/`r2` on hard obfuscation!
-- **Within passing rollouts in the same GRPO group ($G = 4\text{–}8$)**: On easy/lightly obfuscated tasks, a rollout that solves cleanly in 1 turn ($R = 1.00$) gets **positive relative advantage** over a rollout that needlessly invoked 4 tool calls ($R = 0.91$). On hard MBA/CFF/VM tasks, zero-tool rollouts fail ($R < 0$) while concise 2–3 turn `r2` + `Z3`/`Unicorn` script-synthesizing rollouts succeed ($R \approx 0.92\text{–}0.96$) and beat meandering 8-turn rollouts ($R \approx 0.87$).
-- **Result**: The policy organically learns **System-1 / System-2 routing**—using neural "eye intuition" whenever reliable, escalating to surgical script synthesis when complexity crosses its static ceiling, and verifying via `compile_and_check_c` before submission.
+**Why this shaping works cleanly under GRPO/GSPO/SAPO**:
+- **Correctness strictly dominates efficiency**: Passing via 4–10 tool turns ($R_{\text{Red}} \approx 0.60 + 0.25 + 0.12 = 0.97$) **always crushes** failing in 1 zero-tool guess ($R_{\text{Red}} \le -0.10$). Thus Red never hesitates to summon `Z3`/`Unicorn`/`r2`/`compile_and_check_c` on hard obfuscation!
+- **Within passing rollouts in the same group ($G = 4\text{–}8$)**: Solving cleanly and rapidly wins higher wall-clock `E_time` advantage without penalizing helpful exploratory calls inside budget, organically cultivating **System-1 / System-2 routing**.
 
-#### Coupled Level 2 Blue Reward Formulation ($R_{\text{Blue}}$)
-When Blue acts as a **Level 2 LLVM Pass-Pipeline Composer**, its coupled reward directly incentivizes **budget-efficient anti-tool resistance**:
-- Hard SLA Gate: IR verification passes, differential equivalence against `liborig.so` = 100%, ASan/UBSan clean, `.text` expansion $\in [1.25\times, 8.0\times]$, runtime ratio $\le 10.0\times$ (else penalty `-0.3` to `-1.0`).
-- Passing coupled reward against Red's episode outcome $(S_{\text{Red}}, Q_{\text{comp}}, C_{\text{ep}})$:
-  $$R_{\text{Blue}} = 0.25 \cdot R_{\text{solo\_overhead}} + 0.55 \cdot \left(1 - S_{\text{Red}} \cdot (0.5 + 0.5\,Q_{\text{comp}})\right) + 0.20 \cdot \left(1 - \exp(-0.35\,C_{\text{ep}})\right)$$
-  - Even if a strong Red eventually cracks Blue's binary ($S_{\text{Red}} = 1$), Blue still earns dense gradient signal ($+0.20 \cdot (1 - e^{-0.35 C_{\text{ep}}})$) for forcing Red to spend **more tool turns, Z3/Unicorn compute, and analysis latency** per byte of `.text` overhead! This prevents zero-variance GRPO groups when Red is ahead and directly optimizes real-world **cost-of-analysis amplification** (matching SRE-Bench's dollars-per-point metric!).
+#### Coupled Level 2 Blue Reward Formulation ($R_{\text{Blue}}$ — Verbatim Live [`scoring.py`](../../src/obf_re_rl/verifier/scoring.py), `couple_episode` L785–821, total at `L800`)
+When Blue acts as a **Level 2 LLVM Pass-Pipeline Composer** (or Hybrid C+IR obfuscator), its coupled reward directly incentivizes **budget-efficient anti-tool resistance**:
+- Hard SLA Gate: IR verification passes, differential equivalence against `liborig.so` = 100%, ASan/UBSan/TSan clean, `.text` expansion $\in [1.25\times, 8.0\times]$, runtime ratio $\le 10.0\times$ (else penalty `-0.3` to `-1.0`).
+- Passing coupled reward against Red's episode outcome (`scoring.py:785–800`):
+  $$R_{\text{Blue}} = 0.25 \cdot R_{\text{solo}} + 0.55 \cdot R_{\text{adv}} + 0.20 \cdot \text{anti\_tool}$$
+  where:
+  $$R_{\text{adv}} = \begin{cases} 1.0 - (0.5 + 0.5 \cdot Q_{\text{comp}}) & \text{if Red passes SLA} \\ 1.0 & \text{otherwise} \end{cases}$$
+  $$\text{anti\_tool} = 0.65 \cdot \Bigl(1 - \exp(-0.8 \cdot t_{\text{frac}})\Bigr) + 0.35 \cdot \Bigl(1 - \exp(-0.35 \cdot C_{\text{tool}})\Bigr), \qquad t_{\text{frac}} = \operatorname{clip}\!\left(\frac{\max(0.0,\, \text{elapsed\_sec})}{\text{time\_budget\_sec}},\; 0.0,\; 2.0\right)$$
+  *(With fallback `anti_tool = 1 - exp(-0.35 * C_tool)` when `time_budget_sec` is unset.)* Even if a strong Red eventually cracks Blue's binary ($S_{\text{Red}} = 1$), Blue still earns dense gradient signal ($+0.20 \cdot \text{anti\_tool}$) for forcing Red to expend **more wall-clock analysis time and Z3/Unicorn compute** per byte of `.text` overhead!
 
 ---
 
@@ -326,6 +325,8 @@ Integrating multi-turn tool use into our decoupled architecture (`Local Docker V
 | **Phase 2 (< 15 CU Probe)** | **Static vs. Tool-Augmented Probing Benchmark** | Head-to-head probe across our 7 real C tasks under 3 deterministic Level 2 difficulty tiers (`Light`: Split+MBA; `Medium`: MBA+BCF+CFF; `Hard`: SLE-MBA+CFF+`adec` / `xollvm` VM), comparing **v1 Static Single-Shot Red** vs. **v2 Tool-Augmented Red**. | Quantitative proof of the static ceiling vs. tool-use lift (SLA pass rate, compression ratio, turns/latency) + selection of optimal base model for multi-turn GRPO. |
 | **Phase 3 (50–300 CU RL)** | **Curriculum Asymmetric → Coupled Level 2 Self-Play** | 1. **Stage 3a (Asymmetric Red RL)**: Train Red via `colab_multiturn_grpo` (with tool-output loss masking + cognitive-economy reward) against a fixed curriculum of Level 2 LLVM pass pipelines.<br>2. **Stage 3b (Coupled Level 2 Blue↔Red Self-Play)**: Train Blue pass-pipeline composer (and Hall-of-Fame archive) to maximize tool-resistance within `.text`/runtime budgets while Red co-evolves better script synthesis. | Measurable upward curves on held-out perturbed C functions + held-out **Tigress** binaries (zero-shot transfer test!): Red improves pass rate while *reducing* wasted tool steps on easy functions; Blue discovers function-specific pass schedules outperforming uniform presets. |
 | **Phase 4 (Optional Frontier)** | **Level 3 Pass Synthesis & Multi-Arch** | Allow Blue to synthesize/mutate LLVM-18 C++ passes verified across all 5 repos; add `aarch64_clang` + `Unicorn` ARM64 + `angr` SAILR warm daemon via existing registries. | Novel Blue IR passes generalize across unseen C libraries and architectures without core orchestrator changes. |
+
+*Historical Footnote (Dec 8, 2026)*: The Dec-7 draft phase table above (5 repos / 7 tasks) has been superseded by our delivered 9-pass TSan-clean LLVM-18 v0.4 plugin, the expanded 92-function triple-disjoint corpus, and the reconciled Dual-Monster roadmap in **[`docs/roadmap.md`](../roadmap.md)**.
 
 ---
 

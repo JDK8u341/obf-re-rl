@@ -18,12 +18,15 @@ The endpoint set is exactly ``obf_re_rl.protocol.VERIFIER_ENDPOINTS``.
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
 import os
+import random
 import socket
 import sys
 import threading
 from collections import OrderedDict
+from collections.abc import Sequence
 from typing import Any
 
 from .. import protocol as P
@@ -35,9 +38,50 @@ from . import red_tools, scoring
 from . import sandbox as _sandbox  # noqa: F401  (registers sandboxes)
 
 VERSION = "0.1.0"
+HELD_OUT_ENV_VAR = "OBF_RE_RL_ALLOW_HELD_OUT"
+HELD_OUT_SPLIT: P.CorpusSplit = "final_held_out"
+VALID_CORPUS_SPLITS: frozenset[str] = frozenset({"train", "val", "final_held_out"})
+
 _TASK_CACHE: OrderedDict[str, P.TargetFunctionSpec] = OrderedDict()
 _TASK_LOCK = threading.Lock()
 _TASK_CACHE_MAX = 256
+
+
+def _held_out_allowed() -> bool:
+    return os.environ.get(HELD_OUT_ENV_VAR) == "1"
+
+
+def _validate_split_value(split: Any, *, field_name: str = "split") -> P.CorpusSplit | None:
+    if split is None:
+        return None
+    if not isinstance(split, str) or split not in VALID_CORPUS_SPLITS:
+        raise ValueError(
+            f"invalid {field_name} {split!r}; expected one of {sorted(VALID_CORPUS_SPLITS)}"
+        )
+    return split  # type: ignore[return-value]
+
+
+def _normalize_exclude_splits(exclude_splits: Any) -> tuple[P.CorpusSplit, ...]:
+    if exclude_splits is None:
+        return ()
+    if isinstance(exclude_splits, (str, bytes)) or not isinstance(exclude_splits, Sequence):
+        raise ValueError("exclude_splits must be a sequence of split names")
+    out: list[P.CorpusSplit] = []
+    for item in exclude_splits:
+        if item is None:
+            raise ValueError("exclude_splits entries cannot be None")
+        s = _validate_split_value(item, field_name="exclude_splits")
+        if s is not None:
+            out.append(s)
+    return tuple(sorted(set(out)))
+
+
+def _check_held_out_access(split: str | None) -> None:
+    if split == HELD_OUT_SPLIT and not _held_out_allowed():
+        raise PermissionError(
+            f"Access to split={HELD_OUT_SPLIT!r} is locked; "
+            f"set {HELD_OUT_ENV_VAR}=1 only for final blind evaluation."
+        )
 
 
 def _offline() -> bool:
@@ -72,30 +116,157 @@ def handle_health() -> P.HealthResponse:
     )
 
 
-def handle_list_tasks() -> P.ListTasksResponse:
-    from ..corpus import list_tasks
+def handle_list_tasks(
+    split: P.CorpusSplit | None = None,
+    exclude_splits: Sequence[P.CorpusSplit] | None = None,
+    tag: str | None = None,
+) -> P.ListTasksResponse:
+    from ..corpus import list_tasks as corpus_list_tasks
 
-    ts = list_tasks()
-    return P.ListTasksResponse(tasks=ts, total=len(ts))
+    split_val = _validate_split_value(split, field_name="split")
+    excl = _normalize_exclude_splits(exclude_splits)
+    if tag is not None and not isinstance(tag, str):
+        raise ValueError(f"tag must be a string or None, got {type(tag).__name__}")
+    _check_held_out_access(split_val)
+
+    allow_held_out = _held_out_allowed()
+    sig = inspect.signature(corpus_list_tasks)
+    params = sig.parameters
+    has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    kwargs: dict[str, Any] = {}
+    if split_val is not None and (has_varkw or "split" in params):
+        kwargs["split"] = split_val
+    if excl and (has_varkw or "exclude_splits" in params):
+        kwargs["exclude_splits"] = list(excl)
+    if tag is not None and (has_varkw or "tag" in params):
+        kwargs["tag"] = tag
+    if "allow_held_out" in params:
+        kwargs["allow_held_out"] = allow_held_out
+
+    ts = list(corpus_list_tasks(**kwargs))
+    excl_set = set(excl)
+    filtered: list[P.TaskSummary] = []
+    for t in ts:
+        t_split = getattr(t, "split", "train")
+        # Never expose final_held_out unless explicitly requested AND unlocked
+        if t_split == HELD_OUT_SPLIT and not (split_val == HELD_OUT_SPLIT and allow_held_out):
+            continue
+        if split_val is not None and t_split != split_val:
+            continue
+        if t_split in excl_set:
+            continue
+        if tag is not None and tag not in (getattr(t, "tags", None) or ()):
+            continue
+        filtered.append(t)
+    return P.ListTasksResponse(tasks=filtered, total=len(filtered))
 
 
 def handle_sample(req: P.SampleTaskRequest) -> P.SampleTaskResponse:
-    from ..corpus import sample_task
+    from ..corpus import sample_task as corpus_sample_task
 
+    split_val = _validate_split_value(req.split, field_name="split")
+    excl = _normalize_exclude_splits(req.exclude_splits)
+    if req.tag is not None and not isinstance(req.tag, str):
+        raise ValueError(f"tag must be a string or None, got {type(req.tag).__name__}")
+    _check_held_out_access(split_val)
+
+    allow_held_out = _held_out_allowed()
     pert = req.perturbation
-    key = json.dumps([req.project, req.task_id, pert.model_dump(mode="json") if pert else None,
-                      req.include_orig_disassembly, req.fuzz_count, req.fuzz_seed], sort_keys=True)
+    key = json.dumps(
+        [
+            req.project,
+            req.task_id,
+            split_val,
+            list(excl),
+            req.tag,
+            allow_held_out,
+            pert.model_dump(mode="json") if pert else None,
+            req.include_orig_disassembly,
+            req.fuzz_count,
+            req.fuzz_seed,
+        ],
+        sort_keys=True,
+    )
     with _TASK_LOCK:
         hit = _TASK_CACHE.get(key)
         if hit is not None:
             _TASK_CACHE.move_to_end(key)
+
     if hit is None:
-        hit = sample_task(req.project, req.task_id, pert, fuzz_count=req.fuzz_count, fuzz_seed=req.fuzz_seed,
-                          include_orig_disassembly=req.include_orig_disassembly)
+        sig = inspect.signature(corpus_sample_task)
+        params = sig.parameters
+        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        supports_split = has_varkw or "split" in params
+        supports_exclude = has_varkw or "exclude_splits" in params
+        supports_tag = has_varkw or "tag" in params
+
+        needs_fallback_pool = (
+            req.task_id is None
+            and (
+                (split_val is not None and not supports_split)
+                or (bool(excl) and not supports_exclude)
+                or (req.tag is not None and not supports_tag)
+            )
+        )
+        chosen_id = req.task_id
+        if needs_fallback_pool:
+            pool_tasks = handle_list_tasks(split=split_val, exclude_splits=excl, tag=req.tag).tasks
+            if req.project is not None:
+                pool_tasks = [t for t in pool_tasks if t.project == req.project]
+            if not pool_tasks:
+                raise KeyError(
+                    f"no tasks match project={req.project!r} split={split_val!r} "
+                    f"exclude_splits={list(excl)!r} tag={req.tag!r}"
+                )
+            seed = pert.seed if pert else 42
+            chosen_id = random.Random(seed).choice([t.task_id for t in pool_tasks])
+
+        call_kwargs: dict[str, Any] = {
+            "fuzz_count": req.fuzz_count,
+            "fuzz_seed": req.fuzz_seed,
+            "include_orig_disassembly": req.include_orig_disassembly,
+        }
+        if split_val is not None and supports_split:
+            call_kwargs["split"] = split_val
+        if excl and supports_exclude:
+            call_kwargs["exclude_splits"] = list(excl)
+        if req.tag is not None and supports_tag:
+            call_kwargs["tag"] = req.tag
+        if "allow_held_out" in params:
+            call_kwargs["allow_held_out"] = allow_held_out
+
+        hit = corpus_sample_task(req.project, chosen_id, pert, **call_kwargs)
+
+        # Defense-in-depth lockout & filter enforcement BEFORE caching!
+        hit_split = getattr(hit, "split", "train")
+        if hit_split == HELD_OUT_SPLIT and not allow_held_out:
+            raise PermissionError(
+                f"Task {hit.task_id!r} belongs to locked split={HELD_OUT_SPLIT!r}; "
+                f"set {HELD_OUT_ENV_VAR}=1 only for final blind evaluation."
+            )
+        if req.task_id is None and split_val != HELD_OUT_SPLIT and hit_split == HELD_OUT_SPLIT:
+            raise PermissionError(
+                f"Refusing to return locked split={HELD_OUT_SPLIT!r} task {hit.task_id!r} "
+                "without explicit split='final_held_out'."
+            )
+        if split_val is not None and hit_split != split_val:
+            raise KeyError(f"task {hit.task_id!r} has split={hit_split!r}, requested split={split_val!r}")
+        if hit_split in set(excl):
+            raise KeyError(f"task {hit.task_id!r} belongs to excluded split={hit_split!r}")
+        if req.tag is not None and req.tag not in (getattr(hit, "tags", None) or ()):
+            raise KeyError(f"task {hit.task_id!r} does not carry tag={req.tag!r}")
+
         with _TASK_LOCK:
             _TASK_CACHE[key] = hit
             while len(_TASK_CACHE) > _TASK_CACHE_MAX:
                 _TASK_CACHE.popitem(last=False)
+    else:
+        # Defense-in-depth on cache hit as well
+        if getattr(hit, "split", "train") == HELD_OUT_SPLIT and not allow_held_out:
+            raise PermissionError(
+                f"Task {hit.task_id!r} belongs to locked split={HELD_OUT_SPLIT!r}; "
+                f"set {HELD_OUT_ENV_VAR}=1 only for final blind evaluation."
+            )
     return P.SampleTaskResponse(task=hit)
 
 
@@ -142,7 +313,22 @@ def dispatch(endpoint: str, payload: dict[str, Any] | None) -> dict[str, Any]:
     if endpoint not in HANDLERS:
         raise KeyError(f"unknown endpoint {endpoint!r}; expected one of {sorted(HANDLERS)}")
     fn, model = HANDLERS[endpoint]
-    out = fn() if model is None else fn(model.model_validate(payload or {}))
+    if endpoint == "list_tasks":
+        if payload is None:
+            out = handle_list_tasks()
+        else:
+            if not isinstance(payload, dict):
+                raise ValueError(f"list_tasks payload must be a dict or None, got {type(payload).__name__}")
+            unknown = set(payload) - {"split", "exclude_splits", "tag"}
+            if unknown:
+                raise ValueError(f"unexpected keys for list_tasks: {sorted(unknown)}")
+            out = handle_list_tasks(
+                split=payload.get("split"),
+                exclude_splits=payload.get("exclude_splits"),
+                tag=payload.get("tag"),
+            )
+    else:
+        out = fn() if model is None else fn(model.model_validate(payload or {}))
     result: dict[str, Any] = out.model_dump(mode="json")
     return result
 
@@ -153,7 +339,7 @@ def dispatch(endpoint: str, payload: dict[str, Any] | None) -> dict[str, Any]:
 
 
 def create_app():
-    from fastapi import Depends, FastAPI, Header, HTTPException
+    from fastapi import Depends, FastAPI, Header, HTTPException, Query
 
     max_conc = int(os.environ.get("OBF_RE_RL_MAX_CONCURRENCY", str(max(2, (os.cpu_count() or 2)))))
     gate = threading.BoundedSemaphore(max_conc)
@@ -166,10 +352,12 @@ def create_app():
     app = FastAPI(title="obf-re-rl verifier", version=VERSION, dependencies=[Depends(auth)])
     ep = P.VERIFIER_ENDPOINTS
 
-    def guarded(fn, *a):
+    def guarded(fn, *a, **kw):
         with gate:
             try:
-                return fn(*a)
+                return fn(*a, **kw)
+            except PermissionError as e:
+                raise HTTPException(status_code=403, detail=str(e)[:500]) from e
             except KeyError as e:
                 raise HTTPException(status_code=404, detail=str(e)) from e
             except (ValueError, RuntimeError) as e:
@@ -180,8 +368,12 @@ def create_app():
         return guarded(handle_health)
 
     @app.get(ep["list_tasks"], response_model=P.ListTasksResponse)
-    def list_tasks():
-        return guarded(handle_list_tasks)
+    def list_tasks(
+        split: P.CorpusSplit | None = None,
+        exclude_splits: list[P.CorpusSplit] | None = Query(default=None),  # noqa: B008
+        tag: str | None = None,
+    ):
+        return guarded(handle_list_tasks, split=split, exclude_splits=exclude_splits, tag=tag)
 
     @app.post(ep["sample_task"], response_model=P.SampleTaskResponse)
     def sample(req: P.SampleTaskRequest):
@@ -252,11 +444,17 @@ def main(argv: list[str] | None = None) -> int:
     jp = sub.add_parser("job", help="one-shot offline job: --in req.json[l] --out res.json[l]")
     jp.add_argument("--in", dest="inp", required=True)
     jp.add_argument("--out", required=True)
-    sub.add_parser("tasks", help="print corpus task list as JSON")
+    tp = sub.add_parser("tasks", help="print corpus task list as JSON")
+    tp.add_argument("--split", choices=sorted(VALID_CORPUS_SPLITS))
+    tp.add_argument("--exclude-split", dest="exclude_splits", action="append", choices=sorted(VALID_CORPUS_SPLITS))
+    tp.add_argument("--tag")
     sub.add_parser("health", help="print health JSON")
     mp = sub.add_parser("sample", help="materialise one task as JSON")
     mp.add_argument("--task-id")
     mp.add_argument("--project")
+    mp.add_argument("--split", choices=sorted(VALID_CORPUS_SPLITS))
+    mp.add_argument("--exclude-split", dest="exclude_splits", action="append", choices=sorted(VALID_CORPUS_SPLITS))
+    mp.add_argument("--tag")
     mp.add_argument("--seed", type=int, default=42)
     mp.add_argument("--profile", default="medium", choices=["none", "light", "medium", "heavy"])
     args = ap.parse_args(argv)
@@ -280,14 +478,26 @@ def main(argv: list[str] | None = None) -> int:
     if cmd == "job":
         return _run_job(args)
     if cmd == "tasks":
-        print(handle_list_tasks().model_dump_json(indent=2))
+        print(
+            handle_list_tasks(
+                split=args.split,
+                exclude_splits=args.exclude_splits,
+                tag=args.tag,
+            ).model_dump_json(indent=2)
+        )
         return 0
     if cmd == "health":
         print(handle_health().model_dump_json(indent=2))
         return 0
     if cmd == "sample":
-        req = P.SampleTaskRequest(task_id=args.task_id, project=args.project,
-                                  perturbation=P.PerturbationSpec(seed=args.seed, profile=args.profile))
+        req = P.SampleTaskRequest(
+            task_id=args.task_id,
+            project=args.project,
+            split=args.split,
+            exclude_splits=args.exclude_splits or [],
+            tag=args.tag,
+            perturbation=P.PerturbationSpec(seed=args.seed, profile=args.profile),
+        )
         print(handle_sample(req).model_dump_json(indent=2))
         return 0
     return 2
